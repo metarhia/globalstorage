@@ -4,7 +4,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
 
-const createTemp = () => fs.mkdtemp(path.join(os.tmpdir(), 'gs-test-'));
+const createTemp = async () => {
+  const root = await fs.realpath(os.tmpdir());
+  return fs.mkdtemp(path.join(root, 'gs-test-'));
+};
 
 const cleanupTemp = async (dir) => {
   const rmOptions = { recursive: true, force: true };
