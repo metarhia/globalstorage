@@ -2518,6 +2518,7 @@ const META = 'meta.json';
 const INTENT = 'active.json';
 const RECORD_LIMIT = 1024 * 1024;
 const INDEX_LIMIT = 8 * RECORD_LIMIT;
+const INDEX_CACHE_BUDGET = 8 * RECORD_LIMIT;
 const BATCH_LIMIT = 64;
 const PENDING_LIMIT = 64;
 const STAGE_LIMIT = 64 * RECORD_LIMIT;
@@ -2653,6 +2654,7 @@ class RecordFiles {
   #closed = false;
   #failure = null;
   #indexCache = new Map();
+  #indexCacheBytes = 0;
   #recent;
 
   constructor(path, recent) {
@@ -2718,6 +2720,7 @@ class RecordFiles {
     await this.#opening?.catch(() => {});
     await this.#queue;
     this.#indexCache.clear();
+    this.#indexCacheBytes = 0;
     const release = this.#release;
     this.#release = null;
     await release?.();
@@ -2950,14 +2953,21 @@ class RecordFiles {
       this.#indexCache.set(shard, cached);
       return cached;
     }
+    if (cached) this.#indexCacheBytes -= cached.bytes;
     let raw = await this.#read('indexes', fileOf(shard), INDEX_LIMIT);
     const hash = await rawHash(raw);
     if (hash !== expected) raw = await this.#rebuild(shard);
-    const index = { digest: expected, raw, entries: JSON.parse(raw) };
-    this.#indexCache.set(shard, index);
-    if (this.#indexCache.size > 2) {
-      this.#indexCache.delete(this.#indexCache.keys().next().value);
+    const entries = JSON.parse(raw);
+    const bytes = raw.length * 4 + entries.length * 192;
+    const index = { digest: expected, raw, entries, bytes };
+    if (bytes > INDEX_CACHE_BUDGET) return index;
+    while (this.#indexCacheBytes + bytes > INDEX_CACHE_BUDGET) {
+      const [key, oldest] = this.#indexCache.entries().next().value;
+      this.#indexCache.delete(key);
+      this.#indexCacheBytes -= oldest.bytes;
     }
+    this.#indexCache.set(shard, index);
+    this.#indexCacheBytes += bytes;
     return index;
   }
 
