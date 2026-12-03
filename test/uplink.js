@@ -1,172 +1,286 @@
 'use strict';
 
 const test = require('node:test');
-const assert = require('node:assert');
+const assert = require('node:assert/strict');
 
 const { Emitter } = require('metautil');
 
-const { Replica, SyncService, Uplink } = require('..');
+const { SyncService, Uplink } = require('..');
 const { Connection, tick, until } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
-const { message, values } = require('./utils/records.js');
+const {
+  openReplica,
+  message,
+  values,
+  scope,
+  exported,
+} = require('./utils/records.js');
 
-const createServer = (replica = new Replica()) => {
-  const service = new SyncService(replica);
-  const units = { sync: service.api };
-  return { replica, service, units };
+const allow = () => true;
+const serverAccess = ({ client }) =>
+  client && {
+    version: 'default',
+    outbound: { authorize: allow },
+    inbound: { authorize: () => ({ accept: true, sync: true }) },
+  };
+const localAccess = () => ({
+  version: 'local',
+  outbound: { authorize: allow },
+  inbound: { authorize: () => ({ accept: true, sync: false }) },
+});
+
+const createServer = async (t, access = serverAccess, options) => {
+  const replica = await openReplica(t, options);
+  const service = new SyncService(replica, { access });
+  t.after(() => service.close());
+  return { replica, service, units: { sync: service.api } };
 };
 
-const connect = (server, replica = new Replica(), name = 'server') => {
+const uplinkOptions = (endpoint) => ({ endpoint, access: localAccess });
+
+const connect = async (t, server, options = {}) => {
+  let { replica } = options;
+  replica ??= await openReplica(t);
   const connection = new Connection(server.units);
-  const uplink = new Uplink(replica, connection, { name });
+  const uplink = new Uplink(
+    replica,
+    connection,
+    uplinkOptions(options.endpoint ?? 'https://node.example'),
+  );
+  t.after(() => {
+    uplink.stop();
+    connection.close();
+  });
   uplink.start();
   connection.open();
+  assert.equal(await uplink.sync(), true);
   return { replica, connection, uplink };
 };
 
-const pushed = (connection) => {
-  const isPush = (call) => call.method === 'sync/push';
-  const pushes = connection.calls.filter(isPush);
-  return pushes.flatMap((call) => call.args.deltas);
-};
+const calls = (connection, name) =>
+  connection.calls.filter(({ method }) => method === `sync/${name}`);
 
-test('Uplink: replicas sync through a service', async () => {
-  const server = createServer();
-  const a = connect(server);
-  const b = connect(server);
-  message(a.replica, 'm1', 'from a');
-  message(b.replica, 'm2', 'from b');
-  b.replica.increment('message', 'm1', ['likes']);
-  await until(() => a.replica.position === 3 && b.replica.position === 3);
-  assert.deepStrictEqual(values(a.replica), values(server.replica));
-  assert.deepStrictEqual(values(b.replica), values(server.replica));
-  assert.deepStrictEqual(server.replica.get('m1'), {
-    content: 'from a',
-    username: 'ada',
-    likes: 1,
+const pushIds = (connection) =>
+  calls(connection, 'push').flatMap(({ args }) =>
+    args.records.map(({ id }) => id),
+  );
+
+test('Uplink: clients converge through authorized service', async (t) => {
+  const server = await createServer(t);
+  const a = await connect(t, server);
+  const b = await connect(t, server);
+  await message(a.replica, 'm1', 'from a');
+  await a.uplink.sync();
+  await message(b.replica, 'm2', 'from b');
+  await b.uplink.sync();
+  await a.uplink.sync();
+  const state = await values(server.replica);
+  assert.deepEqual(await values(a.replica), state);
+  assert.deepEqual(await values(b.replica), state);
+  assert.deepEqual(state, {
+    m1: { content: 'from a', username: 'ada' },
+    m2: { content: 'from b', username: 'ada' },
   });
 });
 
-test('Uplink: offline changes are pushed after reconnect', async () => {
-  const server = createServer();
-  const a = connect(server);
-  const b = connect(server);
-  await until(() => b.uplink.link.source === server.replica.id);
-  b.connection.close();
-  message(a.replica, 'm1', 'online');
-  message(b.replica, 'm2', 'offline');
-  await until(() => server.replica.position === 1);
-  await tick();
-  assert.strictEqual(b.replica.get('m1'), null);
-  b.connection.open();
-  await until(() => b.replica.position === 2 && a.replica.position === 2);
-  assert.deepStrictEqual(values(b.replica), values(a.replica));
-});
-
-test('Uplink: deltas from the uplink are not pushed back', async () => {
-  const server = createServer();
-  for (let i = 0; i < 5; i++) message(server.replica, `s${i}`, 'server');
-  const client = connect(server);
-  await until(() => client.replica.position === 5);
-  const own = message(client.replica, 'c1', 'client');
-  await until(() => server.replica.position === 6);
-  await client.uplink.flush();
-  assert.deepStrictEqual(pushed(client.connection), [own]);
-  assert.strictEqual(client.uplink.link.pushed, 6);
-});
-
-test('Uplink: missed events make it pull', async () => {
-  const server = createServer();
-  const a = connect(server);
-  const b = connect(server);
-  await until(() => b.uplink.link.source === server.replica.id);
-  b.connection.isDropping = true;
-  message(a.replica, 'm1', 'one');
-  message(a.replica, 'm2', 'two');
-  await until(() => server.replica.position === 2);
-  await tick();
-  b.connection.isDropping = false;
-  message(a.replica, 'm3', 'three');
-  await until(() => b.replica.position === 3);
-  assert.deepStrictEqual(values(b.replica), values(server.replica));
-});
-
-test('Uplink: long logs are pulled in pages', async () => {
-  const server = createServer();
-  for (let i = 0; i < 600; i++) message(server.replica, `m${i}`, 'text');
-  const client = connect(server);
-  await until(() => client.replica.position === 600);
-  const pulls = client.connection.calls.filter(
-    (call) => call.method === 'sync/pull',
-  );
-  assert.strictEqual(pulls.length, 3);
-  assert.strictEqual(client.uplink.link.pulled, 600);
-});
-
-test('Uplink: replaced uplink gets all data again', async () => {
-  const first = createServer();
-  const client = connect(first);
-  message(client.replica, 'm1', 'kept by client');
-  await until(() => first.replica.position === 1);
-  message(first.replica, 'm2', 'from first server');
-  await until(() => client.replica.position === 2);
+test('Uplink: offline changes and missed wakeups reconcile', async (t) => {
+  const server = await createServer(t);
+  const client = await connect(t, server);
   client.connection.close();
-  const second = createServer();
-  const connection = new Connection(second.units);
-  const uplink = new Uplink(client.replica, connection, { name: 'server' });
+  assert.equal(await client.uplink.sync(), false);
+  await message(server.replica, 'm1', 'online');
+  await message(client.replica, 'm2', 'offline');
+  assert.equal(await client.replica.get('m1'), null);
+  assert.equal(await server.replica.get('m2'), null);
+  client.connection.open();
+  await client.uplink.sync();
+  assert.deepEqual(await values(client.replica), await values(server.replica));
+  client.connection.isDropping = true;
+  await message(server.replica, 'm3', 'missed event');
+  assert.equal(await client.replica.get('m3'), null);
+  await client.uplink.sync();
+  assert.deepEqual(await values(client.replica), await values(server.replica));
+});
+
+test('Uplink: a pending flush follows the current selection', async (t) => {
+  let selection = 'old';
+  const server = await createServer(t, ({ client }) => {
+    const version = selection;
+    return {
+      ...serverAccess({ client }),
+      version,
+      outbound: { authorize: ({ id }) => id === version },
+    };
+  });
+  await message(server.replica, 'old', 'former selection');
+  await message(server.replica, 'new', 'current selection');
+  const replica = await openReplica(t);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const remote = server.units.sync;
+  const pull = remote.pull;
+  let first = true;
+  let conflict = true;
+  remote.pull = async (args, context) => {
+    if (!first && conflict) {
+      conflict = false;
+      throw Object.assign(new Error('Sync state changed'), { code: 409 });
+    }
+    const reply = await pull(args, context);
+    if (first) {
+      first = false;
+      entered.resolve();
+      await resume.promise;
+    }
+    return reply;
+  };
+  const connection = new Connection(server.units);
+  let controller = new AbortController();
+  const uplink = new Uplink(replica, connection, {
+    endpoint: 'https://node.example',
+    access() {
+      const version = selection;
+      const { signal } = controller;
+      return {
+        version,
+        outbound: { signal, authorize: () => false },
+        inbound: {
+          signal,
+          authorize: ({ id }) => ({ accept: id === version, sync: false }),
+        },
+      };
+    },
+  });
+  t.after(() => {
+    resume.resolve();
+    uplink.stop();
+    connection.close();
+  });
   uplink.start();
   connection.open();
-  await until(() => second.replica.position === 2);
-  assert.deepStrictEqual(values(second.replica), values(client.replica));
+  const flushed = uplink.sync();
+  await entered.promise;
+  controller.abort();
+  controller = new AbortController();
+  selection = 'new';
+  resume.resolve();
+  assert.equal(await flushed, true);
+  assert.equal(conflict, false);
+  assert.equal(await replica.get('old'), null);
+  assert.equal((await replica.get('new')).content, 'current selection');
 });
 
-test('Uplink: stored cursors continue after restart', async (t) => {
-  const dir = await useTemp(t);
-  const server = createServer();
-  for (let i = 0; i < 10; i++) message(server.replica, `m${i}`, 'text');
-  const replica = await new Replica({ path: dir }).open();
-  const first = connect(server, replica);
-  await until(() => replica.position === 10);
+test('Uplink: read-only and local-only rows stay private', async (t) => {
+  const server = await createServer(t);
+  await message(server.replica, 'remote', 'from server');
+  const client = await connect(t, server);
+  assert.deepEqual(pushIds(client.connection), []);
+  const before = calls(client.connection, 'pull').length;
+  await message(client.replica, 'private', 'keep local', { sync: false });
+  await tick();
+  assert.equal(calls(client.connection, 'pull').length, before);
+  await message(client.replica, 'local', 'from client');
+  await client.uplink.sync();
+  assert.deepEqual(pushIds(client.connection), ['local']);
+  assert.equal(await server.replica.get('private'), null);
+  assert.equal((await server.replica.get('local')).content, 'from client');
+});
+
+test('Uplink: full state exchange uses bounded pages', async (t) => {
+  const server = await createServer(t, serverAccess, {
+    recent: { segments: 1 },
+  });
+  for (let offset = 0; offset < 66; offset += 22) {
+    const batch = Array.from({ length: 22 }, (_, index) => ({
+      op: 'assign',
+      id: `m${offset + index}`,
+      entity: 'message',
+      scope,
+      sync: true,
+      fields: { content: 'history' },
+    }));
+    await server.replica.mutate(batch);
+  }
+  const client = await connect(t, server);
+  const pulls = calls(client.connection, 'pull');
+  const counts = pulls
+    .map(({ reply }) => reply.records.length)
+    .filter((count) => count > 0);
+  assert.deepEqual(counts, [32, 32, 2]);
+  assert.deepEqual(pulls[0].args, {});
+  for (const { args } of pulls.slice(1)) {
+    assert.equal(args.source, server.replica.id);
+    assert.equal(typeof args.cursor, 'string');
+  }
+  assert.deepEqual(await values(client.replica), await values(server.replica));
+});
+
+test('Uplink: only one link and an approved endpoint switch', async (t) => {
+  const first = await createServer(t);
+  const second = await createServer(t);
+  const client = await connect(t, first);
+  const { replica, uplink } = client;
+  await message(replica, 'mine', 'my data');
+  await uplink.sync();
+  await message(first.replica, 'old', 'from old node');
+  await uplink.sync();
+  const connection = new Connection(second.units);
+  t.after(() => connection.close());
+  const options = uplinkOptions('https://new-node.example');
+  const another = new Uplink(replica, connection, options);
+  assert.throws(() => another.start(), /already active/);
+  await assert.rejects(
+    uplink.switch(connection, options, () => false),
+    /not approved/,
+  );
+  assert.equal(uplink.link.endpoint, 'https://node.example');
+  assert.equal(client.connection.listenerCount('open'), 1);
+  connection.open();
+  await uplink.switch(
+    connection,
+    options,
+    (endpoint) => endpoint === options.endpoint,
+  );
+  await uplink.sync();
+  assert.equal(client.connection.listenerCount('open'), 0);
+  assert.equal(uplink.link.endpoint, options.endpoint);
+  assert.equal((await second.replica.get('mine')).content, 'my data');
+  assert.equal(await second.replica.get('old'), null);
+  assert.equal((await replica.get('old')).content, 'from old node');
+});
+
+test('Uplink: restart uses a new authorized cursor', async (t) => {
+  const directory = await useTemp(t);
+  const server = await createServer(t);
+  await message(server.replica, 'm1', 'before restart');
+  const replica = await openReplica(t, { path: directory });
+  const first = await connect(t, server, { replica });
+  assert.equal(replica.position, 1);
   first.uplink.stop();
   first.connection.close();
-  await replica.save();
-  message(server.replica, 'm10', 'new');
-  const restored = await new Replica({ path: dir }).open();
-  const second = connect(server, restored);
-  await until(() => restored.position === 11);
-  const pulls = second.connection.calls.filter(
-    (call) => call.method === 'sync/pull',
-  );
-  assert.deepStrictEqual(pulls[0].args, {
-    source: server.replica.id,
-    position: 10,
-  });
-  assert.deepStrictEqual(pushed(second.connection), []);
+  await replica.close();
+  await message(server.replica, 'm1', 'updated after restart');
+  await message(server.replica, 'm2', 'after restart');
+  const restored = await openReplica(t, { path: directory });
+  const second = await connect(t, server, { replica: restored });
+  assert.deepEqual(calls(second.connection, 'pull')[0].args, {});
+  assert.deepEqual(pushIds(second.connection), []);
+  assert.equal(restored.position, 2);
+  assert.deepEqual(await values(restored), await values(server.replica));
 });
 
-test('Uplink: cleared replica pulls everything again', async () => {
-  const server = createServer();
-  message(server.replica, 'm1', 'hello');
-  const client = connect(server);
-  await until(() => client.replica.position === 1);
-  await client.replica.clear();
-  assert.strictEqual(client.uplink.link.source, '');
-  message(server.replica, 'm2', 'next');
-  await until(() => client.replica.position === 2);
-  assert.deepStrictEqual(values(client.replica), values(server.replica));
-});
-
-test('Uplink: stop removes listeners', async () => {
-  const server = createServer();
-  const client = connect(server);
-  await until(() => client.uplink.link.source === server.replica.id);
-  client.uplink.stop();
-  message(server.replica, 'm1', 'not received');
-  message(client.replica, 'm2', 'not sent');
+test('Uplink: stopping retires service and replica listeners', async (t) => {
+  const server = await createServer(t);
+  const { replica, connection, uplink } = await connect(t, server);
+  uplink.stop();
+  assert.equal(await uplink.sync(), false);
+  assert.equal(connection.listenerCount('open'), 0);
+  assert.equal(connection.api.sync.listenerCount('changed'), 0);
+  await message(server.replica, 'remote', 'not received');
+  await message(replica, 'local', 'not sent');
   await tick();
-  await tick();
-  assert.strictEqual(client.replica.get('m1'), null);
-  assert.strictEqual(server.replica.get('m2'), null);
+  assert.equal(await replica.get('remote'), null);
+  assert.equal(await server.replica.get('local'), null);
 });
 
 class Subscriber extends Emitter {
@@ -179,78 +293,175 @@ class Subscriber extends Emitter {
   }
 }
 
-test('SyncService: events go to subscribed clients', async () => {
-  const replica = new Replica();
-  const service = new SyncService(replica, { unit: 'chat' });
+test('SyncService: scoped wakeups and explicit close', async (t) => {
   const client = new Subscriber();
+  const denied = new Subscriber();
   const other = new Subscriber();
-  assert.strictEqual(await service.api.subscribe({}, { client }), true);
-  assert.strictEqual(await service.api.subscribe({}, { client }), true);
-  assert.strictEqual(await service.api.subscribe({}, {}), false);
-  const delta = message(replica, 'm1', 'hello');
-  const data = { source: replica.id, deltas: [delta], position: 1 };
-  assert.deepStrictEqual(client.events, [{ name: 'chat/log', data }]);
-  assert.ok(Object.isFrozen(client.events[0].data));
-  assert.deepStrictEqual(other.events, []);
-  client.emit('close');
-  message(replica, 'm2', 'after close');
-  assert.strictEqual(client.events.length, 1);
-  await service.api.subscribe({}, { client: other });
-  service.close();
-  message(replica, 'm3', 'after service close');
-  assert.deepStrictEqual(other.events, []);
-});
-
-test('SyncService: pull and push contract', async () => {
-  const replica = new Replica();
-  const service = new SyncService(replica, { name: 'tab' });
-  message(replica, 'm1', 'hello');
-  const foreign = await service.api.pull({ source: 'other', position: 1 });
-  assert.strictEqual(foreign.source, replica.id);
-  assert.strictEqual(foreign.deltas.length, 1);
-  assert.strictEqual(foreign.more, false);
-  const known = await service.api.pull({ source: replica.id, position: 1 });
-  assert.deepStrictEqual(known.deltas, []);
-  const other = new Replica();
-  const delta = message(other, 'm2', 'pushed');
-  const reply = await service.api.push({ deltas: [delta, delta] });
-  assert.deepStrictEqual(reply, {
+  const access = ({ client: target }) => {
+    if (target === denied) return null;
+    const allowed = target === client;
+    return {
+      version: 'filter',
+      outbound: { authorize: ({ scope }) => allowed && scope === 'allowed' },
+    };
+  };
+  const { service, replica } = await createServer(t, access);
+  assert.deepEqual(await service.api.subscribe({}, { client }), {
     source: replica.id,
-    position: 2,
-    applied: 1,
   });
-  assert.strictEqual(replica.origin(1), 'tab');
-  await assert.rejects(service.api.push({ deltas: 'x' }), { code: 400 });
-  const many = new Array(2000).fill(delta);
-  await assert.rejects(service.api.push({ deltas: many }), { code: 400 });
+  await service.api.subscribe({}, { client });
+  await service.api.subscribe({}, { client: other });
+  await assert.rejects(service.api.subscribe({}, {}), { code: 403 });
+  await assert.rejects(service.api.subscribe({}, { client: denied }), {
+    code: 403,
+  });
+  await message(replica, 'm1', 'allowed', { scope: 'allowed' });
+  await until(() => client.events.length === 1);
+  assert.deepEqual(client.events, [{ name: 'sync/changed', data: null }]);
+  assert.deepEqual(other.events, []);
+  await client.emit('close');
+  await message(replica, 'm2', 'after disconnect', { scope: 'allowed' });
+  service.close();
+  await message(replica, 'm3', 'after service close', { scope: 'allowed' });
+  assert.equal(client.events.length, 1);
+  assert.deepEqual(other.events, []);
 });
 
-test('Uplink: following uplink clears with it', async () => {
-  const server = createServer();
-  message(server.replica, 'm1', 'hello');
-  const replica = new Replica();
-  const connection = new Connection(server.units);
-  const options = { name: 'server', clear: 'follow' };
-  const uplink = new Uplink(replica, connection, options);
-  uplink.start();
-  connection.open();
-  await until(() => replica.position === 1);
-  let cleared = 0;
-  replica.on('clear', () => cleared++);
-  await server.replica.clear();
-  await until(() => cleared === 1);
-  await until(() => uplink.link.source === server.replica.id);
-  await uplink.flush();
-  assert.strictEqual(replica.size, 0);
-  assert.strictEqual(server.replica.size, 0);
+test('SyncService: new selections reconcile tombstones', async (t) => {
+  const a = { client: new Subscriber() };
+  const b = { client: new Subscriber() };
+  const aPolicy = { version: 'a', scope: 'alpha' };
+  const bPolicy = { version: 'b', scope: 'beta' };
+  const access = ({ client }) => {
+    const selected = client === a.client ? aPolicy : bPolicy;
+    return {
+      version: selected.version,
+      outbound: { authorize: ({ scope }) => scope === selected.scope },
+    };
+  };
+  const { replica, service } = await createServer(t, access);
+  await message(replica, 'alpha', 'a', { scope: 'alpha' });
+  await message(replica, 'beta', 'b', { scope: 'beta' });
+  await message(replica, 'local', 'private', { scope: 'beta', sync: false });
+  const pull = (context, cursor) => service.api.pull(cursor, context);
+  const first = await pull(a);
+  const second = await pull(b);
+  const ids = (page) => page.records.map(({ id }) => id);
+  assert.deepEqual(ids(first), ['alpha']);
+  assert.deepEqual(ids(second), ['beta']);
+  await replica.mutate([
+    { op: 'delete', entity: 'message', id: 'beta', scope: 'beta' },
+  ]);
+  const previous = { source: first.source, cursor: first.cursor };
+  const unchanged = await pull(a, previous);
+  assert.deepEqual(ids(unchanged), []);
+  aPolicy.scope = 'beta';
+  aPolicy.version = 'new';
+  const changed = await pull(a, {
+    source: unchanged.source,
+    cursor: unchanged.cursor,
+  });
+  assert.deepEqual(ids(changed), ['beta']);
+  assert.equal(changed.records[0].deleted, true);
+  aPolicy.version = 'revoked';
+  aPolicy.scope = '';
+  const revoked = await pull(a, {
+    source: changed.source,
+    cursor: changed.cursor,
+  });
+  assert.deepEqual(ids(revoked), []);
 });
 
-test('Uplink: cleared uplink gets data back by default', async () => {
-  const server = createServer();
-  message(server.replica, 'm1', 'hello');
-  const client = connect(server);
-  await until(() => client.replica.position === 1);
-  await server.replica.clear();
-  await until(() => server.replica.get('m1') !== null);
-  assert.strictEqual(client.replica.size, 1);
+test('SyncService: stale grants deny reads and writes', async (t) => {
+  const context = { client: new Subscriber() };
+  let entered = Promise.withResolvers();
+  let release = Promise.withResolvers();
+  let version = 'old';
+  const pause = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  const access = () => ({
+    version,
+    outbound: {
+      async authorize() {
+        await pause();
+        return true;
+      },
+    },
+    inbound: {
+      async authorize() {
+        await pause();
+        return { accept: true, sync: false };
+      },
+    },
+  });
+  const { replica, service } = await createServer(t, access);
+  await message(replica, 'visible', 'before');
+  const pulling = service.api.pull({}, context);
+  const rejected = assert.rejects(pulling, { code: 409 });
+  await entered.promise;
+  version = 'new';
+  release.resolve();
+  await rejected;
+  const source = await openReplica(t);
+  await message(source, 'incoming', 'from source');
+  const records = await exported(source);
+  entered = Promise.withResolvers();
+  release = Promise.withResolvers();
+  const pushing = service.api.push({ records }, context);
+  const refused = assert.rejects(pushing, { code: 409 });
+  await entered.promise;
+  version = 'revoked';
+  release.resolve();
+  await refused;
+  assert.equal(await replica.get('incoming'), null);
+  assert.equal(replica.position, 1);
+});
+
+test('SyncService: atomic inbound validation and local policy', async (t) => {
+  const accepted = new Subscriber();
+  const access = ({ client }) =>
+    client === accepted && {
+      version: 'inbound',
+      outbound: { authorize: allow },
+      inbound: {
+        authorize: ({ scope }) => ({
+          accept: scope === 'allowed',
+          sync: false,
+        }),
+      },
+    };
+  const { replica, service } = await createServer(t, access);
+  const source = await openReplica(t);
+  await message(source, 'good', 'incoming', { scope: 'allowed' });
+  await message(source, 'bad', 'forbidden', { scope: 'denied' });
+  const wire = await exported(source);
+  const good = wire.find(({ id }) => id === 'good');
+  const bad = wire.find(({ id }) => id === 'bad');
+  const context = { client: accepted };
+  await assert.rejects(
+    service.api.push({ records: [good, bad] }, context),
+    /denied/,
+  );
+  assert.equal(replica.position, 0);
+  assert.equal(await replica.get('good'), null);
+  await assert.rejects(service.api.push({ records: 'x' }, context), {
+    code: 400,
+  });
+  await assert.rejects(
+    service.api.push({ records: Array(33).fill(good) }, context),
+    { code: 400 },
+  );
+  await assert.rejects(
+    service.api.push({ records: [good] }, { client: new Subscriber() }),
+    { code: 403 },
+  );
+  const result = await service.api.push(
+    { records: [{ ...good, sync: true }] },
+    context,
+  );
+  assert.deepEqual(result, { accepted: true, applied: 1 });
+  assert.equal((await replica.get('good')).content, 'incoming');
+  assert.deepEqual((await service.api.pull({}, context)).records, []);
 });

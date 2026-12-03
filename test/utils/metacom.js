@@ -11,10 +11,11 @@ const copy = (data) => {
 
 const tick = () => timers.setImmediate();
 
-const until = async (check, attempts = 200) => {
-  for (let i = 0; i < attempts; i++) {
-    if (check()) return;
-    await tick();
+const until = async (check, timeout = 5000) => {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (await check()) return;
+    await timers.setTimeout(10);
   }
   throw new Error('Condition is not reached');
 };
@@ -76,12 +77,16 @@ class Connection extends Emitter {
 
   async #call(unit, name, args) {
     if (!this.active) throw new Error('Not connected');
-    this.calls.push({ method: `${unit}/${name}`, args: copy(args) });
+    const call = { method: `${unit}/${name}`, args: copy(args), reply: null };
+    this.calls.push(call);
     const handler = this.#units[unit][name];
     const context = { client: this.#client };
     await tick();
     const result = await handler(copy(args), context);
-    if (!this.active) throw new Error('Connection closed');
+    if (!this.active || this.#client !== context.client) {
+      throw new Error('Connection closed');
+    }
+    call.reply = copy(result);
     return copy(result);
   }
 

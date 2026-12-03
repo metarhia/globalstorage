@@ -78,96 +78,98 @@ diff(previous, state); // { likes: { $counter: { inc: { r1: 1 }, dec: {} } } }
 
 ### Replica
 
-`Replica` keeps records as CRDT states and logs every delta that changed
-them. Deltas are envelopes `{ id, entity, target, data }`: `target` is the
-record id and `data` is a CRDT delta for it. A delta that adds nothing to the
-state is not logged, so deltas going around between replicas stop.
+Open a replica with a filesystem path on Node.js or an origin-private
+filesystem path in a browser worker. Each root has one writer. Give a new
+installation its own root. A root written in the previous replica-log format
+needs a separate export and import workflow.
 
 ```js
-const chat = await new Replica({ path: 'chat', validate }).open();
-chat.assign('message', id, { username, content, timestamp });
-chat.increment('message', id, ['reactions', 'like']);
-chat.get(id); // { username, content, timestamp, reactions: { like: 1 } }
-chat.on('log', ({ deltas, position, origin }) => {});
-const fresh = chat.merge(deltasFromPeer, 'peer');
+const replica = await new Replica({ path: './data' }).open();
+const scope = 'workspace-1';
+await replica.assign('note', 'note-12', { title: 'Meeting notes' }, { scope });
+const note = await replica.read('note-12');
+const page = await replica.query({ entity: 'note', scope });
+await replica.close();
 ```
 
-Without `path` the replica lives in memory. With `path` it is stored by
-`fsi`: OPFS in browsers and the file system in Node.js. The log is split into
-segments of 256 deltas, `meta.json` keeps the replica id, log length, and link
-cursors. Segments are read in parallel on open; cursors are saved with the
-next log write or a second later, a stale cursor only repeats a pull or push. On open the log is replayed, and a log shorter than recorded gets a
-new replica id, so other replicas send their data again.
+Mutations resolve after commit and emit a `change` event with the affected
+views, local generation, and origin. Use `mutate` to commit related records
+together. Use `expectedRevision` for a conditional update at this writer.
+A mutation batch also accepts an abort signal and a final authorization callback
+that must complete before the durable intent is published.
+`read` returns the materialized value and revision metadata, and `state`
+returns the canonical CRDT state. Register values support JSON strings, finite
+numbers, booleans, null, arrays, and plain objects. A null LWW value removes
+the corresponding field from the materialized view.
 
-| Member                                     | Description                                     |
-| ------------------------------------------ | ----------------------------------------------- |
-| `open()`                                   | Loads a stored replica, required before changes |
-| `id`                                       | Replica id, used for own registers and counters |
-| `position`                                 | Log length                                      |
-| `get(target)`, `keys(entity?)`, `size`     | Materialized records, ids of an entity          |
-| `state(target)`                            | CRDT state of a record                          |
-| `assign(entity, target, fields)`           | Own write of registers, returns the delta       |
-| `increment(entity, target, path, amount?)` | Own counter change, returns the delta           |
-| `merge(deltas, origin?)`                   | Applies deltas from elsewhere, returns fresh    |
-| `since(position, limit?)`                  | `{ deltas, position }` for other replicas       |
-| `origin(position)`                         | Where a logged delta came from                  |
-| `getLink(name)`, `setLink(name, link)`     | Stored `{ source, pulled, pushed }` cursors     |
-| `clear()`                                  | Removes data and takes a new replica id         |
-| `cleared`                                  | Ids of logs cleared on purpose, the latest last |
-| `save()`                                   | Waits for pending writes                        |
+The `strategy(entity)` option selects mutable, immutable, or versioned state.
+Versioned resources retain immutable revisions with predecessor IDs and expose
+current heads. A reconciliation revision can explicitly name multiple parents.
+Revision hashes identify canonical state. Use a synchronization policy or
+independent signature when authority matters.
 
-Events: `log` with `{ deltas, position, origin }` after fresh deltas,
-`clear`, and `error` for failed background writes. `validate(delta)` is an
-optional application check, it runs after the CRDT shape check.
+Records are sharded JSON files. Rebuildable indexes narrow queries by scope
+and entity, and a bounded recovery intent makes interrupted commits
+recoverable. The default lazy mode loads record bodies as needed. Eager mode
+preloads the initial cache. Node uses flushed staged files and atomic
+replacements on supported local filesystems. Browser durability follows
+completed OPFS writes and its platform guarantees.
+
+Field filters support scalar equality, inequality, range, and existence.
+Sorting uses a record-ID tie-breaker and orders null and missing values after
+other scalar values. Pages represent the current committed data at each read.
+A changing record can move between pages. Pass an authorization callback
+before using queries to answer remote callers.
+
+### Binary resources
+
+Start a local recording with `beginBinary` and append bytes with
+`appendBinary`. To receive a file, supply its verified manifest at begin,
+write verified chunks by index, and use `resumeBinary` to recheck progress.
+`publishBinary` seals the bytes and commits a logical reference in a record.
+Authorized reads and manifest requests use the record ID. For a versioned
+file, provide the desired immutable revision ID.
+
+Finalized bytes are native files shared by identical content inside a
+namespace. Transfer chunks use SHA-256. Whole-file identifiers use a
+SHA-256 Merkle tree with fixed 1 MiB leaves, so identifiers are independent
+of the transfer chunk size. Manifests live in bounded sidecars. The
+maximum file size is 64 GiB. A browser service worker can attach a dedicated
+worker to write the same OPFS partial file through exclusive sync access
+handles. When the helper is unavailable, completed writable streams provide
+the durability boundary and the browser may stage a copy on each flush.
+Disk space and throughput depend on the browser and filesystem.
 
 ### Sync over Metacom
 
-`SyncService` serves a replica as a [metacom](https://github.com/metarhia/metacom)
-unit and `Uplink` syncs another replica with it. Globalstorage does not
-create connections: pass a metacom server, `MetacomProxy`, `MetacomPeer`, or
-client connection you already have, so one protocol works from server to
-service worker, to tabs, and between peers over WebRTC.
+`SyncService` serves one replica over an existing Metacom unit.
+`Uplink` uses one active connection for that replica. Supply an access
+callback that returns a policy version and per-direction authorizers for
+each verified counterparty. Outbound and inbound policies can encode and
+decode protected records. Application code owns proof verification, E2EE,
+identity, resource selection, and revocation.
 
 ```js
-// Node.js: metacom application unit
-const replica = await new Replica({ path: './data' }).open();
-const service = new SyncService(replica, { unit: 'sync' });
-const api = { sync: service.api };
-
-// Browser or Node.js client
-const local = new Replica();
-const metacom = Metacom.create('wss://example.com/api');
-const uplink = new Uplink(local, metacom, { unit: 'sync', name: 'server' });
+const service = new SyncService(replica, { unit: 'sync', access });
+const uplink = new Uplink(replica, metacom, {
+  unit: 'sync',
+  endpoint: verifiedEndpoint,
+  access: accessForUplink,
+});
 uplink.start();
-await metacom.open();
 ```
 
-| Call                         | Result                                           |
-| ---------------------------- | ------------------------------------------------ |
-| `subscribe()`                | Caller's `context.client` receives `<unit>/log`  |
-| `pull({ source, position })` | `{ source, deltas, position, more, cleared }`    |
-| `push({ deltas })`           | `{ source, position, applied }` after merge      |
-| event `log`                  | `{ source, deltas, position }` with fresh deltas |
-
-`source` is the served replica id: a cursor is a position in that replica's
-log. When the id changes, the uplink cleared, lost, or replaced its log:
-`Uplink` pulls from zero and pushes its whole log again. With option
-`clear: 'follow'` an uplink cleared on purpose (its old id is in `cleared`)
-clears this replica too, so a local cache follows the clear instead of
-filling the uplink again. SyncService sends an empty `log` event with the
-new id when its replica is cleared, so subscribers learn it at once. An event that does not
-continue the cursor makes `Uplink` pull. Own deltas are pushed after each
-connect and each change, deltas received from the uplink are not pushed back.
-Cursors are kept in replica links under the uplink `name`.
-
-`SyncService` options: `unit` (`'sync'`) names the `log` event, and `name`
-(`'downlink'`) marks the origin of pushed deltas. `subscribe` keeps
-`context.client` of the caller until its `close` event: metacom server,
-`MetacomProxy`, and `MetacomPeer` handlers all have it. Event data is frozen,
-so metacom serializes an event once for all subscribers. `Uplink` options: `unit`
-(`'sync'`), `name` (`'uplink'`), and `clear` (`'resend'` or `'follow'`). `start()` and `stop()` attach and detach
-its listeners; `sync()`, `pull()`, and `flush()` resolve to `true` when
-everything is sent.
+Records begin locally eligible for local reads only. An application sets
+`sync: true` when its local rules allow replication. The record must also pass
+the current link's selection and authorization policy to leave the
+installation. A new connection, changed selection, or a cursor outside the
+recent cache reconciles authorized CRDT state in bounded pages. Each push is
+acknowledged after durable acceptance. The `changed` event carries a hint
+for authorized records, while pulls use opaque connection-local cursors. In
+Replica options, `recent` bounds the recent-state cache. It accepts up to
+16 segments, up to 2 MiB per segment, and a maximum age of 24 hours. The
+defaults are 16 segments, 2 MiB and 10 minutes. Setting a limit to zero
+uses materialized state reconciliation for missed changes.
 
 ### Ideal For
 
