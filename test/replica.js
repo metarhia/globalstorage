@@ -289,7 +289,7 @@ test('Replica: committed intent recovers a batch once', async (t) => {
         throw new Error('Interrupted after intent');
       }
       await original(root, name, content);
-      if (root === path.join(dir, 'recovery') && name === 'active.json') {
+      if (name === 'active.json' && path.relative(dir, root) === 'recovery') {
         intended = true;
       }
     },
