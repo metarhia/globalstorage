@@ -386,15 +386,81 @@ const isDelta = (delta, depth = 0) => {
   return true;
 };
 
-// fsi-browser.js
+// fsi-common.js
 
 const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const MAX_WRITE_BYTES = 4 * 1024 * 1024;
+const storageDecoder = new TextDecoder('utf-8', {
+  fatal: true,
+  ignoreBOM: true,
+});
+
+const fileName = (name) => {
+  if (
+    typeof name !== 'string' ||
+    !/^[A-Za-z0-9_.-]{1,255}$/.test(name) ||
+    name.endsWith('.') ||
+    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(name)
+  ) {
+    throw new TypeError('Invalid storage filename');
+  }
+};
+
+const validateReadLimit = (maxBytes) => {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError('Invalid storage read limit');
+  }
+};
+
+const checkReadSize = (size, maxBytes) => {
+  if (size > maxBytes) throw new RangeError('Storage file exceeds read limit');
+};
+
+const validateStorageText = (content) => {
+  if (typeof content !== 'string') throw new TypeError('Expected storage text');
+};
+
+const validateRange = (offset, length) => {
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !Number.isSafeInteger(length) ||
+    length < 0 ||
+    !Number.isSafeInteger(offset + length)
+  ) {
+    throw new RangeError('Invalid storage byte range');
+  }
+};
+
+const validateWriteRange = (bytes, offset) => {
+  if (!(bytes instanceof Uint8Array) || bytes.length > MAX_WRITE_BYTES) {
+    throw new TypeError('Expected a bounded storage byte buffer');
+  }
+  validateRange(offset, bytes.length);
+};
+
+const reserveStorageWrite = (
+  active,
+  key,
+  message = 'Storage replacement in progress',
+) => {
+  if (active.has(key)) throw new Error(message);
+  active.add(key);
+  return () => active.delete(key);
+};
+
+const yieldWorker = () =>
+  globalThis.scheduler?.yield?.() ??
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+// fsi-browser.js
+
 const DIRECTORY_CACHE_SIZE = 64;
 const COPY_MARKERS = '.globalstorage-copy';
 const directories = new Map();
 const replacements = new Set();
-const sealing = new Set();
 
 const ifMissing = (error, value) => {
   if (error.name === 'NotFoundError') return value;
@@ -407,17 +473,6 @@ const pathParts = (dir) => {
     throw new TypeError('Invalid storage directory');
   }
   return parts;
-};
-
-const fileName = (name) => {
-  if (
-    typeof name !== 'string' ||
-    !/^[A-Za-z0-9_.-]{1,255}$/.test(name) ||
-    name.endsWith('.') ||
-    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(name)
-  ) {
-    throw new TypeError('Invalid storage filename');
-  }
 };
 
 const storageDir = async (dir, create = false) => {
@@ -485,19 +540,12 @@ const entries = async function* (dir) {
 
 const readDurable = async (dir, name, maxBytes = MAX_TEXT_BYTES) => {
   fileName(name);
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
-    throw new RangeError('Invalid storage read limit');
-  }
+  validateReadLimit(maxBytes);
   const handle = await storageFile(dir, name);
   if (!handle) return null;
   const file = await handle.getFile();
-  if (file.size > maxBytes) {
-    throw new RangeError('Storage file exceeds read limit');
-  }
-  const bytes = await file.arrayBuffer();
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-    bytes,
-  );
+  checkReadSize(file.size, maxBytes);
+  return storageDecoder.decode(await file.arrayBuffer());
 };
 
 const moveFile = async (source, ...destination) => {
@@ -513,12 +561,8 @@ const moveFile = async (source, ...destination) => {
 
 const writeDurable = async (dir, name, content, signal) => {
   fileName(name);
-  if (typeof content !== 'string') throw new TypeError('Expected storage text');
-  const key = storageKey(dir, name);
-  if (replacements.has(key)) {
-    throw new Error('Storage replacement in progress');
-  }
-  replacements.add(key);
+  validateStorageText(content);
+  const release = reserveStorageWrite(replacements, storageKey(dir, name));
   try {
     const directory = await storageDir(dir, true);
     const existing = await openFile(directory, name);
@@ -533,7 +577,7 @@ const writeDurable = async (dir, name, content, signal) => {
       throw error;
     }
   } finally {
-    replacements.delete(key);
+    release();
   }
 };
 
@@ -549,40 +593,21 @@ const acquireWriter = async (dir) => {
   if (!locks) throw new Error('Web Locks are required for storage ownership');
   const ready = Promise.withResolvers();
   const done = Promise.withResolvers();
-  const wait = new AbortController();
-  const timeout = setTimeout(() => {
-    wait.abort(new Error('Storage already has a writer'));
-  }, 15_000);
-  try {
-    const lease = locks.request(
-      name,
-      { mode: 'exclusive', signal: wait.signal },
-      () => {
-        ready.resolve();
-        return done.promise;
-      },
+  const signal = AbortSignal.timeout(15_000);
+  const lease = locks.request(name, { signal }, () => {
+    ready.resolve();
+    return done.promise;
+  });
+  lease.catch((error) => {
+    ready.reject(
+      signal.aborted ? new Error('Storage already has a writer') : error,
     );
-    lease.catch(ready.reject);
-    await ready.promise;
-    return () => {
-      done.resolve();
-      return lease;
-    };
-  } finally {
-    clearTimeout(timeout);
-  }
-};
-
-const validateRange = (offset, length) => {
-  if (
-    !Number.isSafeInteger(offset) ||
-    offset < 0 ||
-    !Number.isSafeInteger(length) ||
-    length < 0 ||
-    !Number.isSafeInteger(offset + length)
-  ) {
-    throw new RangeError('Invalid storage byte range');
-  }
+  });
+  await ready.promise;
+  return () => {
+    done.resolve();
+    return lease;
+  };
 };
 
 const openAccess = (handle) => {
@@ -611,12 +636,6 @@ const writeExact = (access, bytes, offset) => {
     written += count;
   }
 };
-
-const yieldWorker = () =>
-  globalThis.scheduler?.yield?.() ??
-  new Promise((resolve) => {
-    setTimeout(resolve, 0);
-  });
 
 const copyMarkers = (directory, create = false) =>
   directory
@@ -665,10 +684,7 @@ const openBinary = async (
       access.truncate(size);
     },
     async write(bytes, offset) {
-      if (!(bytes instanceof Uint8Array) || bytes.length > MAX_WRITE_BYTES) {
-        throw new TypeError('Expected a bounded storage byte buffer');
-      }
-      validateRange(offset, bytes.length);
+      validateWriteRange(bytes, offset);
       writeExact(access, bytes, offset);
     },
     async flush() {
@@ -733,9 +749,11 @@ const sealBinary = async (
   const sourceDirectory = await storageDir(sourceDir);
   const source = await binaryFile(sourceDirectory, sourceName);
   if (!source) throw new Error('Storage source does not exist');
-  const key = storageKey(dir, name);
-  if (sealing.has(key)) throw new Error('Storage seal in progress');
-  sealing.add(key);
+  const release = reserveStorageWrite(
+    replacements,
+    storageKey(dir, name),
+    'Storage seal in progress',
+  );
   try {
     const directory = await storageDir(dir, true);
     const markers = await copyMarkers(directory);
@@ -751,7 +769,7 @@ const sealBinary = async (
     await copyBinary(source, directory, name, signal);
     return true;
   } finally {
-    sealing.delete(key);
+    release();
   }
 };
 
@@ -933,6 +951,7 @@ const BINARY_PENDING = /^p-([a-z0-9][a-z0-9_-]{0,127})\.json$/;
 const BINARY_DIGEST = /^[a-f0-9]{64}$/;
 const BINARY_SHARD = /^[a-f0-9]{2}$/;
 const BINARY_BLOB = /^([a-f0-9]{64})\.(?:bin|json)$/;
+const BINARY_UNRECOVERED = Symbol('unrecovered');
 const binaryEncoder = new TextEncoder();
 
 const binaryHash = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -996,6 +1015,11 @@ const binarySameManifest = (left, right) =>
     left.chunkSize === right.chunkSize &&
     left.chunks.every((digest, index) => digest === right.chunks[index]));
 
+const binarySameReference = (left, right) =>
+  left?.namespace === right.namespace &&
+  left.digest === right.digest &&
+  left.size === right.size;
+
 const binaryReadJson = async (dir, name) => {
   const raw = await fsi.readDurable(dir, name, BINARY_METADATA_LIMIT);
   if (raw === null || raw === '') return null;
@@ -1010,11 +1034,7 @@ const binarySealedManifest = async ({ dir, meta }, reference) => {
   const value = await binaryReadJson(dir, meta);
   if (!value) return null;
   const manifest = binaryManifest(value);
-  if (
-    value.namespace !== reference.namespace ||
-    manifest.digest !== reference.digest ||
-    manifest.size !== reference.size
-  ) {
+  if (!binarySameReference(value, reference)) {
     throw new Error('Sealed binary manifest does not match its reference');
   }
   return manifest;
@@ -1074,6 +1094,11 @@ const binaryRemoveRange = (ranges, start, end) => {
 const binaryChunkLength = ({ size, chunkSize }, index) =>
   Math.min(chunkSize, size - index * chunkSize);
 
+const binaryChunkRange = (manifest, index) => ({
+  offset: index * manifest.chunkSize,
+  length: binaryChunkLength(manifest, index),
+});
+
 const binaryReceived = ({ manifest, ranges }) => {
   if (!manifest) return [];
   const { size, chunkSize } = manifest;
@@ -1111,10 +1136,7 @@ const binaryBlocks = async function* (file, { offset = 0, length, signal }) {
     yield bytes;
     offset += bytes.length;
     if (globalThis.WorkerGlobalScope && offset >= nextYield && offset < end) {
-      await (globalThis.scheduler?.yield?.() ??
-        new Promise((resolve) => {
-          setTimeout(resolve, 0);
-        }));
+      await yieldWorker();
       nextYield = offset + BINARY_MAX_CHUNK;
     }
   }
@@ -1187,7 +1209,6 @@ class BinaryFiles {
   #stopping = new AbortController();
   #entries = new Map();
   #intents = new Map();
-  #recovered = new Set();
   #streams = new Map();
   #collections = new Set();
   #queuedBytes = 0;
@@ -1227,12 +1248,10 @@ class BinaryFiles {
       if (!match) continue;
       const state = await this.#loadState(match[1]);
       if (!state) continue;
-      const key =
-        state.seal &&
-        this.#location({
-          namespace: state.namespace,
-          digest: state.seal.digest,
-        }).key;
+      const { seal, namespace } = state;
+      const key = seal
+        ? this.#location({ namespace, digest: seal.digest }).key
+        : BINARY_UNRECOVERED;
       this.#intents.set(state.id, key);
     }
   }
@@ -1489,7 +1508,6 @@ class BinaryFiles {
           entry.state = undefined;
           throw error;
         }
-        this.#recovered.add(id);
       }
       if (signal.aborted) {
         if (entry.users === 0) await this.#release(entry);
@@ -1502,7 +1520,7 @@ class BinaryFiles {
   async #recover(entry, signal) {
     const state = entry.state;
     const { id, manifest, ranges } = state;
-    if (this.#recovered.has(id)) return;
+    if (this.#intents.get(id) !== BINARY_UNRECOVERED) return;
     if (ranges.length > 0) {
       const file = await this.#openPart(entry, false);
       const actual = await file?.size();
@@ -1511,8 +1529,7 @@ class BinaryFiles {
       if (manifest) {
         for (const index of binaryReceived(state)) {
           signal?.throwIfAborted();
-          const offset = index * manifest.chunkSize;
-          const length = binaryChunkLength(manifest, index);
+          const { offset, length } = binaryChunkRange(manifest, index);
           if (offset + length > size) break;
           const hash = await binaryRangeHash(file, {
             offset,
@@ -1540,7 +1557,7 @@ class BinaryFiles {
         await this.#saveState(entry, { ...state, ranges: confirmed });
       }
     }
-    this.#recovered.add(id);
+    this.#intents.set(id, null);
   }
 
   async #openSealed(reference, signal) {
@@ -1915,20 +1932,19 @@ class BinaryFiles {
       entry.intentSaved = false;
       entry.sourceVerified = true;
     }
-    return this.#finishSeal(entry, signal);
+    await this.#finishSeal(entry, signal);
+    const { namespace, seal: manifest } = entry.state;
+    const { size, digest } = manifest;
+    return { namespace, size, digest, manifest: structuredClone(manifest) };
   }
 
   async #finishSeal(entry, signal) {
+    if (entry.finished) return;
     const state = entry.state;
     const manifest = state.seal;
     const { namespace, id } = state;
     const { size, digest } = manifest;
     const reference = { namespace, size, digest };
-    const result = () => ({
-      ...reference,
-      manifest: structuredClone(manifest),
-    });
-    if (entry.finished) return result();
     const location = this.#location(reference);
     const blob = this.#entry(location.key);
     await this.#run(blob, async () => {
@@ -1980,7 +1996,6 @@ class BinaryFiles {
       }
       entry.finished = true;
     });
-    return result();
   }
 
   async #removePending(entry) {
@@ -1989,7 +2004,6 @@ class BinaryFiles {
     await fsi.removeDurable(this.#pending, entry.part);
     await fsi.removeDurable(this.#pending, `p-${id}.json`);
     this.#intents.delete(id);
-    this.#recovered.delete(id);
     entry.state = null;
     entry.finished = false;
     entry.intentSaved = false;
@@ -2136,14 +2150,11 @@ class BinaryFiles {
 
 // binary-sync.js
 
-const MAX_TRANSFER_CHUNK = 4 * 1024 * 1024;
-const MAX_TRANSFER_CHUNKS = 16_384;
 const MAX_TRANSFER_PARALLEL = 8;
 const TRANSFER_TIMEOUT = 30_000;
 const TRANSFER_NONCE_BYTES = 12;
 const TRANSFER_AUTH_BYTES = TRANSFER_NONCE_BYTES + 16;
 const TRANSFER_FRAME_BYTES = 64 * 1024;
-const TRANSFER_DIGEST = /^[0-9a-f]{64}$/;
 const transferEncoder = new TextEncoder();
 const activeDownloads = new WeakMap();
 const activeServes = new WeakMap();
@@ -2163,13 +2174,15 @@ const sendBinaryStream = async (
   const active = signal
     ? AbortSignal.any([signal, abort.signal])
     : abort.signal;
-  const stop = () => void stopBinaryStream(stream);
+  let stopped;
+  const stop = () => (stopped ??= stopBinaryStream(stream));
   stream.on?.('close', close);
   active.addEventListener('abort', stop, { once: true });
   try {
     active.throwIfAborted();
     let sent = 0;
-    for await (const bytes of source) {
+    const bytesSource = typeof source === 'function' ? source(active) : source;
+    for await (const bytes of bytesSource) {
       await check?.(sent);
       active.throwIfAborted();
       sent += bytes.length;
@@ -2185,7 +2198,7 @@ const sendBinaryStream = async (
     active.throwIfAborted();
     await stream.end();
   } catch (error) {
-    await stopBinaryStream(stream);
+    await stop();
     throw error;
   } finally {
     stream.off?.('close', close);
@@ -2194,7 +2207,7 @@ const sendBinaryStream = async (
 };
 
 const validTransferLength = (length) =>
-  Number.isSafeInteger(length) && length > 0 && length <= MAX_TRANSFER_CHUNK;
+  Number.isSafeInteger(length) && length > 0 && length <= BINARY_MAX_CHUNK;
 
 const collectTransferBytes = async (source, length, signal) => {
   const bytes = new Uint8Array(length);
@@ -2235,31 +2248,31 @@ const checkStreamReceipt = (result, id, size) => {
 };
 
 const readTransferStream = async (stream, length, signal, start) => {
-  try {
-    const [bytes] = await withTransferAbort(signal, () =>
-      Promise.all([collectTransferBytes(stream, length, signal), start?.()]),
-    );
-    signal?.throwIfAborted();
-    return bytes;
-  } catch (error) {
-    await stopBinaryStream(stream);
-    throw error;
-  }
+  const [bytes] = await withTransferAbort(signal, () =>
+    Promise.all([collectTransferBytes(stream, length, signal), start?.()]),
+  );
+  signal?.throwIfAborted();
+  return bytes;
 };
 
 const receiveBinaryChunk = async (client, request, length, { signal } = {}) => {
   if (
     !Number.isSafeInteger(length) ||
     length <= 0 ||
-    length > MAX_TRANSFER_CHUNK + TRANSFER_AUTH_BYTES
+    length > BINARY_MAX_CHUNK + TRANSFER_AUTH_BYTES
   ) {
     throw new RangeError('Invalid binary range length');
   }
   signal?.throwIfAborted();
   const stream = client.createReadable();
-  return readTransferStream(stream, length, signal, async () => {
-    checkStreamReceipt(await request(stream.id), stream.id, length);
-  });
+  try {
+    return await readTransferStream(stream, length, signal, async () => {
+      checkStreamReceipt(await request(stream.id), stream.id, length);
+    });
+  } catch (error) {
+    await stopBinaryStream(stream);
+    throw error;
+  }
 };
 
 const transferBinaryChunks = async (
@@ -2289,10 +2302,9 @@ const transferBinaryChunks = async (
       }
     } catch (error) {
       controller.abort(error);
-      throw error;
     }
   };
-  await Promise.allSettled(
+  await Promise.all(
     Array.from({ length: Math.min(concurrency, missing.length) }, transfer),
   );
   active.throwIfAborted();
@@ -2303,30 +2315,34 @@ const missingTransferChunks = ({ manifest, received }) => {
   return Array.from(manifest.chunks.keys()).filter((i) => !confirmed.has(i));
 };
 
-const transferChunkRange = ({ size, chunkSize }, index) => {
-  const offset = index * chunkSize;
-  return { offset, length: Math.min(chunkSize, size - offset) };
-};
-
-const downloadBinary = async (file, source, options = {}) => {
+const downloadPending = async (file, state, source, options) => {
   options.signal?.throwIfAborted();
-  const state = await file.progress();
   if (state.sealed) return;
   const { manifest } = state;
   if (!manifest) throw new Error('Binary download requires a manifest');
   const write = async (index, signal) => {
-    const { offset, length } = transferChunkRange(manifest, index);
-    const bytes = await source(index, length, signal);
+    const range = binaryChunkRange(manifest, index);
+    const bytes = await source({ index, ...range }, signal);
     signal.throwIfAborted();
-    if (!(bytes instanceof Uint8Array) || bytes.length !== length) {
+    if (!(bytes instanceof Uint8Array) || bytes.length !== range.length) {
       throw new Error('Unexpected binary chunk size');
     }
-    await file.write(bytes, offset, { signal });
+    await file.write(bytes, range.offset, { signal });
   };
   await transferBinaryChunks(
     missingTransferChunks(state),
     manifest.chunks.length,
     write,
+    options,
+  );
+};
+
+const downloadBinary = async (file, source, options = {}) => {
+  options.signal?.throwIfAborted();
+  return downloadPending(
+    file,
+    await file.progress(),
+    ({ index, length }, signal) => source(index, length, signal),
     options,
   );
 };
@@ -2339,11 +2355,6 @@ const binaryUnavailable = () =>
 
 const missingBinary = (error) =>
   error?.message === 'Sealed binary file is missing';
-
-const sameReference = (left, right) =>
-  left?.namespace === right.namespace &&
-  left.digest === right.digest &&
-  left.size === right.size;
 
 const transferSignal = (signal, permissions) => {
   if (permissions !== undefined && !(permissions instanceof Permissions)) {
@@ -2425,48 +2436,78 @@ const reserveTransfer = (client) => {
   };
 };
 
+const closeServedTransfer = async (file, release) => {
+  try {
+    await file?.close();
+  } finally {
+    release();
+  }
+};
+
 const validTransferStream = (stream) =>
   typeof stream === 'string' &&
   stream.length > 0 &&
   transferEncoder.encode(stream).length <= 255;
 
-const openServedBinary = async (replica, args, options) => {
-  const { record, digest } = args ?? {};
-  const { permissions, signal } = options;
+const transferReference = async (
+  replica,
+  { record, digest } = {},
+  { permissions, signal, operation = 'write', remote },
+) => {
+  signal.throwIfAborted();
   if (
+    (remote && !permissions) ||
     typeof record !== 'string' ||
-    typeof digest !== 'string' ||
-    !TRANSFER_DIGEST.test(digest) ||
-    permissions === undefined
+    !binaryDigestValid(digest)
   ) {
     throw binaryUnavailable();
   }
-  const active = transferSignal(signal, permissions);
-  let file;
+  let reference;
   try {
-    file = await replica.binary.open({
-      record,
-      permissions,
-      sync: true,
-      signal: active,
-    });
+    const value = permissions
+      ? await replica.binary.reference(record, {
+          permissions,
+          sync: true,
+          signal,
+          operation,
+        })
+      : (await replica.read(record))?.data?.binary;
+    reference = binaryReference(value);
   } catch (error) {
     if (
-      missingBinary(error) ||
+      error?.message === 'Invalid binary reference' ||
       error?.message === 'Binary resource is unavailable'
     ) {
       throw binaryUnavailable();
     }
     throw error;
   }
-  try {
-    active.throwIfAborted();
-    if (file.reference.digest !== digest) throw binaryUnavailable();
-    return { file, signal: active };
-  } catch (error) {
-    await file.close();
+  signal.throwIfAborted();
+  if (reference.digest !== digest) throw binaryUnavailable();
+  return reference;
+};
+
+const requireSameReference = (left, right) => {
+  if (!binarySameReference(left, right)) throw binaryUnavailable();
+};
+
+const localTransfer = (replica, reference, signal) =>
+  replica.binary.open({ reference, signal }).catch((error) => {
+    if (missingBinary(error)) return null;
     throw error;
-  }
+  });
+
+const openServedBinary = async (replica, args, { permissions, signal }) => {
+  const active = transferSignal(signal, permissions);
+  const reference = await transferReference(replica, args ?? {}, {
+    permissions,
+    signal: active,
+    operation: 'read',
+    remote: true,
+  });
+  const file = await localTransfer(replica, reference, active);
+  if (!file) throw binaryUnavailable();
+  return { file, signal: active };
 };
 
 const serveBinaryManifest = async (replica, request, options = {}) => {
@@ -2503,122 +2544,115 @@ const serveBinaryChunk = async (replica, client, request, options = {}) => {
     const signal = transferDeadline(opened.signal);
     signal.throwIfAborted();
     const lengthOnWire = wireTransferSize(length, encryption);
-    const source = file.read({ offset, length, signal });
-    const encoded = encodeTransfer(source, request, encryption, 'pull', signal);
+    const source = (signal) =>
+      encodeTransfer(
+        file.read({ offset, length, signal }),
+        request,
+        encryption,
+        'pull',
+        signal,
+      );
     const output = client.createStream(digest, lengthOnWire, stream);
-    sendBinaryStream(output, encoded, { length: lengthOnWire, signal })
-      .finally(async () => {
-        try {
-          await file.close();
-        } finally {
-          release();
-        }
-      })
+    sendBinaryStream(output, source, { length: lengthOnWire, signal })
+      .finally(() => closeServedTransfer(file, release))
       .catch(() => {});
     return { id: output.id, size: lengthOnWire };
   } catch (error) {
-    try {
-      await file?.close();
-    } finally {
-      release();
-    }
+    await closeServedTransfer(file, release);
     throw error;
   }
 };
 
 const checkedTransferManifest = (value, reference) => {
-  const { version, size, chunkSize, chunks, digest } = value ?? {};
-  const minChunkSize = MAX_TRANSFER_CHUNK / 16;
-  if (
-    version !== 1 ||
-    size !== reference.size ||
-    digest !== reference.digest ||
-    !validTransferLength(chunkSize) ||
-    chunkSize < minChunkSize ||
-    !Array.isArray(chunks) ||
-    chunks.length > MAX_TRANSFER_CHUNKS ||
-    chunks.length !== Math.ceil(size / chunkSize) ||
-    [...chunks].some(
-      (hash) => typeof hash !== 'string' || !TRANSFER_DIGEST.test(hash),
-    )
-  ) {
-    throw new Error('Unexpected binary manifest');
-  }
-  return { version, size, chunkSize, chunks, digest };
-};
-
-const sameTransferManifest = (left, right) =>
-  left?.chunkSize === right.chunkSize &&
-  left.chunks.every((hash, index) => hash === right.chunks[index]);
-
-const currentTransferReference = async (
-  replica,
-  { record, digest },
-  permissions,
-  operation,
-) => {
-  if (
-    typeof record !== 'string' ||
-    typeof digest !== 'string' ||
-    !TRANSFER_DIGEST.test(digest)
-  ) {
-    throw binaryUnavailable();
-  }
-  let reference;
-  if (permissions) {
-    try {
-      reference = await replica.binary.reference(record, {
-        permissions,
-        sync: true,
-        operation,
-      });
-    } catch (error) {
-      if (error?.message === 'Binary resource is unavailable') {
-        throw binaryUnavailable();
-      }
-      throw error;
+  try {
+    const manifest = binaryManifest(value);
+    if (
+      manifest.size === reference.size &&
+      manifest.digest === reference.digest
+    ) {
+      return manifest;
     }
-  } else {
-    reference = (await replica.read(record))?.data?.binary;
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
   }
-  const { namespace, digest: current, size } = reference ?? {};
-  if (
-    current !== digest ||
-    typeof namespace !== 'string' ||
-    !Number.isSafeInteger(size) ||
-    size < 0 ||
-    size > MAX_TRANSFER_CHUNK * MAX_TRANSFER_CHUNKS
-  ) {
-    throw binaryUnavailable();
-  }
-  return { namespace, digest, size };
+  throw new Error('Unexpected binary manifest');
 };
 
 const transferFileId = (direction, { namespace, digest }) => {
-  const key = createHash('sha256')
-    .update(transferEncoder.encode(JSON.stringify([namespace, digest])))
-    .digest('hex');
+  const key = binaryHash(
+    transferEncoder.encode(JSON.stringify([namespace, digest])),
+  );
   return `sync-${direction}-${key}`;
 };
 
-const localTransfer = (replica, reference, signal) =>
-  replica.binary.open({ reference, signal }).catch((error) => {
-    if (missingBinary(error)) return null;
-    throw error;
-  });
-
-const finishTransfer = async (file, reference, signal) => {
+const receiveTransfer = async (
+  replica,
+  id,
+  reference,
+  current,
+  { signal, manifest, discover, source, concurrency, progress },
+) => {
+  let file = await replica.binary.open({ id, signal });
   try {
-    const sealed = await file.seal({ signal });
-    if (!sameReference(sealed, reference)) throw binaryUnavailable();
-  } catch (error) {
-    if (error?.message === 'Binary transfer failed verification') {
-      await file.abort();
+    let state = await file?.progress();
+    if (!state?.sealed) {
+      const present = await localTransfer(replica, reference, signal);
+      if (present) {
+        await present.close();
+        await file?.abort();
+        signal.throwIfAborted();
+        return [];
+      }
+      const remote = discover ? await discover() : manifest;
+      if (!source && state && !binarySameManifest(state.manifest, remote)) {
+        throw binarySyncError('A different binary manifest is pending', 409);
+      }
+      if (!file) {
+        file = await replica.binary.open({
+          id,
+          namespace: reference.namespace,
+          manifest: remote,
+          signal,
+        });
+        state = await file.progress();
+      }
+      if (source) {
+        try {
+          await downloadPending(file, state, source, {
+            signal,
+            concurrency,
+            progress,
+          });
+        } catch (error) {
+          // Retry with the new manifest if the saved one fails verification.
+          if (
+            error?.message === 'Invalid binary chunk bytes' &&
+            !binarySameManifest(state.manifest, remote)
+          ) {
+            await file.abort();
+          }
+          throw error;
+        }
+      } else {
+        const missing = missingTransferChunks(state);
+        if (missing.length !== 0) return missing;
+      }
     }
-    throw error;
+    requireSameReference(await current(), reference);
+    try {
+      requireSameReference(await file.seal({ signal }), reference);
+    } catch (error) {
+      if (error?.message === 'Binary transfer failed verification') {
+        await file.abort();
+      }
+      throw error;
+    }
+    await file.complete();
+    signal.throwIfAborted();
+    return [];
+  } finally {
+    await file?.close();
   }
-  await file.complete();
-  signal.throwIfAborted();
 };
 
 const fetchBinary = async (
@@ -2632,15 +2666,10 @@ const fetchBinary = async (
   const request = { record, digest: expected?.digest };
   const active = transferSignal(signal, permissions);
   const encryption = syncEncryption(configured);
-  active.throwIfAborted();
-  const reference = await currentTransferReference(
-    replica,
-    request,
-    permissions,
-    'write',
-  );
-  if (!sameReference(expected, reference)) throw binaryUnavailable();
-  active.throwIfAborted();
+  const current = () =>
+    transferReference(replica, request, { permissions, signal: active });
+  const reference = await current();
+  requireSameReference(expected, reference);
   const id = transferFileId('pull', reference);
   let downloads = activeDownloads.get(replica);
   if (!downloads) {
@@ -2652,35 +2681,14 @@ const fetchBinary = async (
   }
   downloads.add(id);
 
-  let file;
   try {
-    file = await replica.binary.open({ id, signal: active });
-    const previous = await file?.progress();
-    if (previous?.sealed) {
-      await finishTransfer(file, reference, active);
-      return reference;
-    }
-    const local = await localTransfer(replica, reference, active);
-    if (local) {
-      await local.close();
-      await file?.abort();
-      active.throwIfAborted();
-      return reference;
-    }
-    const result = await withTransferAbort(transferDeadline(active), () =>
-      api.binaryManifest(request),
-    );
-    const remote = checkedTransferManifest(result?.manifest, reference);
-    const manifest = previous?.manifest ?? remote;
-    active.throwIfAborted();
-    file ??= await replica.binary.open({
-      id,
-      namespace: reference.namespace,
-      manifest,
-      signal: active,
-    });
-    const requestChunk = async (index, length, signal) => {
-      const { offset } = transferChunkRange(manifest, index);
+    const discover = async () => {
+      const result = await withTransferAbort(transferDeadline(active), () =>
+        api.binaryManifest(request),
+      );
+      return checkedTransferManifest(result?.manifest, reference);
+    };
+    const source = async ({ offset, length }, signal) => {
       const range = { ...request, offset, length };
       const deadline = transferDeadline(signal);
       const wire = await receiveBinaryChunk(
@@ -2691,52 +2699,17 @@ const fetchBinary = async (
       );
       return decodeTransfer(wire, range, encryption, 'pull', deadline);
     };
-    try {
-      await downloadBinary(file, requestChunk, {
-        signal: active,
-        concurrency,
-        progress,
-      });
-    } catch (error) {
-      // Retry with the new manifest if the saved one fails verification.
-      if (
-        error?.message === 'Invalid binary chunk bytes' &&
-        !sameTransferManifest(manifest, remote)
-      ) {
-        await file.abort();
-      }
-      throw error;
-    }
-    const current = await currentTransferReference(
-      replica,
-      request,
-      permissions,
-      'write',
-    );
-    if (!sameReference(current, reference)) throw binaryUnavailable();
-    active.throwIfAborted();
-    await finishTransfer(file, reference, active);
+    await receiveTransfer(replica, id, reference, current, {
+      signal: active,
+      discover,
+      source,
+      concurrency,
+      progress,
+    });
     return reference;
   } finally {
-    try {
-      await file?.close();
-    } finally {
-      downloads.delete(id);
-    }
+    downloads.delete(id);
   }
-};
-
-const uploadTarget = async (replica, request, permissions, signal) => {
-  if (!permissions) throw binaryUnavailable();
-  signal.throwIfAborted();
-  const reference = await currentTransferReference(
-    replica,
-    request,
-    permissions,
-    'write',
-  );
-  signal.throwIfAborted();
-  return reference;
 };
 
 const serveBinaryUpload = async (
@@ -2745,40 +2718,20 @@ const serveBinaryUpload = async (
   { permissions, signal } = {},
 ) => {
   const active = transferSignal(signal, permissions);
-  const reference = await uploadTarget(replica, request, permissions, active);
+  const current = () =>
+    transferReference(replica, request ?? {}, {
+      permissions,
+      signal: active,
+      remote: true,
+    });
+  const reference = await current();
   const manifest = checkedTransferManifest(request.manifest, reference);
   const id = transferFileId('put', reference);
-  let file;
-  try {
-    file = await replica.binary.open({ id, signal: active });
-    const previous = await file?.progress();
-    if (!previous?.sealed) {
-      const present = await localTransfer(replica, reference, active);
-      if (present) {
-        await present.close();
-        await file?.abort();
-        active.throwIfAborted();
-        return { missing: [], complete: true };
-      }
-      if (file && !sameTransferManifest(previous.manifest, manifest)) {
-        throw binarySyncError('A different binary manifest is pending', 409);
-      }
-      file ??= await replica.binary.open({
-        id,
-        namespace: reference.namespace,
-        manifest,
-        signal: active,
-      });
-      const missing = missingTransferChunks(await file.progress());
-      if (missing.length !== 0) return { missing, complete: false };
-    }
-    const current = await uploadTarget(replica, request, permissions, active);
-    if (!sameReference(current, reference)) throw binaryUnavailable();
-    await finishTransfer(file, reference, active);
-    return { missing: [], complete: true };
-  } finally {
-    await file?.close();
-  }
+  const missing = await receiveTransfer(replica, id, reference, current, {
+    signal: active,
+    manifest,
+  });
+  return { missing, complete: missing.length === 0 };
 };
 
 const serveBinaryPut = async (
@@ -2797,12 +2750,18 @@ const serveBinaryPut = async (
   }
   const encryption = syncEncryption(configured);
   const active = transferDeadline(transferSignal(signal, permissions));
+  const current = () =>
+    transferReference(replica, request, {
+      permissions,
+      signal: active,
+      remote: true,
+    });
   const release = reserveTransfer(client);
   let file;
   let input;
   try {
     input = client.getStream(stream);
-    const reference = await uploadTarget(replica, request, permissions, active);
+    const reference = await current();
     const id = transferFileId('put', reference);
     file = await replica.binary.open({ id, signal: active });
     const state = await file?.progress();
@@ -2812,7 +2771,7 @@ const serveBinaryPut = async (
     if (index >= state.manifest.chunks.length) {
       throw binarySyncError('Binary chunk index exceeds the file', 400);
     }
-    const { offset, length } = transferChunkRange(state.manifest, index);
+    const { offset, length } = binaryChunkRange(state.manifest, index);
     const size = wireTransferSize(length, encryption);
     if (input.id !== stream || input.size !== size) {
       throw binarySyncError('Unexpected binary stream', 400);
@@ -2820,8 +2779,7 @@ const serveBinaryPut = async (
     const range = { ...request, offset, length };
     const wire = await readTransferStream(input, size, active);
     const bytes = await decodeTransfer(wire, range, encryption, 'put', active);
-    const current = await uploadTarget(replica, request, permissions, active);
-    if (!sameReference(current, reference)) throw binaryUnavailable();
+    requireSameReference(await current(), reference);
     await file.write(bytes, offset, { signal: active });
     active.throwIfAborted();
     return { id: stream, size };
@@ -2829,11 +2787,7 @@ const serveBinaryPut = async (
     if (input) await stopBinaryStream(input);
     throw error;
   } finally {
-    try {
-      await file?.close();
-    } finally {
-      release();
-    }
+    await closeServedTransfer(file, release);
   }
 };
 
@@ -2872,13 +2826,19 @@ const sendTransferPut = async (
   const controller = new AbortController();
   const active = transferDeadline(AbortSignal.any([signal, controller.signal]));
   const { manifest, record, digest, index } = request;
-  const { offset, length } = transferChunkRange(manifest, index);
+  const { offset, length } = binaryChunkRange(manifest, index);
   const range = { record, digest, offset, length };
   const size = wireTransferSize(length, encryption);
-  const source = file.read({ offset, length, signal: active });
-  const encoded = encodeTransfer(source, range, encryption, 'put', active);
+  const source = (signal) =>
+    encodeTransfer(
+      file.read({ offset, length, signal }),
+      range,
+      encryption,
+      'put',
+      signal,
+    );
   const stream = client.createStream(digest, size);
-  const sent = sendBinaryStream(stream, encoded, {
+  const sent = sendBinaryStream(stream, source, {
     length: size,
     signal: active,
   });
@@ -2911,14 +2871,12 @@ const uploadBinary = async (
   const resource = { record, digest: expected?.digest };
   const active = transferSignal(signal, permissions);
   const encryption = syncEncryption(configured);
-  active.throwIfAborted();
-  const reference = await currentTransferReference(
-    replica,
-    resource,
+  const reference = await transferReference(replica, resource, {
     permissions,
-    'read',
-  );
-  if (!sameReference(expected, reference)) throw binaryUnavailable();
+    signal: active,
+    operation: 'read',
+  });
+  requireSameReference(expected, reference);
   const file = await replica.binary.open({ reference, signal: active });
   try {
     const manifest = await file.manifest();

@@ -213,7 +213,9 @@ export interface BinaryStreamWriter {
 
 export function sendBinaryStream(
   stream: BinaryStreamWriter,
-  source: AsyncIterable<Uint8Array>,
+  source:
+    | AsyncIterable<Uint8Array>
+    | ((signal: AbortSignal) => AsyncIterable<Uint8Array>),
   options?: {
     length?: number;
     signal?: AbortSignal;

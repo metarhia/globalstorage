@@ -2,6 +2,7 @@
   "order": [
     "utils.js",
     "crdt.js",
+    "fsi-common.js",
     "fsi-browser.js",
     "crypto-browser.js",
     "sha256-wasm.js",
