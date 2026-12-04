@@ -5,7 +5,12 @@ const { createDecipheriv, randomBytes } = require('node:crypto');
 const test = require('node:test');
 
 const { Permissions, encryptChunk, decryptChunk } = require('..');
-const { openReplica, message, exported } = require('./utils/records.js');
+const {
+  openReplica,
+  message,
+  exported,
+  outbound,
+} = require('./utils/records.js');
 
 test('Synchronization reads require a matching grant', async (t) => {
   const replica = await openReplica(t);
@@ -33,18 +38,105 @@ test('Revocation blocks disclosure and commit', async (t) => {
   const wire = await exported(replica);
   for (const direction of ['read', 'write']) {
     const permissions = new Permissions([{ operations: [direction, 'sync'] }]);
-    const authorize = async () => {
-      permissions.revoke();
-      return { accept: true, sync: true };
-    };
-    const policy = { permissions, authorize };
     const operation =
       direction === 'read'
-        ? replica.exchange(null, policy)
-        : target.receive(wire, policy);
+        ? replica.exchange(null, { permissions })
+        : target.receive(wire, {
+            permissions,
+            validate() {
+              permissions.revoke();
+              return true;
+            },
+          });
+    if (direction === 'read') permissions.revoke();
     await assert.rejects(operation, { name: 'AbortError' });
   }
   assert.equal(await target.read('m1'), null);
+});
+
+test('Field rules check merged deltas and the existing author', async (t) => {
+  const source = await openReplica(t);
+  const target = await openReplica(t);
+  const permissions = new Permissions([
+    {
+      entities: ['message'],
+      fields: { author: 'ada' },
+      operations: ['read', 'write', 'sync'],
+    },
+  ]);
+  await source.assign(
+    'message',
+    'owned',
+    { author: 'ada', text: 'first' },
+    { sync: true },
+  );
+  const position = source.position;
+  const { records } = await source.exchange(null, { permissions });
+  await target.receive(records, { permissions });
+  await source.assign('message', 'owned', { text: 'updated' });
+  const { records: delta } = await source.exchange({ position }, outbound);
+  assert.deepEqual(Object.keys(delta[0].state), ['text']);
+  await target.receive(delta, { permissions });
+  assert.equal((await target.get('owned')).text, 'updated');
+
+  await target.assign('message', 'other', { author: 'bob' }, { sync: true });
+  await source.assign(
+    'message',
+    'other',
+    { author: 'ada', text: 'forged' },
+    { sync: true },
+  );
+  const next = await source.exchange(null, { permissions });
+  const forged = next.records.find(({ id }) => id === 'other');
+  await assert.rejects(target.receive([forged], { permissions }), /denied/);
+  assert.equal((await target.get('other')).author, 'bob');
+});
+
+test('Field rules read immutable state as stored', () => {
+  const permissions = new Permissions([
+    { fields: { owner: 'ada' }, operations: ['read'] },
+  ]);
+  const target = { strategy: 'immutable', state: { owner: 'ada' } };
+  assert.equal(permissions.allows('read', target), true);
+  const state = { owner: { $lww: { value: 'ada', time: 0, replica: 'r' } } };
+  assert.equal(permissions.allows('read', { ...target, state }), false);
+  assert.equal(
+    permissions.allows('read', { ...target, state, data: target.state }),
+    false,
+  );
+});
+
+test('Namespace grants cover structured binary references', async (t) => {
+  const replica = await openReplica(t);
+  const permissions = new Permissions([
+    { namespaces: ['shared'], operations: ['read', 'sync'] },
+  ]);
+  for (const namespace of ['shared', 'private']) {
+    const binary = { namespace, digest: 'a'.repeat(64), size: 1 };
+    await replica.assign('file', namespace, { binary }, { sync: true });
+  }
+  const { records } = await replica.exchange(null, { permissions });
+  assert.deepEqual(
+    records.map(({ id }) => id),
+    ['shared'],
+  );
+
+  const record = {
+    data: { binary: { namespace: 'shared' } },
+    namespace: 'private',
+  };
+  assert.equal(permissions.allows('read', record), false);
+  assert.equal(permissions.allows('read', { namespace: 'shared' }), true);
+  const inherited = Object.create({ namespace: 'shared' });
+  assert.equal(permissions.allows('read', inherited), false);
+  assert.equal(
+    permissions.allows('read', { data: { binary: inherited } }),
+    false,
+  );
+  assert.equal(
+    permissions.allows('read', { data: Object.create(record.data) }),
+    false,
+  );
 });
 
 test('AES-GCM binds metadata and interoperates with Node', async () => {

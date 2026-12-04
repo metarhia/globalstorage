@@ -412,12 +412,10 @@ const isDelta = (delta, depth = 0) => {
 
 const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const MAX_WRITE_BYTES = 4 * 1024 * 1024;
-const READ_BYTES = 64 * 1024;
 const DIRECTORY_CACHE_SIZE = 64;
 const COPY_MARKERS = '.globalstorage-copy';
 const directories = new Map();
 const replacements = new Set();
-const binaryHandles = new Map();
 const sealing = new Set();
 
 const ifMissing = (error, value) => {
@@ -491,14 +489,9 @@ const writeText = async (handle, content, signal) => {
 };
 
 const exists = async (dir, name) => {
-  const directory = await storageDir(dir);
-  if (!directory) return false;
-  try {
-    await directory.getFileHandle(name);
-    return true;
-  } catch {
-    return false;
-  }
+  fileName(name);
+  const file = await storageFile(dir, name);
+  return file !== null;
 };
 
 const removeEntry = (directory, name) =>
@@ -614,38 +607,11 @@ const validateRange = (offset, length) => {
   }
 };
 
-// A native handle is exclusive even within a worker. Share it until the last
-// overlapping operation is done, including parallel reads of confirmed ranges.
-const leaseBinary = async (key, handle) => {
-  let lease = binaryHandles.get(key);
-  if (!lease) {
-    if (typeof handle.createSyncAccessHandle !== 'function') {
-      throw new Error('Binary storage requires OPFS in a dedicated worker');
-    }
-    const opening = handle.createSyncAccessHandle().catch((error) => {
-      binaryHandles.delete(key);
-      throw error;
-    });
-    lease = { opening, users: 0 };
-    binaryHandles.set(key, lease);
+const openAccess = (handle) => {
+  if (typeof handle.createSyncAccessHandle !== 'function') {
+    throw new Error('Binary storage requires OPFS in a dedicated worker');
   }
-  lease.users++;
-  const access = await lease.opening;
-  let closed = false;
-  return {
-    get access() {
-      if (closed) throw new Error('Storage handle is closed');
-      return access;
-    },
-    close() {
-      if (closed) return;
-      closed = true;
-      if (--lease.users === 0) {
-        binaryHandles.delete(key);
-        access.close();
-      }
-    },
-  };
+  return handle.createSyncAccessHandle();
 };
 
 const readExact = (access, bytes, offset) => {
@@ -688,112 +654,85 @@ const binaryFile = async (directory, name) => {
   return incomplete ? null : handle;
 };
 
-const binarySize = async (dir, name) => {
+const openBinary = async (
+  dir,
+  name,
+  { create = true, truncate = false } = {},
+) => {
   fileName(name);
-  const directory = await storageDir(dir);
-  const handle = await binaryFile(directory, name);
+  const directory = await storageDir(dir, create);
+  const handle = create
+    ? await directory.getFileHandle(name, { create: true })
+    : await binaryFile(directory, name);
   if (!handle) return null;
-  const lease = await leaseBinary(storageKey(dir, name), handle);
+  const access = await openAccess(handle);
   try {
-    return lease.access.getSize();
-  } finally {
-    lease.close();
-  }
-};
-
-const readBinary = async function* (dir, name, options = {}) {
-  const { offset = 0, length, signal } = options;
-  validateRange(offset, length === undefined ? 0 : length);
-  signal?.throwIfAborted();
-  fileName(name);
-  const directory = await storageDir(dir);
-  const handle = await binaryFile(directory, name);
-  if (!handle) throw new Error('Storage file does not exist');
-  const lease = await leaseBinary(storageKey(dir, name), handle);
-  try {
-    const { access } = lease;
-    const size = access.getSize();
-    const end = length === undefined ? size : offset + length;
-    if (!Number.isSafeInteger(end) || offset > size || end > size) {
-      throw new RangeError('Range exceeds the storage file');
-    }
-    let position = offset;
-    let sinceYield = 0;
-    while (position < end) {
-      signal?.throwIfAborted();
-      const bytes = new Uint8Array(Math.min(READ_BYTES, end - position));
-      readExact(access, bytes, position);
-      yield bytes;
-      position += bytes.length;
-      sinceYield += bytes.length;
-      if (sinceYield >= MAX_WRITE_BYTES && position < end) {
-        await yieldWorker();
-        sinceYield = 0;
-      }
-    }
-  } finally {
-    lease.close();
-  }
-};
-
-const openBinary = async (dir, name, { truncate = false } = {}) => {
-  fileName(name);
-  const directory = await storageDir(dir, true);
-  const handle = await directory.getFileHandle(name, { create: true });
-  const lease = await leaseBinary(storageKey(dir, name), handle);
-  try {
-    if (truncate) lease.access.truncate(0);
+    if (truncate) access.truncate(0);
   } catch (error) {
-    lease.close();
+    access.close();
     throw error;
   }
   return {
+    async size() {
+      return access.getSize();
+    },
+    async read(offset, length) {
+      validateRange(offset, length);
+      const bytes = new Uint8Array(length);
+      readExact(access, bytes, offset);
+      return bytes;
+    },
     async truncate(size) {
       validateRange(0, size);
-      lease.access.truncate(size);
+      access.truncate(size);
     },
     async write(bytes, offset) {
       if (!(bytes instanceof Uint8Array) || bytes.length > MAX_WRITE_BYTES) {
         throw new TypeError('Expected a bounded storage byte buffer');
       }
       validateRange(offset, bytes.length);
-      writeExact(lease.access, bytes, offset);
+      writeExact(access, bytes, offset);
     },
     async flush() {
-      lease.access.flush();
+      access.flush();
     },
     async close() {
-      lease.close();
+      access.close();
     },
   };
 };
 
-const copyBinary = async (source, sourceKey, directory, dir, name, signal) => {
+const copyBinary = async (source, directory, name, signal) => {
   const markers = await copyMarkers(directory, true);
   await markers.getFileHandle(name, { create: true });
   try {
-    const input = await leaseBinary(sourceKey, source);
+    const input = await openAccess(source);
+    let output;
     try {
-      const target = await openBinary(dir, name, { truncate: true });
-      try {
-        const size = input.access.getSize();
-        const buffer = new Uint8Array(Math.min(size, MAX_WRITE_BYTES));
-        for (let at = 0; at < size; at += buffer.length) {
-          signal?.throwIfAborted();
-          const bytes = buffer.subarray(0, Math.min(size - at, buffer.length));
-          readExact(input.access, bytes, at);
-          await target.write(bytes, at);
-          if (at + bytes.length < size) await yieldWorker();
-        }
+      const file = await directory.getFileHandle(name, { create: true });
+      output = await openAccess(file);
+      const size = input.getSize();
+      const buffer = new Uint8Array(Math.min(size, MAX_WRITE_BYTES));
+      for (let offset = 0; offset < size; offset += buffer.length) {
         signal?.throwIfAborted();
-        await target.flush();
-      } finally {
-        await target.close();
+        const bytes = buffer.subarray(
+          0,
+          Math.min(size - offset, buffer.length),
+        );
+        readExact(input, bytes, offset);
+        writeExact(output, bytes, offset);
+        if (offset + bytes.length < size) await yieldWorker();
       }
+      signal?.throwIfAborted();
+      output.flush();
     } finally {
-      input.close();
+      try {
+        output?.close();
+      } finally {
+        input.close();
+      }
     }
-    // The marker keeps a crashed copy invisible until its bytes are flushed.
+    // The marker hides a crashed copy until its bytes have been flushed.
     await removeEntry(markers, name);
   } catch (error) {
     await removeEntry(directory, name)
@@ -831,8 +770,7 @@ const sealBinary = async (
     }
     signal?.throwIfAborted();
     if (await moveFile(source, directory, name)) return false;
-    const sourceKey = storageKey(sourceDir, sourceName);
-    await copyBinary(source, sourceKey, directory, dir, name, signal);
+    await copyBinary(source, directory, name, signal);
     return true;
   } finally {
     sealing.delete(key);
@@ -846,8 +784,6 @@ const fsi = {
   removeDurable,
   entries,
   acquireWriter,
-  binarySize,
-  readBinary,
   openBinary,
   sealBinary,
 };
@@ -1013,6 +949,7 @@ const BINARY_MAX_PENDING = 256;
 const BINARY_MAX_READERS = 32;
 const BINARY_MAX_QUEUE = 32;
 const BINARY_MAX_QUEUED_BYTES = 64 * 1024 * 1024;
+const BINARY_READ_BLOCK = 64 * 1024;
 const BINARY_ID = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 const BINARY_PENDING = /^p-([a-z0-9][a-z0-9_-]{0,127})\.json$/;
 const BINARY_DIGEST = /^[a-f0-9]{64}$/;
@@ -1182,23 +1119,64 @@ const binaryProgress = (state) => ({
   sealed: state.seal !== null,
 });
 
-const binaryRangeHash = async (dir, name, range) => {
+const binaryBlocks = async function* (file, { offset = 0, length, signal }) {
+  signal?.throwIfAborted();
+  const end = offset + length;
+  let nextYield = offset + BINARY_MAX_CHUNK;
+  while (offset < end) {
+    signal?.throwIfAborted();
+    const bytes = await file.read(
+      offset,
+      Math.min(BINARY_READ_BLOCK, end - offset),
+    );
+    signal?.throwIfAborted();
+    yield bytes;
+    offset += bytes.length;
+    if (globalThis.WorkerGlobalScope && offset >= nextYield && offset < end) {
+      await (globalThis.scheduler?.yield?.() ??
+        new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        }));
+      nextYield = offset + BINARY_MAX_CHUNK;
+    }
+  }
+};
+
+const binaryRangeHash = async (file, range) => {
   const hash = createHash('sha256');
-  for await (const bytes of fsi.readBinary(dir, name, range)) {
+  for await (const bytes of binaryBlocks(file, range)) {
     hash.update(bytes);
   }
   return hash.digest('hex');
 };
 
-const binaryFingerprint = async (dir, name, size, chunkSize, signal) => {
+const binaryVerify = async (file, { size, digest }, signal) => {
+  const actual = await file?.size();
+  if (actual !== size) throw new Error('Sealed binary file is truncated');
+  const hash = await binaryRangeHash(file, { length: size, signal });
+  if (hash !== digest) {
+    throw new Error('Sealed binary file failed verification');
+  }
+};
+
+const binaryVerifyAt = async ({ dir, name }, reference, signal, opened) => {
+  let file = opened;
+  if (!file) file = await fsi.openBinary(dir, name, { create: false });
+  if (!file) return false;
+  try {
+    await binaryVerify(file, reference, signal);
+    return true;
+  } finally {
+    if (!opened) await file.close();
+  }
+};
+
+const binaryFingerprint = async (file, size, chunkSize, signal) => {
   const whole = createHash('sha256');
   let chunk = createHash('sha256');
   let remaining = chunkSize;
   const chunks = [];
-  for await (const bytes of fsi.readBinary(dir, name, {
-    length: size,
-    signal,
-  })) {
+  for await (const bytes of binaryBlocks(file, { length: size, signal })) {
     whole.update(bytes);
     for (let offset = 0; offset < bytes.length;) {
       const length = Math.min(remaining, bytes.length - offset);
@@ -1232,7 +1210,7 @@ class BinaryFiles {
   #entries = new Map();
   #intents = new Map();
   #recovered = new Set();
-  #streams = new Set();
+  #streams = new Map();
   #collections = new Set();
   #queuedBytes = 0;
   #maxFileSize;
@@ -1290,6 +1268,7 @@ class BinaryFiles {
         queued: 0,
         users: 0,
         readers: 0,
+        pins: 0,
         generation: 0,
         state: undefined,
         file: null,
@@ -1318,6 +1297,7 @@ class BinaryFiles {
       entry.queued === 0 &&
       entry.users === 0 &&
       entry.readers === 0 &&
+      entry.pins === 0 &&
       !entry.file &&
       this.#entries.get(entry.key) === entry
     ) {
@@ -1335,7 +1315,7 @@ class BinaryFiles {
     await Promise.allSettled([
       this.#initializing,
       ...this.#collections,
-      ...Array.from(this.#streams, (iterator) => iterator.return()),
+      this.#stopReaders(),
     ]);
     while (this.#entries.size > 0) {
       const entries = [...this.#entries.values()];
@@ -1500,8 +1480,13 @@ class BinaryFiles {
         ) {
           throw new Error('Binary transfer ID already in use');
         }
-        if (current.seal) await this.#finishSeal(entry, signal);
-        else await this.#recover(entry, signal);
+        try {
+          if (current.seal) await this.#finishSeal(entry, signal);
+          else await this.#recover(entry, signal);
+        } catch (error) {
+          if (entry.users === 0) await this.#release(entry);
+          throw error;
+        }
       } else {
         if (namespace === undefined) return null;
         if (this.#intents.size >= BINARY_MAX_PENDING) {
@@ -1541,7 +1526,8 @@ class BinaryFiles {
     const { id, manifest, ranges } = state;
     if (this.#recovered.has(id)) return;
     if (ranges.length > 0) {
-      const actual = await fsi.binarySize(this.#pending, entry.part);
+      const file = await this.#openPart(entry, false);
+      const actual = await file?.size();
       const size = actual ?? 0;
       let confirmed = [];
       if (manifest) {
@@ -1550,7 +1536,7 @@ class BinaryFiles {
           const offset = index * manifest.chunkSize;
           const length = binaryChunkLength(manifest, index);
           if (offset + length > size) break;
-          const hash = await binaryRangeHash(this.#pending, entry.part, {
+          const hash = await binaryRangeHash(file, {
             offset,
             length,
             signal,
@@ -1586,11 +1572,24 @@ class BinaryFiles {
     return this.#run(entry, async () => {
       signal?.throwIfAborted();
       const manifest = await binarySealedManifest(location, reference);
-      const size = await fsi.binarySize(location.dir, location.name);
-      if (!manifest || size !== reference.size) {
-        throw new Error('Sealed binary file is missing');
+      if (!manifest) throw new Error('Sealed binary file is missing');
+      let file = entry.file;
+      if (!file) {
+        file = await fsi.openBinary(location.dir, location.name, {
+          create: false,
+        });
       }
-      signal.throwIfAborted();
+      try {
+        const size = await file?.size();
+        if (size !== reference.size) {
+          throw new Error('Sealed binary file is missing');
+        }
+        signal.throwIfAborted();
+      } catch (error) {
+        if (!entry.file) await file?.close();
+        throw error;
+      }
+      entry.file = file;
       const handle = this.#handle(entry, signal);
       return Object.freeze({
         reference: Object.freeze(reference),
@@ -1616,7 +1615,6 @@ class BinaryFiles {
     const lifecycle = this.#signal(controller.signal);
     const scope = AbortSignal.any([lifecycle, openSignal]);
     const generation = entry.generation;
-    const streams = new Set();
     let closing = null;
     const check = () => scope.throwIfAborted();
     const active = () => {
@@ -1645,16 +1643,14 @@ class BinaryFiles {
         },
         signal,
         () => iterator,
-        streams,
+        controller,
       );
       return iterator;
     };
     const close = () => {
       if (closing) return closing;
       controller.abort(new Error('Binary file is closed'));
-      closing = Promise.allSettled(
-        Array.from(streams, (iterator) => iterator.return()),
-      ).then(() =>
+      closing = this.#stopReaders(controller).then(() =>
         this.#run(
           entry,
           async () => {
@@ -1755,29 +1751,40 @@ class BinaryFiles {
     return signal ? AbortSignal.any([closing, signal]) : closing;
   }
 
-  async *#read(entry, dir, name, makeRange, signal, getIterator, streams) {
+  #stopReaders(owner) {
+    const readers = [];
+    for (const [iterator, controller] of this.#streams) {
+      if (!owner || owner === controller) readers.push(iterator.return());
+    }
+    return Promise.allSettled(readers);
+  }
+
+  async *#read(entry, dir, name, makeRange, signal, getIterator, owner) {
     signal.throwIfAborted();
     const iterator = getIterator();
     const cancel = () => iterator.return().catch(() => {});
-    const range = await this.#run(entry, () => {
+    const range = await this.#run(entry, async () => {
       signal.throwIfAborted();
       const range = makeRange();
+      if (range.length > 0 && !entry.file) {
+        entry.file = await fsi.openBinary(dir, name, { create: false });
+        if (!entry.file) throw new Error('Binary file is missing');
+      }
+      signal.throwIfAborted();
       if (this.#streams.size >= BINARY_MAX_READERS) {
         throw new Error('Binary reader limit reached');
       }
-      this.#streams.add(iterator);
-      streams.add(iterator);
+      this.#streams.set(iterator, owner);
       entry.readers++;
       signal.addEventListener('abort', cancel, { once: true });
       return range;
     });
     try {
       signal.throwIfAborted();
-      if (range.length > 0) yield* fsi.readBinary(dir, name, range);
+      if (range.length > 0) yield* binaryBlocks(entry.file, range);
     } finally {
       signal.removeEventListener('abort', cancel);
       this.#streams.delete(iterator);
-      streams.delete(iterator);
       await this.#run(
         entry,
         async () => {
@@ -1798,15 +1805,15 @@ class BinaryFiles {
 
   async #release(entry) {
     for (const blob of entry.blobs ?? []) {
-      blob.users--;
+      blob.pins--;
       this.#forget(blob);
     }
     entry.blobs = undefined;
     await BinaryFiles.#closeFile(entry);
   }
 
-  async #writer(entry) {
-    entry.file ??= await fsi.openBinary(this.#pending, entry.part);
+  async #openPart(entry, create = true) {
+    entry.file ??= await fsi.openBinary(this.#pending, entry.part, { create });
     return entry.file;
   }
 
@@ -1869,7 +1876,7 @@ class BinaryFiles {
       if (binaryCovers(ranges, start, end)) return size;
     }
     signal?.throwIfAborted();
-    const file = await this.#writer(entry);
+    const file = await this.#openPart(entry);
     await file.write(bytes, start);
     await file.flush();
     const nextSize = Math.max(size, end);
@@ -1884,7 +1891,9 @@ class BinaryFiles {
       const length = Math.min(end, to) - offset;
       if (length <= 0) continue;
       let at = offset - start;
-      for await (const block of fsi.readBinary(this.#pending, entry.part, {
+      const file = await this.#openPart(entry, false);
+      if (!file) throw new Error('Pending binary file lost confirmed bytes');
+      for await (const block of binaryBlocks(file, {
         offset,
         length,
         signal,
@@ -1907,8 +1916,8 @@ class BinaryFiles {
       if (!binaryCovers(ranges, 0, size)) {
         throw new Error('Binary transfer is incomplete');
       }
-      const file = await this.#writer(entry);
-      const actual = await fsi.binarySize(this.#pending, entry.part);
+      const file = await this.#openPart(entry);
+      const actual = await file.size();
       if (actual < size) {
         throw new Error('Pending binary file lost confirmed bytes');
       }
@@ -1917,13 +1926,7 @@ class BinaryFiles {
       const chunkSize =
         state.chunkSize ??
         Math.max(this.#chunkSize, Math.ceil(size / BINARY_MAX_CHUNKS));
-      const seal = await binaryFingerprint(
-        this.#pending,
-        entry.part,
-        size,
-        chunkSize,
-        signal,
-      );
+      const seal = await binaryFingerprint(file, size, chunkSize, signal);
       if (
         (digest && digest !== seal.digest) ||
         (manifest && !binarySameManifest(manifest, seal))
@@ -1958,23 +1961,19 @@ class BinaryFiles {
         await this.#saveState(entry, state);
         entry.intentSaved = true;
       }
-      await BinaryFiles.#closeFile(entry);
       const stored = await binarySealedManifest(location, reference);
-      const present = await fsi.binarySize(dir, name);
-      const verify = async (dir, name, actual) => {
-        if (actual !== size) throw new Error('Sealed binary file is truncated');
-        const hash = await binaryRangeHash(dir, name, { length: size, signal });
-        if (hash !== digest) {
-          throw new Error('Sealed binary file failed verification');
-        }
-      };
-      if (present !== null) {
-        await verify(dir, name, present);
-      } else {
+      const present = await binaryVerifyAt(
+        location,
+        reference,
+        signal,
+        blob.file,
+      );
+      if (!present) {
         if (!entry.sourceVerified) {
-          const actual = await fsi.binarySize(this.#pending, entry.part);
-          await verify(this.#pending, entry.part, actual);
+          const file = await this.#openPart(entry, false);
+          await binaryVerify(file, reference, signal);
         }
+        await BinaryFiles.#closeFile(entry);
         const copied = await fsi.sealBinary(
           this.#pending,
           entry.part,
@@ -1982,7 +1981,12 @@ class BinaryFiles {
           name,
           { signal },
         );
-        if (copied) await verify(dir, name, await fsi.binarySize(dir, name));
+        if (copied) {
+          const verified = await binaryVerifyAt(location, reference, signal);
+          if (!verified) throw new Error('Sealed binary file is missing');
+        }
+      } else {
+        await BinaryFiles.#closeFile(entry);
       }
       if (!stored) {
         await fsi.writeDurable(
@@ -1994,7 +1998,7 @@ class BinaryFiles {
       entry.blobs ??= new Set();
       if (!entry.blobs.has(blob)) {
         entry.blobs.add(blob);
-        blob.users++;
+        blob.pins++;
       }
       entry.finished = true;
     });
@@ -2016,20 +2020,52 @@ class BinaryFiles {
   }
 
   async pin(value, pinned = true) {
-    const location = this.#location(binaryReference(value));
+    const reference = binaryReference(value);
+    const location = this.#location(reference);
+    const { record } = value;
     if (typeof pinned !== 'boolean') throw new TypeError('Invalid binary pin');
+    if (
+      record !== undefined &&
+      (typeof record !== 'string' || record.length === 0 || record.length > 128)
+    ) {
+      throw new TypeError('Invalid pin resource');
+    }
     await this.#openStorage();
     this.#stopping.signal.throwIfAborted();
     const { dir, pin } = location;
     return this.#run(this.#entry(location.key), async () => {
-      if (pinned) await fsi.writeDurable(dir, pin, '1');
-      else await fsi.removeDurable(dir, pin);
+      if (pinned) {
+        const raw =
+          record === undefined ? '1' : JSON.stringify({ record, reference });
+        await fsi.writeDurable(dir, pin, raw);
+      } else {
+        await fsi.removeDurable(dir, pin);
+      }
       return pinned;
     });
   }
 
+  async *pins(signal) {
+    await this.#openStorage();
+    for await (const { scope, shard, name } of this.#binaryNames()) {
+      signal?.throwIfAborted();
+      const digest = name.slice(0, -4);
+      if (!name.endsWith('.pin') || !BINARY_DIGEST.test(digest)) continue;
+      const location = this.#blobLocation(scope, digest);
+      if (!digest.startsWith(shard)) continue;
+      const target = await binaryReadJson(location.dir, name);
+      if (!target?.record) continue;
+      const { record } = target;
+      const reference = binaryReference(target.reference);
+      if (this.#location(reference).key !== location.key) {
+        throw new Error('Inconsistent binary pin location');
+      }
+      yield { record, reference };
+    }
+  }
+
   #protected(entry) {
-    if (entry.users > 0 || entry.readers > 0) return true;
+    if (entry.users > 0 || entry.readers > 0 || entry.pins > 0) return true;
     for (const key of this.#intents.values()) {
       if (key === entry.key) return true;
     }
@@ -2039,8 +2075,7 @@ class BinaryFiles {
   async #evict(entry, location) {
     const { dir, name, meta, pin } = location;
     if (this.#protected(entry)) return false;
-    const pinned = await fsi.readDurable(dir, pin, 1);
-    if (pinned !== null) return false;
+    if (await fsi.exists(dir, pin)) return false;
     await fsi.removeDurable(dir, name);
     await fsi.removeDurable(dir, meta);
     return true;
@@ -2069,49 +2104,71 @@ class BinaryFiles {
     return work;
   }
 
-  async #collect(keep) {
-    await this.#openStorage();
-    let removed = 0;
+  async *#binaryNames() {
     for await (const scope of fsi.entries(this.#blobs)) {
       if (!BINARY_DIGEST.test(scope)) continue;
       const namespaceDir = `${this.#blobs}/${scope}`;
       for await (const shard of fsi.entries(namespaceDir)) {
         if (!BINARY_SHARD.test(shard)) continue;
-        for await (const key of fsi.entries(`${namespaceDir}/${shard}`)) {
+        for await (const name of fsi.entries(`${namespaceDir}/${shard}`)) {
           this.#stopping.signal.throwIfAborted();
-          const match = BINARY_BLOB.exec(key);
-          if (!match || !match[1].startsWith(shard)) continue;
-          const location = this.#blobLocation(scope, match[1]);
-          const entry = this.#entry(location.key);
-          const dropped = await this.#run(entry, async () => {
-            if (this.#protected(entry)) return false;
-            const { dir, meta, name, digest } = location;
-            const value = await binaryReadJson(dir, meta);
-            if (value) {
-              const reference = binaryReference(value);
-              if (
-                reference.digest !== digest ||
-                this.#location(reference).key !== location.key
-              ) {
-                throw new Error('Inconsistent sealed binary location');
-              }
-              if (await keep(reference)) return false;
-            } else {
-              if (key !== name) return false;
-              const exists = await fsi.exists(dir, name);
-              if (!exists) return false;
-            }
-            return this.#evict(entry, location);
-          });
-          if (dropped) removed++;
+          yield { scope, shard, name };
         }
       }
+    }
+  }
+
+  async #collect(keep) {
+    await this.#openStorage();
+    let removed = 0;
+    for await (const { scope, shard, name: key } of this.#binaryNames()) {
+      const match = BINARY_BLOB.exec(key);
+      if (!match || !match[1].startsWith(shard)) continue;
+      const location = this.#blobLocation(scope, match[1]);
+      const entry = this.#entry(location.key);
+      const dropped = await this.#run(entry, async () => {
+        if (this.#protected(entry)) return false;
+        const { dir, meta, name, digest } = location;
+        if (key === meta) {
+          const hasBytes = await fsi.exists(dir, name);
+          if (hasBytes) return false;
+        }
+        const value = await binaryReadJson(dir, meta);
+        if (value) {
+          const reference = binaryReference(value);
+          if (
+            reference.digest !== digest ||
+            this.#location(reference).key !== location.key
+          ) {
+            throw new Error('Inconsistent sealed binary location');
+          }
+          if (await keep(reference)) return false;
+        } else {
+          if (key !== name) return false;
+          const exists = await fsi.exists(dir, name);
+          if (!exists) return false;
+        }
+        return this.#evict(entry, location);
+      });
+      if (dropped) removed++;
     }
     return removed;
   }
 }
 
 // binary-sync.js
+
+const MAX_TRANSFER_CHUNK = 4 * 1024 * 1024;
+const MAX_TRANSFER_CHUNKS = 16_384;
+const MAX_TRANSFER_PARALLEL = 8;
+const TRANSFER_TIMEOUT = 30_000;
+const TRANSFER_NONCE_BYTES = 12;
+const TRANSFER_AUTH_BYTES = TRANSFER_NONCE_BYTES + 16;
+const TRANSFER_FRAME_BYTES = 64 * 1024;
+const TRANSFER_DIGEST = /^[0-9a-f]{64}$/;
+const transferEncoder = new TextEncoder();
+const activeDownloads = new WeakMap();
+const activeServes = new WeakMap();
 
 const stopBinaryStream = (stream) =>
   Promise.resolve()
@@ -2158,87 +2215,99 @@ const sendBinaryStream = async (
   }
 };
 
+const validTransferLength = (length) =>
+  Number.isSafeInteger(length) && length > 0 && length <= MAX_TRANSFER_CHUNK;
+
+const collectTransferBytes = async (source, length, signal) => {
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for await (const chunk of source) {
+    signal?.throwIfAborted();
+    if (chunk.length > length - offset) {
+      throw new Error('Binary range exceeds its declared size');
+    }
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  if (offset !== length) throw new Error('Incomplete binary range');
+  return bytes;
+};
+
+const withTransferAbort = async (signal, operation) => {
+  if (!signal) return operation();
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers();
+  const cancel = () => aborted.reject(signal.reason);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const result = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    });
+    return await Promise.race([result, aborted.promise]);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+};
+
+const checkStreamReceipt = (result, id, size) => {
+  if (result?.id !== id || result.size !== size) {
+    throw new Error('Unexpected binary stream');
+  }
+};
+
+const readTransferStream = async (stream, length, signal, start) => {
+  try {
+    const [bytes] = await withTransferAbort(signal, () =>
+      Promise.all([collectTransferBytes(stream, length, signal), start?.()]),
+    );
+    signal?.throwIfAborted();
+    return bytes;
+  } catch (error) {
+    await stopBinaryStream(stream);
+    throw error;
+  }
+};
+
 const receiveBinaryChunk = async (client, request, length, { signal } = {}) => {
-  if (!Number.isSafeInteger(length) || length <= 0) {
+  if (
+    !Number.isSafeInteger(length) ||
+    length <= 0 ||
+    length > MAX_TRANSFER_CHUNK + TRANSFER_AUTH_BYTES
+  ) {
     throw new RangeError('Invalid binary range length');
   }
   signal?.throwIfAborted();
   const stream = client.createReadable();
-  const stop = () => stopBinaryStream(stream);
-  const aborted = Promise.withResolvers();
-  const cancel = () => {
-    void stop();
-    aborted.reject(signal.reason);
-  };
-  signal?.addEventListener('abort', cancel, { once: true });
-  const read = async () => {
-    const bytes = new Uint8Array(length);
-    let offset = 0;
-    for await (const chunk of stream) {
-      signal?.throwIfAborted();
-      if (offset + chunk.length > length) {
-        throw new Error('Binary range exceeds its declared size');
-      }
-      bytes.set(chunk, offset);
-      offset += chunk.length;
-    }
-    if (offset !== length) throw new Error('Incomplete binary range');
-    return bytes;
-  };
-  const start = async () => {
-    const result = await request(stream.id);
-    if (result?.id !== stream.id || result.size !== length) {
-      throw new Error('Unexpected binary stream');
-    }
-  };
-  try {
-    const [bytes] = await Promise.race([
-      Promise.all([read(), start()]),
-      aborted.promise,
-    ]);
-    signal?.throwIfAborted();
-    return bytes;
-  } catch (error) {
-    await stop();
-    throw error;
-  } finally {
-    signal?.removeEventListener('abort', cancel);
-  }
+  return readTransferStream(stream, length, signal, async () => {
+    checkStreamReceipt(await request(stream.id), stream.id, length);
+  });
 };
 
-const downloadBinary = async (
-  file,
-  source,
+const transferBinaryChunks = async (
+  missing,
+  total,
+  operation,
   { signal, concurrency = 4, progress } = {},
 ) => {
-  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
-    throw new RangeError('Invalid binary download concurrency');
+  if (
+    !Number.isSafeInteger(concurrency) ||
+    concurrency < 1 ||
+    concurrency > MAX_TRANSFER_PARALLEL
+  ) {
+    throw new RangeError('Invalid binary transfer concurrency');
   }
   const controller = new AbortController();
-  signal = signal
-    ? AbortSignal.any([controller.signal, signal])
-    : controller.signal;
-  signal.throwIfAborted();
-  const state = await file.progress();
-  if (state.sealed) return;
-  const { manifest, received } = state;
-  if (!manifest) throw new Error('Binary download requires a manifest');
-  const { size, chunkSize, chunks } = manifest;
-  const confirmed = new Set(received);
-  let index = 0;
-  let completed = confirmed.size;
+  const active = AbortSignal.any([controller.signal, signal].filter(Boolean));
+  active.throwIfAborted();
+  let next = 0;
+  let completed = total - missing.length;
   const transfer = async () => {
     try {
-      while (index < chunks.length) {
-        signal.throwIfAborted();
-        const next = index++;
-        if (confirmed.has(next)) continue;
-        const offset = next * chunkSize;
-        const length = Math.min(chunkSize, size - offset);
-        const bytes = await source(next, length, signal);
-        signal.throwIfAborted();
-        await file.write(bytes, offset, { signal });
-        progress?.(++completed, chunks.length);
+      while (next < missing.length) {
+        active.throwIfAborted();
+        await operation(missing[next++], active);
+        progress?.(++completed, total);
       }
     } catch (error) {
       controller.abort(error);
@@ -2246,9 +2315,682 @@ const downloadBinary = async (
     }
   };
   await Promise.allSettled(
-    Array.from({ length: Math.min(concurrency, chunks.length) }, transfer),
+    Array.from({ length: Math.min(concurrency, missing.length) }, transfer),
+  );
+  active.throwIfAborted();
+};
+
+const missingTransferChunks = ({ manifest, received }) => {
+  const confirmed = new Set(received);
+  return Array.from(manifest.chunks.keys()).filter((i) => !confirmed.has(i));
+};
+
+const transferChunkRange = ({ size, chunkSize }, index) => {
+  const offset = index * chunkSize;
+  return { offset, length: Math.min(chunkSize, size - offset) };
+};
+
+const downloadBinary = async (file, source, options = {}) => {
+  options.signal?.throwIfAborted();
+  const state = await file.progress();
+  if (state.sealed) return;
+  const { manifest } = state;
+  if (!manifest) throw new Error('Binary download requires a manifest');
+  const write = async (index, signal) => {
+    const { offset, length } = transferChunkRange(manifest, index);
+    const bytes = await source(index, length, signal);
+    signal.throwIfAborted();
+    if (!(bytes instanceof Uint8Array) || bytes.length !== length) {
+      throw new Error('Unexpected binary chunk size');
+    }
+    await file.write(bytes, offset, { signal });
+  };
+  await transferBinaryChunks(
+    missingTransferChunks(state),
+    manifest.chunks.length,
+    write,
+    options,
+  );
+};
+
+const binarySyncError = (message, code) =>
+  Object.assign(Error(message), { code });
+
+const binaryUnavailable = () =>
+  binarySyncError('Binary resource is unavailable', 404);
+
+const missingBinary = (error) =>
+  error?.message === 'Sealed binary file is missing';
+
+const sameReference = (left, right) =>
+  left?.namespace === right.namespace &&
+  left.digest === right.digest &&
+  left.size === right.size;
+
+const transferSignal = (signal, permissions) => {
+  if (permissions !== undefined && !(permissions instanceof Permissions)) {
+    throw binaryUnavailable();
+  }
+  return AbortSignal.any([signal, permissions?.signal].filter(Boolean));
+};
+
+const transferDeadline = (signal) =>
+  AbortSignal.any([signal, AbortSignal.timeout(TRANSFER_TIMEOUT)]);
+
+const wireTransferSize = (length, encryption) =>
+  length + (encryption ? TRANSFER_AUTH_BYTES : 0);
+
+const transferMetadata = (
+  { context },
+  direction,
+  { record, digest, offset, length },
+) =>
+  transferEncoder.encode(
+    JSON.stringify([
+      'globalstorage-binary-v1',
+      context,
+      direction,
+      record,
+      digest,
+      offset,
+      length,
+    ]),
+  );
+
+const encodeTransfer = async function* (
+  source,
+  range,
+  encryption,
+  direction,
+  signal,
+) {
+  if (!encryption) {
+    yield* source;
+    return;
+  }
+  const plain = await collectTransferBytes(source, range.length, signal);
+  signal.throwIfAborted();
+  const metadata = transferMetadata(encryption, direction, range);
+  const { nonce, bytes } = await encryptChunk(encryption.key, plain, metadata);
+  signal.throwIfAborted();
+  yield nonce;
+  for (let at = 0; at < bytes.length; at += TRANSFER_FRAME_BYTES) {
+    yield bytes.subarray(at, at + TRANSFER_FRAME_BYTES);
+  }
+};
+
+const decodeTransfer = async (bytes, range, encryption, direction, signal) => {
+  signal.throwIfAborted();
+  if (!encryption) return bytes;
+  const nonce = bytes.subarray(0, TRANSFER_NONCE_BYTES);
+  const cipher = bytes.subarray(TRANSFER_NONCE_BYTES);
+  const metadata = transferMetadata(encryption, direction, range);
+  const plain = await decryptChunk(
+    encryption.key,
+    { nonce, bytes: cipher },
+    metadata,
   );
   signal.throwIfAborted();
+  return plain;
+};
+
+const reserveTransfer = (client) => {
+  const count = activeServes.get(client) ?? 0;
+  if (count >= MAX_TRANSFER_PARALLEL) {
+    throw binarySyncError('Too many active binary streams', 503);
+  }
+  activeServes.set(client, count + 1);
+  return () => {
+    const remaining = activeServes.get(client) - 1;
+    if (remaining === 0) activeServes.delete(client);
+    else activeServes.set(client, remaining);
+  };
+};
+
+const validTransferStream = (stream) =>
+  typeof stream === 'string' &&
+  stream.length > 0 &&
+  transferEncoder.encode(stream).length <= 255;
+
+const openServedBinary = async (replica, args, options) => {
+  const { record, digest } = args ?? {};
+  const { permissions, signal } = options;
+  if (
+    typeof record !== 'string' ||
+    typeof digest !== 'string' ||
+    !TRANSFER_DIGEST.test(digest) ||
+    permissions === undefined
+  ) {
+    throw binaryUnavailable();
+  }
+  const active = transferSignal(signal, permissions);
+  let file;
+  try {
+    file = await replica.binary.open({
+      record,
+      permissions,
+      sync: true,
+      signal: active,
+    });
+  } catch (error) {
+    if (
+      missingBinary(error) ||
+      error?.message === 'Binary resource is unavailable'
+    ) {
+      throw binaryUnavailable();
+    }
+    throw error;
+  }
+  try {
+    active.throwIfAborted();
+    if (file.reference.digest !== digest) throw binaryUnavailable();
+    return { file, signal: active };
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+};
+
+const serveBinaryManifest = async (replica, request, options = {}) => {
+  const { file, signal } = await openServedBinary(replica, request, options);
+  try {
+    const manifest = await file.manifest();
+    signal.throwIfAborted();
+    return { manifest };
+  } finally {
+    await file.close();
+  }
+};
+
+const serveBinaryChunk = async (replica, client, request, options = {}) => {
+  const { stream, offset, length } = request ?? {};
+  if (
+    !validTransferStream(stream) ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !validTransferLength(length)
+  ) {
+    throw binarySyncError('Invalid binary range request', 400);
+  }
+  const encryption = syncEncryption(options.encryption);
+  const release = reserveTransfer(client);
+  let file;
+  try {
+    const opened = await openServedBinary(replica, request, options);
+    ({ file } = opened);
+    const { digest, size } = file.reference;
+    if (offset > size || length > size - offset) {
+      throw binarySyncError('Binary range exceeds the file', 400);
+    }
+    const signal = transferDeadline(opened.signal);
+    signal.throwIfAborted();
+    const lengthOnWire = wireTransferSize(length, encryption);
+    const source = file.read({ offset, length, signal });
+    const encoded = encodeTransfer(source, request, encryption, 'pull', signal);
+    const output = client.createStream(digest, lengthOnWire, stream);
+    sendBinaryStream(output, encoded, { length: lengthOnWire, signal })
+      .finally(async () => {
+        try {
+          await file.close();
+        } finally {
+          release();
+        }
+      })
+      .catch(() => {});
+    return { id: output.id, size: lengthOnWire };
+  } catch (error) {
+    try {
+      await file?.close();
+    } finally {
+      release();
+    }
+    throw error;
+  }
+};
+
+const checkedTransferManifest = (value, reference) => {
+  const { version, size, chunkSize, chunks, digest } = value ?? {};
+  const minChunkSize = MAX_TRANSFER_CHUNK / 16;
+  if (
+    version !== 1 ||
+    size !== reference.size ||
+    digest !== reference.digest ||
+    !validTransferLength(chunkSize) ||
+    chunkSize < minChunkSize ||
+    !Array.isArray(chunks) ||
+    chunks.length > MAX_TRANSFER_CHUNKS ||
+    chunks.length !== Math.ceil(size / chunkSize) ||
+    [...chunks].some(
+      (hash) => typeof hash !== 'string' || !TRANSFER_DIGEST.test(hash),
+    )
+  ) {
+    throw new Error('Unexpected binary manifest');
+  }
+  return { version, size, chunkSize, chunks, digest };
+};
+
+const sameTransferManifest = (left, right) =>
+  left?.chunkSize === right.chunkSize &&
+  left.chunks.every((hash, index) => hash === right.chunks[index]);
+
+const currentTransferReference = async (
+  replica,
+  { record, digest },
+  permissions,
+  operation,
+) => {
+  if (
+    typeof record !== 'string' ||
+    typeof digest !== 'string' ||
+    !TRANSFER_DIGEST.test(digest)
+  ) {
+    throw binaryUnavailable();
+  }
+  let reference;
+  if (permissions) {
+    try {
+      reference = await replica.binary.reference(record, {
+        permissions,
+        sync: true,
+        operation,
+      });
+    } catch (error) {
+      if (error?.message === 'Binary resource is unavailable') {
+        throw binaryUnavailable();
+      }
+      throw error;
+    }
+  } else {
+    reference = (await replica.read(record))?.data?.binary;
+  }
+  const { namespace, digest: current, size } = reference ?? {};
+  if (
+    current !== digest ||
+    typeof namespace !== 'string' ||
+    !Number.isSafeInteger(size) ||
+    size < 0 ||
+    size > MAX_TRANSFER_CHUNK * MAX_TRANSFER_CHUNKS
+  ) {
+    throw binaryUnavailable();
+  }
+  return { namespace, digest, size };
+};
+
+const transferFileId = (direction, { namespace, digest }) => {
+  const key = createHash('sha256')
+    .update(transferEncoder.encode(JSON.stringify([namespace, digest])))
+    .digest('hex');
+  return `sync-${direction}-${key}`;
+};
+
+const localTransfer = (replica, reference, signal) =>
+  replica.binary.open({ reference, signal }).catch((error) => {
+    if (missingBinary(error)) return null;
+    throw error;
+  });
+
+const finishTransfer = async (file, reference, signal) => {
+  try {
+    const sealed = await file.seal({ signal });
+    if (!sameReference(sealed, reference)) throw binaryUnavailable();
+  } catch (error) {
+    if (error?.message === 'Binary transfer failed verification') {
+      await file.abort();
+    }
+    throw error;
+  }
+  await file.complete();
+  signal.throwIfAborted();
+};
+
+const fetchBinary = async (
+  replica,
+  client,
+  api,
+  target,
+  { permissions, signal, concurrency, progress, encryption: configured } = {},
+) => {
+  const { record, reference: expected } = target ?? {};
+  const request = { record, digest: expected?.digest };
+  const active = transferSignal(signal, permissions);
+  const encryption = syncEncryption(configured);
+  active.throwIfAborted();
+  const reference = await currentTransferReference(
+    replica,
+    request,
+    permissions,
+    'write',
+  );
+  if (!sameReference(expected, reference)) throw binaryUnavailable();
+  active.throwIfAborted();
+  const id = transferFileId('pull', reference);
+  let downloads = activeDownloads.get(replica);
+  if (!downloads) {
+    downloads = new Set();
+    activeDownloads.set(replica, downloads);
+  }
+  if (downloads.has(id)) {
+    throw binarySyncError('Binary download already in progress', 409);
+  }
+  downloads.add(id);
+
+  let file;
+  try {
+    file = await replica.binary.open({ id, signal: active });
+    const previous = await file?.progress();
+    if (previous?.sealed) {
+      await finishTransfer(file, reference, active);
+      return reference;
+    }
+    const local = await localTransfer(replica, reference, active);
+    if (local) {
+      await local.close();
+      await file?.abort();
+      active.throwIfAborted();
+      return reference;
+    }
+    const result = await withTransferAbort(transferDeadline(active), () =>
+      api.binaryManifest(request),
+    );
+    const remote = checkedTransferManifest(result?.manifest, reference);
+    const manifest = previous?.manifest ?? remote;
+    active.throwIfAborted();
+    file ??= await replica.binary.open({
+      id,
+      namespace: reference.namespace,
+      manifest,
+      signal: active,
+    });
+    const requestChunk = async (index, length, signal) => {
+      const { offset } = transferChunkRange(manifest, index);
+      const range = { ...request, offset, length };
+      const deadline = transferDeadline(signal);
+      const wire = await receiveBinaryChunk(
+        client,
+        (stream) => api.binaryChunk({ ...range, stream }),
+        wireTransferSize(length, encryption),
+        { signal: deadline },
+      );
+      return decodeTransfer(wire, range, encryption, 'pull', deadline);
+    };
+    try {
+      await downloadBinary(file, requestChunk, {
+        signal: active,
+        concurrency,
+        progress,
+      });
+    } catch (error) {
+      // Retry with the new manifest if the saved one fails verification.
+      if (
+        error?.message === 'Invalid binary chunk bytes' &&
+        !sameTransferManifest(manifest, remote)
+      ) {
+        await file.abort();
+      }
+      throw error;
+    }
+    const current = await currentTransferReference(
+      replica,
+      request,
+      permissions,
+      'write',
+    );
+    if (!sameReference(current, reference)) throw binaryUnavailable();
+    active.throwIfAborted();
+    await finishTransfer(file, reference, active);
+    return reference;
+  } finally {
+    try {
+      await file?.close();
+    } finally {
+      downloads.delete(id);
+    }
+  }
+};
+
+const uploadTarget = async (replica, request, permissions, signal) => {
+  if (!permissions) throw binaryUnavailable();
+  signal.throwIfAborted();
+  const reference = await currentTransferReference(
+    replica,
+    request,
+    permissions,
+    'write',
+  );
+  signal.throwIfAborted();
+  return reference;
+};
+
+const serveBinaryUpload = async (
+  replica,
+  request,
+  { permissions, signal } = {},
+) => {
+  const active = transferSignal(signal, permissions);
+  const reference = await uploadTarget(replica, request, permissions, active);
+  const manifest = checkedTransferManifest(request.manifest, reference);
+  const id = transferFileId('put', reference);
+  let file;
+  try {
+    file = await replica.binary.open({ id, signal: active });
+    const previous = await file?.progress();
+    if (!previous?.sealed) {
+      const present = await localTransfer(replica, reference, active);
+      if (present) {
+        await present.close();
+        await file?.abort();
+        active.throwIfAborted();
+        return { missing: [], complete: true };
+      }
+      if (file && !sameTransferManifest(previous.manifest, manifest)) {
+        throw binarySyncError('A different binary manifest is pending', 409);
+      }
+      file ??= await replica.binary.open({
+        id,
+        namespace: reference.namespace,
+        manifest,
+        signal: active,
+      });
+      const missing = missingTransferChunks(await file.progress());
+      if (missing.length !== 0) return { missing, complete: false };
+    }
+    const current = await uploadTarget(replica, request, permissions, active);
+    if (!sameReference(current, reference)) throw binaryUnavailable();
+    await finishTransfer(file, reference, active);
+    return { missing: [], complete: true };
+  } finally {
+    await file?.close();
+  }
+};
+
+const serveBinaryPut = async (
+  replica,
+  client,
+  request,
+  { permissions, signal, encryption: configured } = {},
+) => {
+  const { stream, index } = request ?? {};
+  if (
+    !validTransferStream(stream) ||
+    !Number.isSafeInteger(index) ||
+    index < 0
+  ) {
+    throw binarySyncError('Invalid binary PUT request', 400);
+  }
+  const encryption = syncEncryption(configured);
+  const active = transferDeadline(transferSignal(signal, permissions));
+  const release = reserveTransfer(client);
+  let file;
+  let input;
+  try {
+    input = client.getStream(stream);
+    const reference = await uploadTarget(replica, request, permissions, active);
+    const id = transferFileId('put', reference);
+    file = await replica.binary.open({ id, signal: active });
+    const state = await file?.progress();
+    if (!state?.manifest || state.sealed) {
+      throw binarySyncError('Binary upload is unavailable', 409);
+    }
+    if (index >= state.manifest.chunks.length) {
+      throw binarySyncError('Binary chunk index exceeds the file', 400);
+    }
+    const { offset, length } = transferChunkRange(state.manifest, index);
+    const size = wireTransferSize(length, encryption);
+    if (input.id !== stream || input.size !== size) {
+      throw binarySyncError('Unexpected binary stream', 400);
+    }
+    const range = { ...request, offset, length };
+    const wire = await readTransferStream(input, size, active);
+    const bytes = await decodeTransfer(wire, range, encryption, 'put', active);
+    const current = await uploadTarget(replica, request, permissions, active);
+    if (!sameReference(current, reference)) throw binaryUnavailable();
+    await file.write(bytes, offset, { signal: active });
+    active.throwIfAborted();
+    return { id: stream, size };
+  } catch (error) {
+    if (input) await stopBinaryStream(input);
+    throw error;
+  } finally {
+    try {
+      await file?.close();
+    } finally {
+      release();
+    }
+  }
+};
+
+const uploadHandshake = async (api, request, signal) => {
+  const reply = await withTransferAbort(transferDeadline(signal), () =>
+    api.binaryUpload(request),
+  );
+  const { missing, complete } = reply ?? {};
+  const count = request.manifest.chunks.length;
+  if (
+    typeof complete !== 'boolean' ||
+    !Array.isArray(missing) ||
+    missing.length > count ||
+    complete !== (missing.length === 0)
+  ) {
+    throw new Error('Unexpected binary upload status');
+  }
+  let previous = -1;
+  for (const index of missing) {
+    if (!Number.isSafeInteger(index) || index <= previous || index >= count) {
+      throw new Error('Unexpected binary upload chunk index');
+    }
+    previous = index;
+  }
+  return { missing, complete };
+};
+
+const sendTransferPut = async (
+  client,
+  api,
+  file,
+  request,
+  encryption,
+  signal,
+) => {
+  const controller = new AbortController();
+  const active = transferDeadline(AbortSignal.any([signal, controller.signal]));
+  const { manifest, record, digest, index } = request;
+  const { offset, length } = transferChunkRange(manifest, index);
+  const range = { record, digest, offset, length };
+  const size = wireTransferSize(length, encryption);
+  const source = file.read({ offset, length, signal: active });
+  const encoded = encodeTransfer(source, range, encryption, 'put', active);
+  const stream = client.createStream(digest, size);
+  const sent = sendBinaryStream(stream, encoded, {
+    length: size,
+    signal: active,
+  });
+  try {
+    const put = async () => {
+      const result = await api.binaryPut({
+        record,
+        digest,
+        index,
+        stream: stream.id,
+      });
+      checkStreamReceipt(result, stream.id, size);
+    };
+    await withTransferAbort(active, () => Promise.all([sent, put()]));
+  } catch (error) {
+    controller.abort(error);
+    await sent.catch(() => {});
+    throw error;
+  }
+};
+
+const uploadBinary = async (
+  replica,
+  client,
+  api,
+  target,
+  { permissions, signal, concurrency, progress, encryption: configured } = {},
+) => {
+  const { record, reference: expected } = target ?? {};
+  const resource = { record, digest: expected?.digest };
+  const active = transferSignal(signal, permissions);
+  const encryption = syncEncryption(configured);
+  active.throwIfAborted();
+  const reference = await currentTransferReference(
+    replica,
+    resource,
+    permissions,
+    'read',
+  );
+  if (!sameReference(expected, reference)) throw binaryUnavailable();
+  const file = await replica.binary.open({ reference, signal: active });
+  try {
+    const manifest = await file.manifest();
+    const request = { ...resource, manifest };
+    const { missing, complete } = await uploadHandshake(api, request, active);
+    if (complete) return reference;
+    await transferBinaryChunks(
+      missing,
+      manifest.chunks.length,
+      (index, signal) =>
+        sendTransferPut(
+          client,
+          api,
+          file,
+          { ...request, index },
+          encryption,
+          signal,
+        ),
+      { signal: active, concurrency, progress },
+    );
+    const result = await uploadHandshake(api, request, active);
+    if (!result.complete) throw new Error('Incomplete binary upload');
+    active.throwIfAborted();
+    return reference;
+  } finally {
+    await file.close();
+  }
+};
+
+const syncBinaryPins = async (replica, client, api, pins, options = {}) => {
+  const { permissions, signal, onError } = options;
+  const active = transferSignal(signal, permissions);
+  let available = 0;
+  let failed = 0;
+  for await (const target of pins) {
+    active.throwIfAborted();
+    try {
+      await fetchBinary(replica, client, api, target, {
+        ...options,
+        signal: active,
+      });
+      available++;
+    } catch (error) {
+      active.throwIfAborted();
+      failed++;
+      onError?.(error, target);
+    }
+  }
+  active.throwIfAborted();
+  return { available, failed };
 };
 
 // record-state.js
@@ -2551,7 +3293,11 @@ const isSyncCursor = (cursor) => cursor === '' || isRevision(cursor);
 // record-files.js
 
 const FORMAT = 2;
+const INDEX_FORMAT = 1;
 const META = 'meta.json';
+const POSITION = 'position.json';
+const CATALOG_LIMIT = 32 * 1024;
+const POSITION_LIMIT = 4096;
 const RECORD_LIMIT = 1024 * 1024;
 const INDEX_LIMIT = 8 * RECORD_LIMIT;
 const BATCH_LIMIT = 64;
@@ -2565,6 +3311,10 @@ const SEGMENT_AGE = 10 * 60 * 1000;
 const textEncoder = new TextEncoder();
 const textSize = (text) => textEncoder.encode(text).byteLength;
 const fileOf = (key) => `${key}.json`;
+const headLocation = async (resource) => {
+  const key = await calculateHash(resource);
+  return [`indexes/heads/${key.slice(0, 2)}`, fileOf(key)];
+};
 
 const encode = (value, limit) => {
   const raw = JSON.stringify(value);
@@ -2609,49 +3359,47 @@ const headerOf = ({
   key,
   entity,
   scope,
-  generation,
   deleted,
-  revision,
   sync,
   resource,
+  parents,
+  evicted,
 }) => {
-  const header = {
-    id,
-    key,
-    entity,
-    scope,
-    generation,
-    deleted,
-    revision,
-    sync,
-  };
-  if (resource !== undefined) header.resource = resource;
+  const header = { id, key, entity, scope, deleted, sync };
+  if (resource !== undefined) {
+    header.resource = resource;
+    header.parents = parents;
+  }
+  if (evicted) header.evicted = true;
   return header;
 };
 
-const validMeta = (meta) => {
-  if (!meta || meta.format !== FORMAT || !isRecordId(meta.id)) return false;
-  const { generation, clock, indexes, journalFloor, dirty, pruning } = meta;
-  return (
-    validGeneration(generation) &&
-    validGeneration(clock) &&
-    validGeneration(journalFloor) &&
-    journalFloor <= generation &&
-    (dirty === undefined || (generation > 0 && isRevision(dirty))) &&
-    indexes !== null &&
-    typeof indexes === 'object' &&
-    !Array.isArray(indexes) &&
-    Object.entries(indexes).every(
-      ([shard, hash]) => PARTITION.test(shard) && isRevision(hash),
-    ) &&
-    (pruning === undefined ||
-      (dirty === undefined &&
-        generation > 0 &&
-        Array.isArray(pruning) &&
-        pruning.length > 0 &&
-        pruning.every(isRevision)))
+const liveRevision = (value) =>
+  value?.resource !== undefined && !value.deleted && !value.evicted;
+
+const positionOf = ({ generation, clock, journalFloor }) => ({
+  generation,
+  clock,
+  journalFloor,
+});
+
+const validPosition = (value) =>
+  value &&
+  validGeneration(value.generation) &&
+  validGeneration(value.clock) &&
+  validGeneration(value.journalFloor) &&
+  value.journalFloor <= value.generation;
+
+const validMeta = (meta) =>
+  meta?.format === FORMAT && isRecordId(meta.id) && validPosition(meta);
+
+const validCatalog = (indexes) =>
+  indexes &&
+  typeof indexes === 'object' &&
+  !Array.isArray(indexes) &&
+  Object.entries(indexes).every(
+    ([shard, digest]) => PARTITION.test(shard) && isRevision(digest),
   );
-};
 
 const segmentFile = (generation, slots) => `recent-${generation % slots}.json`;
 
@@ -2730,15 +3478,25 @@ class RecordFiles {
   async #load() {
     this.#release = await fsi.acquireWriter(this.#path);
     try {
-      const raw = await this.#read('', META, this.#indexBytes);
+      const raw = await this.#read('', META, CATALOG_LIMIT);
       const meta = raw === null ? await this.#initialize() : JSON.parse(raw);
       if (!validMeta(meta)) throw new Error('Unsupported record metadata');
-      if (meta.pruning !== undefined) {
-        this.#meta = await this.#finishPruning(meta);
+      if (meta.indexFormat === INDEX_FORMAT) {
+        if (!validCatalog(meta.indexes)) {
+          throw new Error('Corrupt record index catalog');
+        }
+        this.#meta = {
+          format: FORMAT,
+          indexFormat: INDEX_FORMAT,
+          id: meta.id,
+          indexes: meta.indexes,
+          ...positionOf(meta),
+        };
       } else {
-        this.#meta =
-          meta.dirty === undefined ? meta : await this.#recover(meta);
+        this.#meta = await this.#rebuildCatalog(meta);
       }
+      const rawPosition = await this.#read('', POSITION, POSITION_LIMIT);
+      if (rawPosition !== null) await this.#recover(JSON.parse(rawPosition));
       await this.#trimJournal();
       return this;
     } catch (error) {
@@ -2756,25 +3514,83 @@ class RecordFiles {
     }
     const meta = {
       format: FORMAT,
+      indexFormat: INDEX_FORMAT,
       id: generateUUID(),
       generation: 0,
       clock: 0,
       indexes: {},
       journalFloor: 0,
     };
-    await this.#write('', META, encode(meta, this.#indexBytes));
+    await this.#savePosition(meta, true);
     return meta;
   }
 
-  async #recover({ dirty, ...meta }) {
-    const shard = dirty.slice(0, 2);
-    const entries = await this.#scan(shard, meta.generation);
-    const raw = encode(entries, this.#indexBytes);
-    meta.indexes[shard] = await calculateHash(raw);
-    meta.journalFloor = meta.generation;
-    await this.#write('indexes', fileOf(shard), raw);
-    await this.#write('', META, encode(meta, this.#indexBytes));
+  async #rebuildCatalog({ id, generation, clock }) {
+    const meta = {
+      format: FORMAT,
+      indexFormat: INDEX_FORMAT,
+      id,
+      generation,
+      clock,
+      journalFloor: generation,
+      indexes: {},
+    };
+    for await (const shard of fsi.entries(this.#dir('records'))) {
+      if (!PARTITION.test(shard)) continue;
+      const { digest } = await this.#rebuildShard(shard, generation);
+      meta.indexes[shard] = digest;
+    }
+    await this.#savePosition(meta, true);
     return meta;
+  }
+
+  async #recover(position) {
+    if (!validPosition(position)) throw new Error('Corrupt record position');
+    if (position.generation < this.#meta.generation) return;
+    const { pending } = position;
+    this.#meta = { ...this.#meta, ...positionOf(position) };
+    if (pending === undefined) return;
+    const { key, clock, indexed, removed, resource } = pending;
+    const generation = position.generation + 1;
+    if (
+      !isRevision(key) ||
+      !validGeneration(clock) ||
+      !validGeneration(generation) ||
+      typeof indexed !== 'boolean' ||
+      typeof removed !== 'boolean' ||
+      (resource !== undefined && (!indexed || !isRecordId(resource)))
+    ) {
+      throw new Error('Corrupt record mutation marker');
+    }
+    const record = await this.#readRecord(key);
+    if (record?.generation > generation) {
+      throw new Error('Record generation exceeds recovered state');
+    }
+    const published = removed
+      ? record === null
+      : record?.generation === generation;
+    if (!published) {
+      await this.#savePosition(this.#meta, false);
+      return;
+    }
+    const meta = { ...this.#meta, generation, clock, journalFloor: generation };
+    if (indexed) {
+      const shard = key.slice(0, 2);
+      const { digest, entries } = await this.#rebuildShard(shard, generation);
+      meta.indexes = { ...meta.indexes, [shard]: digest };
+      if (resource !== undefined) {
+        const heads = await this.#headsFromRecords(resource, {
+          shard,
+          entries,
+        });
+        await this.#writeHeads(
+          resource,
+          await this.#encodeHeads(resource, heads),
+        );
+      }
+    }
+    await this.#savePosition(meta, indexed);
+    this.#meta = meta;
   }
 
   async #trimJournal() {
@@ -2819,10 +3635,6 @@ class RecordFiles {
     if (!isRecordId(id)) throw new TypeError('Invalid record ID');
     await this.open();
     this.#check();
-    if (this.#active?.shard === null) {
-      await this.#active.done;
-      this.#check();
-    }
     const cached = this.#cache.get(id);
     if (cached !== undefined) {
       this.#remember(cached);
@@ -2842,6 +3654,7 @@ class RecordFiles {
         return record;
       },
       (record) => this.#remember(record),
+      true,
     );
   }
 
@@ -2883,6 +3696,120 @@ class RecordFiles {
       }
     }
     return headers;
+  }
+
+  async revisionHeads(resource) {
+    if (!isRecordId(resource)) throw new TypeError('Invalid revision resource');
+    await this.open();
+    for (;;) {
+      this.#check();
+      const active = this.#active;
+      if (active?.resource === resource) {
+        await active.done;
+        continue;
+      }
+      const generation = this.#meta.generation;
+      const { heads } = await this.#readHeads(resource);
+      this.#check();
+      if (
+        this.#active?.resource !== resource &&
+        generation === this.#meta.generation
+      ) {
+        return [...heads].sort();
+      }
+    }
+  }
+
+  async #encodeHeads(resource, { heads, missing }) {
+    const index = {
+      resource,
+      heads: [...heads].sort(),
+      missing: [...missing].sort(),
+    };
+    return encode(
+      { index, checksum: await calculateHash(index) },
+      this.#indexBytes,
+    );
+  }
+
+  async #writeHeads(resource, raw) {
+    const [dir, name] = await headLocation(resource);
+    await this.#write(dir, name, raw);
+  }
+
+  async #readHeads(resource) {
+    const [dir, name] = await headLocation(resource);
+    try {
+      const raw = await this.#read(dir, name, this.#indexBytes);
+      if (raw !== null) {
+        const { index, checksum } = JSON.parse(raw);
+        if (
+          index?.resource === resource &&
+          Array.isArray(index.heads) &&
+          index.heads.every(isRevision) &&
+          Array.isArray(index.missing) &&
+          index.missing.every(isRevision) &&
+          isRevision(checksum)
+        ) {
+          const actual = await calculateHash(index);
+          if (actual === checksum) {
+            return {
+              heads: new Set(index.heads),
+              missing: new Set(index.missing),
+            };
+          }
+        }
+      }
+    } catch (error) {
+      if (!(
+        error instanceof SyntaxError ||
+        error instanceof TypeError ||
+        error instanceof RangeError
+      )) {
+        throw error;
+      }
+    }
+    return this.#headsFromRecords(resource);
+  }
+
+  async #headsFromRecords(resource, replacement) {
+    const ids = new Set();
+    const children = new Map();
+    const shards = new Set(Object.keys(this.#meta.indexes));
+    if (replacement) shards.add(replacement.shard);
+    for (const shard of shards) {
+      const entries =
+        shard === replacement?.shard
+          ? replacement.entries
+          : await this.#readShard(shard);
+      for (const entry of entries) {
+        if (entry.resource !== resource || !liveRevision(entry)) continue;
+        ids.add(entry.id);
+        for (const parent of entry.parents) {
+          children.set(parent, (children.get(parent) ?? 0) + 1);
+        }
+      }
+    }
+    const parents = new Set(children.keys());
+    return {
+      heads: ids.difference(parents),
+      missing: parents.difference(ids),
+      ids,
+      children,
+    };
+  }
+
+  async #addHead(resource, revision) {
+    const { heads, missing } = await this.#readHeads(resource);
+    if (!missing.delete(revision.id)) heads.add(revision.id);
+    for (const id of revision.parents) {
+      if (heads.delete(id) || missing.has(id)) continue;
+      const parent = await this.get(id);
+      if (!liveRevision(parent) || parent.resource !== resource) {
+        missing.add(id);
+      }
+    }
+    return { heads, missing };
   }
 
   async recent(generation, end) {
@@ -2934,19 +3861,17 @@ class RecordFiles {
     return entry.records;
   }
 
-  async commit(record, clock, journalEnvelope, { signal, confirm } = {}) {
+  async commit(record, clock, journalEnvelope, { signal } = {}) {
     if (!isRecordId(record?.id)) throw new TypeError('Invalid record ID');
     if (!validGeneration(clock)) throw new TypeError('Invalid replica clock');
     await this.open();
     this.#check();
     if (this.#writing) throw new Error('Record writes must be serialized');
-    this.#writing = this.#commit(
-      record,
+    this.#writing = this.#change(record.id, record, {
       clock,
-      journalEnvelope,
+      envelope: journalEnvelope,
       signal,
-      confirm,
-    );
+    });
     try {
       return await this.#writing;
     } finally {
@@ -2954,102 +3879,162 @@ class RecordFiles {
     }
   }
 
-  async #commit(record, clock, envelope, signal, confirm) {
+  async #change(id, record, { clock, envelope, signal, heads }) {
     signal?.throwIfAborted();
-    const { generation: previous } = this.#meta;
-    const generation = previous + 1;
+    const before = this.#meta;
+    const generation = before.generation + 1;
     if (!validGeneration(generation)) {
       throw new RangeError('Generation overflow');
     }
-    const key = await calculateHash(record.id);
+    let previous = this.#cache.get(id);
+    const key = previous ? previous.key : await calculateHash(id);
     const shard = key.slice(0, 2);
-    const next = { ...record, format: FORMAT, key, generation };
-    if (!validHeader(next)) throw new TypeError('Invalid record header');
-    const raw = encode(next, this.#recordBytes);
-
-    const entries = (await this.#readShard(shard)).slice();
-    const current = entries.findIndex((entry) => entry.key === key);
-    if (current === -1) {
-      entries.push(headerOf(next));
-      entries.sort(compareKeys);
-    } else {
-      if (entries[current].id !== record.id) {
+    let existing;
+    if (!previous) {
+      existing = await this.#readShard(shard);
+      previous = existing.find((entry) => entry.key === key);
+      if (previous && previous.id !== id) {
         throw new Error('Record ID collision');
       }
-      entries[current] = headerOf(next);
     }
-    const indexRaw = encode(entries, this.#indexBytes);
-    const indexes = {
-      ...this.#meta.indexes,
-      [shard]: await calculateHash(indexRaw),
-    };
-    const meta = {
-      ...this.#meta,
-      generation,
-      clock: Math.max(clock, this.#meta.clock),
-      indexes,
-    };
-    const dirty = { ...this.#meta, generation, clock: meta.clock, dirty: key };
-    const marker = encode(dirty, this.#indexBytes);
-    const { segments, segmentBytes, ageMs } = this.#recent;
-    let journal = null;
-    if (segments && segmentBytes && ageMs) {
-      const entry = {
-        generation,
-        created: Date.now(),
-        records: envelope === null || envelope === undefined ? [] : [envelope],
-      };
-      const checksum = await calculateHash(entry);
-      const text = JSON.stringify({ entry, checksum });
-      if (textSize(text) <= segmentBytes) journal = text;
-    }
-    const invalidated = { ...meta, journalFloor: generation };
-    const clean = encode(meta, this.#indexBytes);
-    const withoutJournal = encode(invalidated, this.#indexBytes);
+    if (!record && !previous) return null;
 
-    const confirmed = await confirm?.();
-    if (confirmed === false) throw new Error('Mutation was not authorized');
+    const next = record && { ...record, format: FORMAT, key, generation };
+    if (next && !validHeader(next)) {
+      throw new TypeError('Invalid record header');
+    }
+    if (previous && next && previous.resource !== next.resource) {
+      throw new Error('Record resource cannot change');
+    }
+    const raw = next ? encode(next, this.#recordBytes) : null;
+    const header = next ? headerOf(next) : null;
+    const indexed =
+      !previous ||
+      !next ||
+      JSON.stringify(headerOf(previous)) !== JSON.stringify(header);
+    let indexRaw;
+    let entries;
+    let indexes = before.indexes;
+    if (indexed) {
+      const current =
+        existing === undefined ? await this.#readShard(shard) : existing;
+      entries = current.slice();
+      const at = entries.findIndex((entry) => entry.key === key);
+      if (at !== -1 && entries[at].id !== id) {
+        throw new Error('Record ID collision');
+      }
+      if (!next) {
+        if (at !== -1) entries.splice(at, 1);
+      } else if (at === -1) {
+        entries.push(header);
+        entries.sort(compareKeys);
+      } else {
+        entries[at] = header;
+      }
+      indexRaw = encode(entries, this.#indexBytes);
+      indexes = { ...indexes, [shard]: await calculateHash(indexRaw) };
+    }
+
+    const wasLive = liveRevision(previous);
+    const isLive = liveRevision(next);
+    const linksChanged =
+      wasLive &&
+      isLive &&
+      JSON.stringify(previous.parents) !== JSON.stringify(next.parents);
+    const resource =
+      wasLive !== isLive || linksChanged
+        ? (next ?? previous).resource
+        : undefined;
+    let headRaw;
+    if (resource !== undefined) {
+      if (heads === undefined) {
+        heads = wasLive
+          ? await this.#headsFromRecords(resource, { shard, entries })
+          : await this.#addHead(resource, next);
+      }
+      headRaw = await this.#encodeHeads(resource, heads);
+    }
+
+    const nextPosition = {
+      generation,
+      clock: Math.max(clock, before.clock),
+      journalFloor: before.journalFloor,
+    };
+    // Body changes only update the position checkpoint.
+    const marker = {
+      ...positionOf(before),
+      pending: {
+        key,
+        clock: nextPosition.clock,
+        indexed,
+        removed: raw === null,
+        resource,
+      },
+    };
+    const markerRaw = encode(marker, POSITION_LIMIT);
+    const journal =
+      raw === null ? null : await this.#journalText(generation, envelope);
+    const meta = { ...before, ...nextPosition, indexes };
     while (this.#repairs.has(shard)) await this.#repairs.get(shard);
     this.#check();
     signal?.throwIfAborted();
 
     const { promise: done, resolve } = Promise.withResolvers();
-    this.#active = { shard, done };
+    this.#active = { shard, resource, done };
+    let published = false;
     try {
-      // An interrupted replacement only requires rebuilding this shard and
-      // dropping the journal window. The record file determines the outcome.
-      await this.#write('', META, marker);
-      if (!signal?.aborted) {
-        const [dir, name] = recordLocation(key);
-        try {
-          await this.#write(dir, name, raw, signal);
-        } catch (error) {
-          if (!signal?.aborted || error !== signal.reason) throw error;
-          await this.#write('', META, encode(this.#meta, this.#indexBytes));
-          throw error;
-        }
-        await this.#write('indexes', fileOf(shard), indexRaw);
-        let journaled = false;
-        if (journal !== null) {
-          journaled = await this.#writeJournal(
-            segmentFile(generation, segments),
-            journal,
-          );
-        }
-        await this.#write('', META, journaled ? clean : withoutJournal);
-        this.#meta = journaled ? meta : invalidated;
-        this.#remember(next);
-        return next;
-      }
-      await this.#write('', META, encode(this.#meta, this.#indexBytes));
+      await this.#write('', POSITION, markerRaw);
+      signal?.throwIfAborted();
+      const [dir, name] = recordLocation(key);
+      if (raw === null) await fsi.removeDurable(this.#dir(dir), name);
+      else await this.#write(dir, name, raw, signal);
+      published = true;
+      if (indexed) await this.#write('indexes', fileOf(shard), indexRaw);
+      if (headRaw !== undefined) await this.#writeHeads(resource, headRaw);
+      const journaled =
+        journal === null
+          ? false
+          : await this.#writeJournal(
+              segmentFile(generation, this.#recent.segments),
+              journal,
+            );
+      if (!journaled) meta.journalFloor = generation;
+      await this.#savePosition(meta, indexed);
+      this.#meta = meta;
+      if (next) this.#remember(next);
+      else this.#cache.delete(previous.id);
+      return next;
     } catch (error) {
-      if (!signal?.aborted || error !== signal.reason) this.#failure = error;
+      // The FSI checks cancellation before publishing the record replacement.
+      if (published || !signal?.aborted || error !== signal.reason) {
+        this.#failure = error;
+      }
       throw error;
     } finally {
       this.#active = null;
       resolve();
     }
-    throw signal.reason;
+  }
+
+  async #savePosition(meta, indexed) {
+    if (indexed) {
+      await this.#write('', META, encode(meta, CATALOG_LIMIT));
+    } else {
+      await this.#write('', POSITION, encode(positionOf(meta), POSITION_LIMIT));
+    }
+  }
+
+  async #journalText(generation, envelope) {
+    const { segments, segmentBytes, ageMs } = this.#recent;
+    if (!segments || !segmentBytes || !ageMs) return null;
+    const entry = {
+      generation,
+      created: Date.now(),
+      records: envelope === null || envelope === undefined ? [] : [envelope],
+    };
+    const checksum = await calculateHash(entry);
+    const text = JSON.stringify({ entry, checksum });
+    return textSize(text) <= segmentBytes ? text : null;
   }
 
   async prune(resource, ids) {
@@ -3072,58 +4057,37 @@ class RecordFiles {
   }
 
   async #prune(resource, ids) {
-    const keys = [];
-    for (const id of new Set(ids)) {
+    const keys = new Set(ids);
+    for (const id of keys) {
       const record = await this.get(id);
-      if (record === null) continue;
-      if (record.resource !== resource || record.strategy !== 'immutable') {
+      if (
+        record &&
+        (record.resource !== resource || record.strategy !== 'immutable')
+      ) {
         throw new Error('Revision does not belong to the resource');
       }
-      keys.push(record.key);
     }
-    if (keys.length === 0) return;
-    const generation = this.#meta.generation + 1;
-    if (!validGeneration(generation)) {
-      throw new RangeError('Generation overflow');
+    if (keys.size === 0) return;
+    const state = await this.#headsFromRecords(resource);
+    for (const id of keys) {
+      const previous = await this.get(id);
+      if (!previous) continue;
+      if (state.ids.delete(id)) {
+        state.heads.delete(id);
+        if (state.children.has(id)) state.missing.add(id);
+        for (const parent of previous.parents) {
+          const count = state.children.get(parent) - 1;
+          if (count > 0) {
+            state.children.set(parent, count);
+          } else {
+            state.children.delete(parent);
+            state.missing.delete(parent);
+            if (state.ids.has(parent)) state.heads.add(parent);
+          }
+        }
+      }
+      await this.#change(id, null, { clock: this.#meta.clock, heads: state });
     }
-    const marker = { ...this.#meta, generation, pruning: keys };
-    const raw = encode(marker, this.#indexBytes);
-    while (this.#repairs.size > 0) {
-      await Promise.all(this.#repairs.values());
-    }
-    this.#check();
-    const { promise: done, resolve } = Promise.withResolvers();
-    this.#active = { shard: null, done };
-    try {
-      await this.#write('', META, raw);
-      this.#meta = await this.#finishPruning(marker);
-      for (const id of ids) this.#cache.delete(id);
-    } catch (error) {
-      this.#failure = error;
-      throw error;
-    } finally {
-      this.#active = null;
-      resolve();
-    }
-  }
-
-  async #finishPruning({ pruning, ...meta }) {
-    const shards = new Set();
-    for (const key of pruning) {
-      const [dir, name] = recordLocation(key);
-      await fsi.removeDurable(this.#dir(dir), name);
-      shards.add(key.slice(0, 2));
-    }
-    const indexes = { ...meta.indexes };
-    for (const shard of shards) {
-      const entries = await this.#scan(shard, meta.generation);
-      const raw = encode(entries, this.#indexBytes);
-      indexes[shard] = await calculateHash(raw);
-      await this.#write('indexes', fileOf(shard), raw);
-    }
-    const clean = { ...meta, indexes, journalFloor: meta.generation };
-    await this.#write('', META, encode(clean, this.#indexBytes));
-    return clean;
   }
 
   async #writeJournal(name, raw) {
@@ -3135,7 +4099,7 @@ class RecordFiles {
     }
   }
 
-  async #readRecord(key) {
+  async #readRecord(key, validate = this.#validate) {
     const [dir, name] = recordLocation(key);
     const raw = await this.#read(dir, name, this.#recordBytes);
     if (raw === null) return null;
@@ -3148,7 +4112,7 @@ class RecordFiles {
       throw new Error(`Corrupt record ${key}`);
     }
     const actual = await calculateHash(record.id);
-    const valid = await this.#validate?.(record);
+    const valid = await validate?.(record);
     if (actual !== key || valid === false) {
       throw new Error(`Corrupt materialized record ${record.id}`);
     }
@@ -3158,29 +4122,31 @@ class RecordFiles {
   #stable(shard, digest) {
     this.#check();
     return (
-      this.#active?.shard !== null &&
-      this.#active?.shard !== shard &&
-      this.#meta.indexes[shard] === digest
+      this.#active?.shard !== shard && this.#meta.indexes[shard] === digest
     );
   }
 
-  async #stableRead(shard, read, accept = () => {}) {
+  async #stableRead(shard, read, accept = () => {}, trackPosition = false) {
     for (;;) {
       this.#check();
       const active = this.#active;
-      if (active?.shard === null || active?.shard === shard) {
+      if (active?.shard === shard) {
         await active.done;
         continue;
       }
       const digest = this.#meta.indexes[shard];
+      const generation = this.#meta.generation;
+      const stable = () =>
+        this.#stable(shard, digest) &&
+        (!trackPosition || generation === this.#meta.generation);
       let value;
       try {
         value = await read(digest);
       } catch (error) {
-        if (this.#stable(shard, digest)) throw error;
+        if (stable()) throw error;
         continue;
       }
-      if (this.#stable(shard, digest)) {
+      if (stable()) {
         accept(value);
         return value;
       }
@@ -3214,14 +4180,23 @@ class RecordFiles {
   }
 
   async #repair(shard, digest) {
-    const entries = await this.#scan(shard, this.#meta.generation);
+    const { entries } = await this.#rebuildShard(
+      shard,
+      this.#meta.generation,
+      digest,
+    );
+    return entries;
+  }
+
+  async #rebuildShard(shard, generation, expected) {
+    const entries = await this.#scan(shard, generation);
     const raw = encode(entries, this.#indexBytes);
-    const actual = await calculateHash(raw);
-    if (actual !== digest) {
+    const digest = await calculateHash(raw);
+    if (expected !== undefined && digest !== expected) {
       throw new Error(`Records do not match committed index ${shard}`);
     }
     await this.#write('indexes', fileOf(shard), raw);
-    return entries;
+    return { entries, digest };
   }
 
   async #scan(shard, generation) {
@@ -3231,7 +4206,7 @@ class RecordFiles {
       if (!PARTITION.test(part)) continue;
       for await (const name of fsi.entries(this.#dir(`${prefix}/${part}`))) {
         if (!RECORD_FILE.test(name) || !name.startsWith(shard + part)) continue;
-        const record = await this.#readRecord(name.slice(0, -5));
+        const record = await this.#readRecord(name.slice(0, -5), null);
         if (record === null) continue;
         if (record.generation > generation) {
           throw new Error('Record generation exceeds committed state');
@@ -3258,9 +4233,6 @@ class RecordFiles {
 
 // revisions.js
 
-const REVISION_FILE = /^[a-f0-9]{64}\.json$/;
-const COMPACTION_FILE = 'compact.json';
-const COMPACTION_LIMIT = 16 * 1024 * 1024;
 const encoder = new TextEncoder();
 const textBytes = (text) => encoder.encode(text).byteLength;
 const jsonBytes = (value) => textBytes(JSON.stringify(value));
@@ -3431,97 +4403,6 @@ const unresolved = (error) =>
   error.code === 'ERR_REVISION_CHANGE_INVALID' ||
   error.code === 'ERR_REVISION_RECONSTRUCTION_LIMIT';
 
-// One atomic envelope write publishes a revision. Heads are derived from
-// these envelopes, including after a crash or a reopen.
-class RevisionFiles {
-  #path;
-  #fsi;
-  #maxBytes;
-
-  constructor(path, adapter, maxBytes) {
-    if (typeof path !== 'string' || path === '') {
-      throw new TypeError('A revision storage path is required');
-    }
-    this.#path = path;
-    this.#fsi = adapter;
-    this.#maxBytes = maxBytes;
-  }
-
-  async #dir(resource) {
-    const key = await calculateHash(resource);
-    return `${this.#path}/revisions/${key.slice(0, 2)}/${key}`;
-  }
-
-  async #read(dir, id) {
-    const raw = await this.#fsi.readDurable(dir, `${id}.json`, this.#maxBytes);
-    if (!raw) return null;
-    const revision = JSON.parse(raw);
-    if (revision?.id !== id) throw new Error(`Corrupt revision ${id}`);
-    return revision;
-  }
-
-  async #pruned(dir) {
-    const raw = await this.#fsi.readDurable(
-      dir,
-      COMPACTION_FILE,
-      COMPACTION_LIMIT,
-    );
-    if (!raw) return [];
-    const ids = JSON.parse(raw);
-    if (!Array.isArray(ids) || !ids.every(isRevision)) {
-      throw new Error('Corrupt revision compaction');
-    }
-    return ids;
-  }
-
-  async #finish(dir, ids) {
-    if (ids.length === 0) return;
-    for (const id of ids) await this.#fsi.removeDurable(dir, `${id}.json`);
-    await this.#fsi.removeDurable(dir, COMPACTION_FILE);
-  }
-
-  async get(resource, id) {
-    const dir = await this.#dir(resource);
-    if ((await this.#pruned(dir)).includes(id)) return null;
-    return this.#read(dir, id);
-  }
-
-  async put(resource, revision) {
-    const dir = await this.#dir(resource);
-    await this.#finish(dir, await this.#pruned(dir));
-    await this.#fsi.writeDurable(
-      dir,
-      `${revision.id}.json`,
-      JSON.stringify(revision),
-    );
-  }
-
-  async *entries(resource) {
-    const dir = await this.#dir(resource);
-    const pruned = new Set(await this.#pruned(dir));
-    for await (const name of this.#fsi.entries(dir)) {
-      if (!REVISION_FILE.test(name)) continue;
-      const id = name.slice(0, -5);
-      if (pruned.has(id)) continue;
-      const revision = await this.#read(dir, id);
-      if (revision) yield revision;
-    }
-  }
-
-  async prune(resource, ids) {
-    const dir = await this.#dir(resource);
-    await this.#finish(dir, await this.#pruned(dir));
-    if (ids.length === 0) return;
-    const raw = JSON.stringify(ids);
-    if (textBytes(raw) > COMPACTION_LIMIT) {
-      throw new RangeError('Revision compaction is too large');
-    }
-    // Publish the set atomically before removing any of its files.
-    await this.#fsi.writeDurable(dir, COMPACTION_FILE, raw);
-    await this.#finish(dir, ids);
-  }
-}
-
 const topological = (graph) => {
   const pending = new Map();
   const children = new Map();
@@ -3593,8 +4474,6 @@ const commonAncestor = (graph, [left, right]) => {
   return base;
 };
 
-// The owner serializes mutations. A custom store can stage them in the
-// owner's existing commit path. It implements get, put, entries and prune.
 class Revisions {
   #store;
   #maxDepth;
@@ -3602,10 +4481,8 @@ class Revisions {
   #maxReconstructionBytes;
   #maxRevisionBytes;
 
-  constructor(path, options = {}) {
+  constructor(store, options = {}) {
     const {
-      fsi: adapter = fsi,
-      store,
       maxDepth = 32,
       maxDeltaBytes = 256 * 1024,
       maxReconstructionBytes = 2 * 1024 * 1024,
@@ -3621,7 +4498,7 @@ class Revisions {
     ) {
       throw new RangeError('Invalid revision limits');
     }
-    this.#store = store ?? new RevisionFiles(path, adapter, maxRevisionBytes);
+    this.#store = store;
     this.#maxDepth = maxDepth;
     this.#maxDeltaBytes = maxDeltaBytes;
     this.#maxReconstructionBytes = maxReconstructionBytes;
@@ -3653,8 +4530,34 @@ class Revisions {
   }
 
   async heads(resource) {
-    const graph = await this.#graph(resource);
-    return this.#heads(resource, graph);
+    const tips = await this.#store.heads(resource);
+    for (const id of tips) {
+      const revision = await this.get(resource, id);
+      const available = await this.#available(resource, revision);
+      if (!available) {
+        return this.#heads(resource, await this.#graph(resource));
+      }
+    }
+    return tips;
+  }
+
+  async #available(resource, revision) {
+    if (!revision) return false;
+    try {
+      const anchor = hasSnapshot(revision)
+        ? revision
+        : (await this.#reconstruct(resource, revision)).anchor;
+      if (anchor.parents.length > 1) {
+        for (const id of anchor.parents) {
+          const data = await this.readAvailable(resource, id);
+          if (data === undefined) return false;
+        }
+      }
+    } catch (error) {
+      if (!unresolved(error)) throw error;
+      return false;
+    }
+    return true;
   }
 
   async #heads(resource, graph) {
@@ -3668,6 +4571,11 @@ class Revisions {
           if (data === undefined) continue;
         }
         heads.push(id);
+      }
+      if (parents.length > 1) {
+        const revision = await this.get(resource, id);
+        const available = await this.#available(resource, revision);
+        if (!available) continue;
       }
       for (const parent of parents) covered.add(parent);
     }
@@ -3705,7 +4613,13 @@ class Revisions {
     }
     let data = structuredClone(current.snapshot);
     for (const changes of deltas.reverse()) data = applyChanges(data, changes);
-    return { data, depth: deltas.length, snapshotBytes, deltaBytes };
+    return {
+      data,
+      anchor: current,
+      depth: deltas.length,
+      snapshotBytes,
+      deltaBytes,
+    };
   }
 
   async read(resource, id) {
@@ -3758,6 +4672,12 @@ class Revisions {
     let ordered = explicit === undefined ? undefined : orderParents(explicit);
     if (!ordered || ordered.length === 0) {
       const heads = await this.heads(resource);
+      if (
+        heads.length === 0 &&
+        (await this.#store.heads(resource)).length > 0
+      ) {
+        throw new Error('Revision history is incomplete');
+      }
       if (ordered && heads.length > 0) {
         throw new Error('Revision needs a parent');
       }
@@ -3840,12 +4760,12 @@ class Revisions {
   }
 
   async merge(resource, parents) {
-    const graph = await this.#graph(resource);
     const ordered =
       parents === undefined
-        ? await this.#heads(resource, graph)
+        ? await this.heads(resource)
         : orderParents(parents);
     if (ordered.length !== 2) return null;
+    const graph = await this.#graph(resource);
     const base = commonAncestor(graph, ordered);
     if (base === null) return null;
     const ancestor = await this.readAvailable(resource, base);
@@ -3862,6 +4782,12 @@ class Revisions {
   async compact(resource, { retain = [] } = {}) {
     const graph = await this.#graph(resource);
     const ordered = topological(graph);
+    const tips = graphHeads(graph);
+    for (const id of tips) {
+      const revision = await this.get(resource, id);
+      const available = await this.#available(resource, revision);
+      if (!available) return [];
+    }
     const keep = new Set(retain);
     for (const id of keep) {
       if (!graph.has(id)) throw new Error(`Unknown retained revision ${id}`);
@@ -3873,10 +4799,13 @@ class Revisions {
         keep.add(id);
       }
     }
-    for (const id of graphHeads(graph)) keep.add(id);
+    for (const id of tips) keep.add(id);
     for (const id of ordered.toReversed()) {
       const { parents, snapshot } = graph.get(id);
-      if (keep.has(id) && !snapshot) keep.add(parents[0]);
+      if (!keep.has(id)) continue;
+      if (!snapshot || parents.length > 1) {
+        for (const parent of parents) keep.add(parent);
+      }
     }
     const pruned = ordered.filter((id) => !keep.has(id));
     await this.#store.prune(resource, pruned);
@@ -3951,13 +4880,15 @@ const versionRecord = async (revision, root) => {
 class RevisionRecords {
   #get;
   #headers;
+  #heads;
   #stage;
   #prune;
   #options;
 
-  constructor({ get, headers, stage, prune, options }) {
+  constructor({ get, headers, heads, stage, prune, options }) {
     this.#get = get;
     this.#headers = headers;
+    this.#heads = heads;
     this.#stage = stage;
     this.#prune = prune;
     this.#options = options;
@@ -3988,6 +4919,7 @@ class RevisionRecords {
   #graph(root, drafts, put) {
     const records = () => this.#records(root.entity, drafts, root.id);
     const store = {
+      heads: () => this.#heads(root.id),
       get: async (_resource, id) => {
         const record = await this.#get(id, drafts);
         if (!belongsTo(record, root)) return null;
@@ -4005,7 +4937,7 @@ class RevisionRecords {
         await this.#prune(resource, ids);
       },
     };
-    return new Revisions(undefined, { ...this.#options, store });
+    return new Revisions(store, this.#options);
   }
 
   async #stageRoot(record, current, drafts) {
@@ -4039,21 +4971,20 @@ class RevisionRecords {
     if (!isDocument(fields) || !isJson(fields, 0)) {
       throw new TypeError('Revision fields must be a JSON object');
     }
-    await this.#stageRoot(record, current, drafts);
     const graph = this.#writing(record, drafts);
-    const defaultParents =
-      parents === undefined ? await graph.heads(record.id) : parents;
+    let selected = parents;
+    if (selected === undefined) {
+      selected = await graph.heads(record.id);
+      if (selected.length > 1) throw new Error('Select a revision parent');
+    }
+    await this.#stageRoot(record, current, drafts);
     let forceSnapshot = false;
-    if (
-      record.sync &&
-      Array.isArray(defaultParents) &&
-      defaultParents.length === 1
-    ) {
-      const predecessor = await this.#get(defaultParents[0], drafts);
+    if (record.sync && Array.isArray(selected) && selected.length === 1) {
+      const predecessor = await this.#get(selected[0], drafts);
       forceSnapshot = predecessor?.sync === false;
     }
     return graph.append(record.id, fields, {
-      parents: defaultParents,
+      parents: selected,
       provenance: record.provenance,
       forceSnapshot,
     });
@@ -4156,6 +5087,11 @@ class RevisionRecords {
 // encryption.js
 
 const AES_CHUNK_LIMIT = 4 * 1024 * 1024;
+const AES_TAG_BYTES = 16;
+const AES_BASE64_LIMIT = Math.ceil((AES_CHUNK_LIMIT + AES_TAG_BYTES) / 3) * 4;
+const AES_BINARY_BLOCK = 16 * 1024;
+const aesEncoder = new TextEncoder();
+const aesDecoder = new TextDecoder('utf-8', { fatal: true });
 
 const encryptionParameters = (iv, authenticatedData) => {
   if (!(iv instanceof Uint8Array) || iv.length !== 12) {
@@ -4187,19 +5123,99 @@ const encryptChunk = async (key, bytes, metadata) => {
 
 const decryptChunk = async (key, chunk, metadata) => {
   const { nonce, bytes } = chunk;
-  if (!(bytes instanceof Uint8Array) || bytes.length > AES_CHUNK_LIMIT + 16) {
+  if (
+    !(bytes instanceof Uint8Array) ||
+    bytes.length < AES_TAG_BYTES ||
+    bytes.length > AES_CHUNK_LIMIT + AES_TAG_BYTES
+  ) {
     throw new RangeError('Invalid AES-GCM ciphertext chunk');
   }
   return openBytes(key, nonce, bytes, metadata);
 };
 
+const syncEncryption = (options) => {
+  if (options === undefined || options === null) return null;
+  const { key, context } = options;
+  if (
+    key?.algorithm?.name !== 'AES-GCM' ||
+    typeof context !== 'string' ||
+    context.length === 0 ||
+    context.length > 256
+  ) {
+    throw new TypeError('Invalid synchronization encryption configuration');
+  }
+  return { key, context };
+};
+
+const encodeCipher = (bytes) => {
+  const blocks = [];
+  for (let i = 0; i < bytes.length; i += AES_BINARY_BLOCK) {
+    blocks.push(
+      String.fromCharCode(...bytes.subarray(i, i + AES_BINARY_BLOCK)),
+    );
+  }
+  return btoa(blocks.join(''));
+};
+
+const decodeCipher = (text) => {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+};
+
+const syncMetadata = (context, frame) =>
+  aesEncoder.encode(JSON.stringify(['globalstorage-sync-v1', context, frame]));
+
+const sealSync = async (encryption, records, frame, signal) => {
+  signal?.throwIfAborted();
+  if (!encryption) return records;
+  const { key, context } = encryption;
+  const plain = aesEncoder.encode(JSON.stringify(records));
+  const { nonce, bytes } = await encryptChunk(
+    key,
+    plain,
+    syncMetadata(context, frame),
+  );
+  signal?.throwIfAborted();
+  return { nonce: encodeCipher(nonce), ciphertext: encodeCipher(bytes) };
+};
+
+const openSync = async (encryption, encoded, frame, signal) => {
+  signal?.throwIfAborted();
+  if (!encryption) return encoded;
+  const { nonce, ciphertext } = encoded ?? {};
+  if (
+    typeof nonce !== 'string' ||
+    nonce.length !== 16 ||
+    typeof ciphertext !== 'string' ||
+    ciphertext.length > AES_BASE64_LIMIT
+  ) {
+    throw new TypeError('Invalid encrypted synchronization payload');
+  }
+  const { key, context } = encryption;
+  const plain = await decryptChunk(
+    key,
+    { nonce: decodeCipher(nonce), bytes: decodeCipher(ciphertext) },
+    syncMetadata(context, frame),
+  );
+  signal?.throwIfAborted();
+  return JSON.parse(aesDecoder.decode(plain));
+};
+
 // permissions.js
 
 const OPERATIONS = new Set(['read', 'write', 'delete', 'sync']);
+const permissionRegistry = Symbol.for('globalstorage.permissionInstances');
+globalThis[permissionRegistry] ??= new WeakSet();
+const permissionInstances = globalThis[permissionRegistry];
 
 const selection = (values) => {
   if (values === undefined) return null;
-  if (!Array.isArray(values) || !values.every((id) => typeof id === 'string')) {
+  if (
+    !Array.isArray(values) ||
+    [...values].some((id) => typeof id !== 'string')
+  ) {
     throw new TypeError('Permission selections must be arrays of names');
   }
   return new Set(values);
@@ -4207,17 +5223,59 @@ const selection = (values) => {
 
 const contains = (selected, value) => selected === null || selected.has(value);
 
+const permissionFields = (fields) => {
+  if (fields === undefined) return [];
+  if (Object.prototype.toString.call(fields) !== '[object Object]') {
+    throw new TypeError('Permission fields must be a map of scalar values');
+  }
+  const entries = Object.entries(fields);
+  for (const [, value] of entries) {
+    if (
+      value !== null &&
+      typeof value !== 'string' &&
+      typeof value !== 'boolean' &&
+      !Number.isFinite(value)
+    ) {
+      throw new TypeError('Invalid permission field value');
+    }
+  }
+  return entries;
+};
+
+const permissionProperty = (target, key) =>
+  target !== null && target !== undefined && Object.hasOwn(target, key)
+    ? target[key]
+    : undefined;
+
+const permissionData = (target) => {
+  const state = permissionProperty(target, 'state');
+  if (state === undefined) return permissionProperty(target, 'data') ?? {};
+  const value = target.strategy === 'mutable' ? materialize(state) : state;
+  return value ?? {};
+};
+
+const matchesFields = (data, fields) =>
+  fields.every(
+    ([key, value]) => Object.hasOwn(data, key) && data[key] === value,
+  );
+
 class Permissions {
   #rules;
   #controller = new AbortController();
   #signal;
 
+  static [Symbol.hasInstance](value) {
+    return permissionInstances.has(value);
+  }
+
   constructor(rules = [], signal) {
-    this.#rules = rules.map(
-      ({ operations, scopes, namespaces, entities, ids }) => {
+    if (!Array.isArray(rules)) throw new TypeError('Invalid permission rules');
+    this.#rules = Array.from(
+      rules,
+      ({ operations, scopes, namespaces, entities, ids, fields }) => {
         if (
           !Array.isArray(operations) ||
-          !operations.every((op) => OPERATIONS.has(op))
+          [...operations].some((op) => !OPERATIONS.has(op))
         ) {
           throw new TypeError('Invalid permission operation');
         }
@@ -4227,11 +5285,13 @@ class Permissions {
           namespaces: selection(namespaces),
           entities: selection(entities),
           ids: selection(ids),
+          fields: permissionFields(fields),
         };
       },
     );
     const local = this.#controller.signal;
     this.#signal = signal ? AbortSignal.any([local, signal]) : local;
+    permissionInstances.add(this);
   }
 
   get signal() {
@@ -4240,16 +5300,34 @@ class Permissions {
 
   allows(operation, target, sync = false) {
     this.signal.throwIfAborted();
-    const { scope, namespace, entity, id, resource = id } = target;
-    return this.#rules.some(
-      (rule) =>
-        rule.operations.has(operation) &&
-        (!sync || rule.operations.has('sync')) &&
-        contains(rule.scopes, scope) &&
-        contains(rule.namespaces, namespace) &&
-        contains(rule.entities, entity) &&
-        contains(rule.ids, resource),
-    );
+    const { scope, entity, id, resource } = target;
+    let namespace = permissionProperty(target, 'namespace');
+    let resolveNamespace = namespace === undefined;
+    let data;
+    for (const rule of this.#rules) {
+      if (
+        !rule.operations.has(operation) ||
+        (sync && !rule.operations.has('sync')) ||
+        !contains(rule.scopes, scope) ||
+        !contains(rule.entities, entity) ||
+        !contains(rule.ids, resource ?? id)
+      ) {
+        continue;
+      }
+      if (rule.namespaces !== null) {
+        if (resolveNamespace) {
+          data ??= permissionData(target);
+          const binary = permissionProperty(data, 'binary');
+          namespace = permissionProperty(binary, 'namespace');
+          resolveNamespace = false;
+        }
+        if (!rule.namespaces.has(namespace)) continue;
+      }
+      if (rule.fields.length === 0) return true;
+      data ??= permissionData(target);
+      if (matchesFields(data, rule.fields)) return true;
+    }
+    return false;
   }
 
   revoke() {
@@ -4261,13 +5339,19 @@ class Permissions {
 
 const EMPTY_STATE = Object.freeze({});
 const readAll = () => true;
-const permits = (policy, action, record) =>
-  policy.permissions instanceof Permissions &&
-  policy.permissions.allows(action, record, true);
+const permissionSignal = (permissions, signal) => {
+  if (!(permissions instanceof Permissions)) {
+    throw new TypeError('A permission session is required');
+  }
+  return signal
+    ? AbortSignal.any([permissions.signal, signal])
+    : permissions.signal;
+};
 const SYNC_PAGE = 32;
 const MAX_FUTURE_CLOCK = 24 * 60 * 60 * 1000;
 const SYNC_BYTES = 2 * 1024 * 1024;
 const syncEncoder = new TextEncoder();
+const binaryKey = ({ namespace, digest }) => `${namespace}:${digest}`;
 
 const syncSize = (value) => {
   const raw = JSON.stringify(value);
@@ -4293,11 +5377,10 @@ const wireRecord = (record) => {
   return wire;
 };
 
-const deltaPage = (records, position, horizon, isCurrent) => ({
+const deltaPage = (records, position, horizon) => ({
   records,
   cursor: { position, horizon, key: '', mode: 'recent' },
   more: position < horizon,
-  isCurrent,
 });
 
 const journalEntry = async (record, previous) => {
@@ -4360,13 +5443,14 @@ class Replica extends Emitter {
       get: (id, drafts) =>
         drafts ? this.#current(id, drafts) : this.#fetch(id),
       headers: (...args) => this.#files.headers(...args),
+      heads: (resource) => this.#files.revisionHeads(resource),
       stage: (record, previous, drafts) =>
         this.#stage(record, previous, drafts),
       prune: (resource, ids) => this.#files.prune(resource, ids),
       options: revisions,
     });
     this.revisions = Object.freeze({
-      history: (id) => this.#revisionHistory(id),
+      history: (id, options) => this.#revisionHistory(id, options),
       merge: (id, parents, policy) => this.#mergeRevisions(id, parents, policy),
       compact: (id, options) => {
         const input = structuredClone(options);
@@ -4379,20 +5463,25 @@ class Replica extends Emitter {
     });
     this.binary = Object.freeze({
       open: (options) => this.#openBinary(options),
+      reference: (id, options) => this.#binaryReference(id, options),
       publish: (file, command, policy) =>
         this.#publishBinary(file, command, policy),
-      link: (source, command, authorize) =>
-        this.#linkBinary(source, command, authorize),
-      pin: (reference, pinned) => this.#binary.pin(reference, pinned),
+      link: (source, command, options) =>
+        this.#linkBinary(source, command, options),
+      pin: async (reference, pinned = true) => {
+        const saved = await this.#binary.pin(reference, pinned);
+        if (saved && pinned && reference.record) {
+          report(this.emit('pin'), this);
+        }
+        return saved;
+      },
+      pins: (signal) => this.#binary.pins(signal),
       evict: (reference, { remote } = {}) =>
         remote === true
           ? this.#binary.evict(reference)
           : Promise.resolve(false),
       discard: (reference) => this.#discardBinary(reference),
-      gc: () =>
-        this.#run(() =>
-          this.#binary.gc((reference) => this.#hasBinaryReference(reference)),
-        ),
+      gc: () => this.#gcBinary(),
     });
     this.#schema = new Map(Object.entries(strategy));
     this.#validate = validate;
@@ -4441,32 +5530,38 @@ class Replica extends Emitter {
     return record ? structuredClone(record.state) : null;
   }
 
-  async read(id) {
+  async read(id, permissions) {
     await this.open();
+    permissions?.signal.throwIfAborted();
     const record = await this.#fetch(id);
-    return this.#revisions.project(record);
+    const view = await this.#revisions.project(record);
+    if (view && permissions && !permissions.allows('read', view)) return null;
+    return view;
   }
 
-  async query(options = {}, authorize = readAll) {
+  async query(options = {}, matches = readAll) {
     await this.open();
     const query = new RecordQuery(options);
-    // A caller-supplied predicate may examine all eligible records.
-    const local = authorize === readAll;
+    const { permissions } = options;
+    permissions?.signal.throwIfAborted();
+    const indexed = matches === readAll && !permissions;
     let key = '';
     for (;;) {
       const headers = await this.#files.headers(key, 256, query.entity);
       if (headers.length === 0) break;
       for (const header of headers) {
         if (!query.includes(header)) continue;
-        if (local && query.canSkipBody(header)) continue;
+        if (indexed && query.canSkipBody(header)) continue;
         const record = await this.#fetch(header.id);
         if (!record || record.evicted || !query.includes(record)) continue;
         const view = await this.#revisions.project(record);
         if (!view) continue;
-        if (await authorize(view)) query.add(view);
+        if (permissions && !permissions.allows('read', view)) continue;
+        if (await matches(view)) query.add(view);
       }
       key = headers.at(-1).key;
     }
+    permissions?.signal.throwIfAborted();
     return query.result();
   }
 
@@ -4483,9 +5578,13 @@ class Replica extends Emitter {
     return changes.find(({ id }) => id === command.id) ?? null;
   }
 
-  async *#revisionHistory(id) {
+  async *#revisionHistory(id, { permissions, signal } = {}) {
     await this.open();
-    yield* this.#revisions.history(id);
+    const active = permissions ? permissionSignal(permissions, signal) : signal;
+    for await (const view of this.#revisions.history(id)) {
+      active?.throwIfAborted();
+      if (!permissions || permissions.allows('read', view)) yield view;
+    }
   }
 
   #mergeRevisions(id, parents, policy) {
@@ -4502,31 +5601,35 @@ class Replica extends Emitter {
 
   async #openBinary(options) {
     if (options.record === undefined) return this.#binary.open(options);
-    const { record, authorize, permissions } = options;
-    const reference = await this.#binaryReference(
-      record,
-      authorize,
+    const { record, permissions, sync } = options;
+    const signal = permissionSignal(permissions, options.signal);
+    const reference = await this.#binaryReference(record, {
       permissions,
-    );
-    const signals = [options.signal, permissions?.signal].filter(Boolean);
-    return this.#binary.open({ reference, signal: AbortSignal.any(signals) });
+      signal,
+      sync,
+      expectedRevision: options.expectedRevision,
+    });
+    return this.#binary.open({ reference, signal });
   }
 
-  async #publishBinary(file, command, { signal, confirm, permissions } = {}) {
+  async #publishBinary(file, command, { signal, permissions } = {}) {
     await this.open();
     const input = structuredClone(command);
     const allowed = (namespace) => {
       if (
         permissions &&
-        !permissions.allows('write', { ...input, namespace })
+        !permissions.allows('write', {
+          ...input,
+          scope: input.scope ?? '',
+          namespace,
+          data: input.fields,
+        })
       ) {
         throw new Error('Binary publication was denied');
       }
     };
     if (permissions) {
-      signal = signal
-        ? AbortSignal.any([signal, permissions.signal])
-        : permissions.signal;
+      signal = permissionSignal(permissions, signal);
       allowed((await file.progress()).namespace);
     }
     const { namespace, digest, size } = await file.seal({ signal });
@@ -4538,33 +5641,40 @@ class Replica extends Emitter {
       const fields = { ...input.fields, binary: { namespace, digest, size } };
       const drafts = new Map();
       await this.#local({ ...input, op, fields }, drafts);
-      const changes = await this.#commit(drafts, '', { signal, confirm });
+      const changes = await this.#commit(drafts, '', { signal });
       await file.complete();
       return changes.find((record) => record.id === input.id);
     });
   }
 
-  #linkBinary(source, command, authorize) {
-    if (typeof authorize !== 'function') {
-      throw new TypeError('Binary links require source authorization');
-    }
+  #linkBinary(source, command, { permissions, signal, expectedRevision } = {}) {
     const input = structuredClone(command);
     return this.#run(async () => {
-      const record = await this.#fetch(source);
-      const view = await this.#revisions.project(record);
-      const binary = view?.data?.binary;
-      const allowed = binary ? await authorize(view) : false;
-      if (!allowed) {
-        throw new Error('Binary resource is unavailable');
+      const active = permissionSignal(permissions, signal);
+      const binary = await this.#binaryReference(source, {
+        permissions,
+        signal: active,
+        expectedRevision,
+      });
+      const target = {
+        ...input,
+        namespace: binary.namespace,
+        data: input.fields,
+      };
+      if (!permissions.allows('write', target)) {
+        throw new Error('Binary link was denied');
       }
-      const file = await this.#binary.open({ reference: binary });
+      const file = await this.#binary.open({
+        reference: binary,
+        signal: active,
+      });
       try {
         const drafts = new Map();
         await this.#local(
           { ...input, op: 'assign', fields: { ...input.fields, binary } },
           drafts,
         );
-        const [linked] = await this.#commit(drafts, '');
+        const [linked] = await this.#commit(drafts, '', { signal: active });
         return linked;
       } finally {
         await file.close();
@@ -4572,39 +5682,61 @@ class Replica extends Emitter {
     });
   }
 
-  async #binaryReference(id, authorize, permissions) {
-    const view = await this.read(id);
+  async #binaryReference(
+    id,
+    {
+      permissions,
+      signal,
+      sync = false,
+      expectedRevision,
+      operation = 'read',
+    } = {},
+  ) {
+    const active = permissionSignal(permissions, signal);
+    active.throwIfAborted();
+    await this.open();
+    const record = await this.#fetch(id);
+    if (sync && record) {
+      const eligible =
+        operation === 'write'
+          ? acceptsIncoming(record)
+          : await this.#canExchange(record);
+      if (!eligible) throw new Error('Binary resource is unavailable');
+    }
+    const view = await this.#revisions.project(record);
     const reference = view?.data?.binary;
-    const authorized =
-      reference &&
-      permissions instanceof Permissions &&
-      permissions.allows('read', { ...view, namespace: reference.namespace });
-    const allowed =
-      reference &&
-      (permissions ? authorized : true) &&
-      (authorize ? await authorize(view) : permissions !== undefined);
-    if (!allowed) {
+    active.throwIfAborted();
+    if (
+      !reference ||
+      (expectedRevision !== undefined && expectedRevision !== view.revision) ||
+      !permissions.allows(
+        operation,
+        { ...view, namespace: reference.namespace },
+        sync,
+      )
+    ) {
       throw new Error('Binary resource is unavailable');
     }
     return reference;
   }
 
-  async #hasBinaryReference({ namespace, digest }) {
+  async *#binaryReferences() {
     let cursor = '';
     for (;;) {
       const headers = await this.#files.headers(cursor, 256);
-      if (headers.length === 0) return false;
+      if (headers.length === 0) return;
       for (const { id } of headers) {
         const record = await this.#fetch(id);
         if (!record || record.deleted || record.strategy === 'versioned') {
           continue;
         }
         const view = await this.#revisions.project(record);
-        if (!view && record.resource !== undefined) return true;
-        const binary = view?.data?.binary;
-        if (binary?.namespace === namespace && binary.digest === digest) {
-          return true;
+        if (!view && record.resource !== undefined) {
+          yield null;
+          return;
         }
+        const binary = view?.data?.binary;
+        if (binary) yield binaryKey(binary);
       }
       cursor = headers.at(-1).key;
     }
@@ -4613,8 +5745,24 @@ class Replica extends Emitter {
   #discardBinary(reference) {
     const { namespace, digest, size } = reference;
     return this.#run(async () => {
-      if (await this.#hasBinaryReference(reference)) return false;
+      const key = binaryKey(reference);
+      for await (const used of this.#binaryReferences()) {
+        if (used === null || used === key) return false;
+      }
       return this.#binary.evict({ namespace, digest, size });
+    });
+  }
+
+  #gcBinary() {
+    return this.#run(async () => {
+      const reachable = new Set();
+      for await (const key of this.#binaryReferences()) {
+        if (key === null) return 0;
+        reachable.add(key);
+      }
+      return this.#binary.gc((reference) =>
+        reachable.has(binaryKey(reference)),
+      );
     });
   }
 
@@ -4855,13 +6003,13 @@ class Replica extends Emitter {
     }
   }
 
-  async exchange(cursor, policy) {
+  async exchange(cursor, { permissions, signal } = {}) {
     await this.open();
-    if (!(policy?.permissions instanceof Permissions)) {
-      throw new Error('An outbound selection policy is required');
+    if (!(permissions instanceof Permissions)) {
+      throw new Error('Outbound synchronization requires permissions');
     }
-    const isCurrent = () =>
-      !policy.signal?.aborted && !policy.permissions.signal.aborted;
+    const active = permissionSignal(permissions, signal);
+    active.throwIfAborted();
     const { mode = 'recent', key = '', position = 0 } = cursor ?? {};
     let { horizon = this.position } = cursor ?? {};
     if (
@@ -4888,7 +6036,7 @@ class Replica extends Emitter {
         if (entry) {
           const record = await this.#fetch(entry.id);
           const encoded = record
-            ? await this.#outbound(record, policy, entry)
+            ? await this.#outbound(record, permissions, active, entry)
             : null;
           if (encoded !== null) {
             const size = syncSize(encoded) + 1;
@@ -4905,7 +6053,8 @@ class Replica extends Emitter {
         at++;
       }
       if (at > position || at === horizon) {
-        return deltaPage(records, at, horizon, isCurrent);
+        active.throwIfAborted();
+        return deltaPage(records, at, horizon);
       }
       horizon = this.position;
     }
@@ -4920,7 +6069,9 @@ class Replica extends Emitter {
     let more = headers.length === SYNC_PAGE;
     for (const header of headers) {
       const record = header.sync ? await this.#fetch(header.id) : null;
-      const encoded = record ? await this.#outbound(record, policy) : null;
+      const encoded = record
+        ? await this.#outbound(record, permissions, active)
+        : null;
       if (encoded !== null) {
         const size = syncSize(encoded) + 1;
         if (size + 2 > SYNC_BYTES) {
@@ -4939,22 +6090,17 @@ class Replica extends Emitter {
     const next = more
       ? { position, horizon, key: last, mode: 'state' }
       : { position: horizon, horizon: end, key: '', mode: 'recent' };
-    return { records, cursor: next, more: more || end > horizon, isCurrent };
+    active.throwIfAborted();
+    return { records, cursor: next, more: more || end > horizon };
   }
 
-  async #outbound(record, policy, change) {
-    if (policy.signal?.aborted) throw policy.signal.reason;
-    if (!permits(policy, 'read', record)) return null;
+  async #outbound(record, permissions, signal, change) {
+    signal.throwIfAborted();
+    if (!permissions.allows('read', record, true)) return null;
     const eligible = await this.#canExchange(record);
     if (!eligible) return null;
-    const source = wireRecord(record);
-    const allowed = policy.authorize
-      ? await policy.authorize(structuredClone(source))
-      : true;
-    if (!allowed) return null;
-    policy.signal?.throwIfAborted();
-    policy.permissions.signal.throwIfAborted();
-    return structuredClone(change ?? source);
+    signal.throwIfAborted();
+    return structuredClone(change ?? wireRecord(record));
   }
 
   async #canExchange(record) {
@@ -4965,37 +6111,39 @@ class Replica extends Emitter {
     return owner?.sync === true;
   }
 
-  async observable(changes, policy) {
+  async observable(changes, permissions) {
     for (const { id } of changes) {
-      policy?.signal?.throwIfAborted();
       const record = await this.#fetch(id);
       const eligible = await this.#canExchange(record);
       if (!eligible) continue;
-      if (policy && !permits(policy, 'read', record)) continue;
-      if (!policy) return true;
-      const allowed = policy.authorize
-        ? await policy.authorize(structuredClone(wireRecord(record)))
-        : true;
-      if (allowed) return true;
+      if (!permissions || permissions.allows('read', record, true)) return true;
     }
     return false;
   }
 
-  receive(envelopes, policy) {
+  receive(envelopes, session = {}) {
+    const {
+      permissions,
+      signal,
+      relay = false,
+      origin = '',
+      validate,
+    } = session;
     if (!Array.isArray(envelopes) || envelopes.length > SYNC_PAGE) {
       throw new RangeError('Invalid incoming record batch size');
     }
     if (syncSize(envelopes) > SYNC_BYTES) {
       throw new RangeError('Incoming records exceed sync page size');
     }
-    if (!(policy?.permissions instanceof Permissions)) {
-      throw new Error('An inbound authorization policy is required');
+    if (!(permissions instanceof Permissions)) {
+      throw new Error('Inbound synchronization requires permissions');
     }
+    const active = permissionSignal(permissions, signal);
     const input = structuredClone(envelopes);
     return this.#run(async () => {
       const drafts = new Map();
       for (const envelope of input) {
-        if (policy.signal?.aborted) throw policy.signal.reason;
+        active.throwIfAborted();
         const decoded = envelope;
         if (
           !validState(decoded, isVersionBody) ||
@@ -5007,9 +6155,6 @@ class Replica extends Emitter {
           throw new TypeError('Invalid incoming record');
         }
         const record = wireRecord(decoded);
-        if (!permits(policy, record.deleted ? 'delete' : 'write', record)) {
-          throw new Error('Incoming record was denied');
-        }
         if (
           record.strategy === 'mutable' &&
           latestTime(record.state) > Date.now() + MAX_FUTURE_CLOCK
@@ -5031,10 +6176,19 @@ class Replica extends Emitter {
               current?.evicted ? null : current,
             )
           : record;
-        const decision = policy.authorize
-          ? await policy.authorize(structuredClone(candidate), previous)
-          : { accept: true, sync: policy.relay === true };
-        if (!decision?.accept) throw new Error('Incoming record was denied');
+        const operation = record.deleted ? 'delete' : 'write';
+        if (
+          !permissions.allows(operation, candidate, true) ||
+          (previous && !permissions.allows(operation, previous, true))
+        ) {
+          throw new Error('Incoming record was denied');
+        }
+        if (validate) {
+          const valid = await validate(structuredClone(candidate), previous);
+          if (!valid) {
+            throw new Error('Incoming record failed session validation');
+          }
+        }
         if (
           current &&
           (!sameIdentity(current, record) || !acceptsIncoming(current))
@@ -5048,7 +6202,7 @@ class Replica extends Emitter {
           throw new Error('Incoming record strategy does not match schema');
         }
         record.sync =
-          current && !current.evicted ? current.sync : decision.sync === true;
+          current && !current.evicted ? current.sync : relay === true;
         if (!record.sync) record.receiveOnly = true;
         if (resource !== undefined) {
           await this.#revisions.receive(record, current, drafts);
@@ -5064,12 +6218,7 @@ class Replica extends Emitter {
         if (next.revision === current?.revision) continue;
         await this.#stage(next, current, drafts);
       }
-      if (policy.signal?.aborted) throw policy.signal.reason;
-      await policy.confirm?.();
-      const signal = policy.signal
-        ? AbortSignal.any([policy.signal, policy.permissions.signal])
-        : policy.permissions.signal;
-      return this.#commit(drafts, policy.origin ?? '', { ...policy, signal });
+      return this.#commit(drafts, origin, { signal: active });
     });
   }
 
@@ -5103,6 +6252,7 @@ const MAX_SUBSCRIBERS = 512;
 const MAX_EXCHANGE = 32;
 const MAX_SCAN_PAGES = 8;
 const ACCESS_DENIED = 403;
+const SYNC_CONFLICT = 409;
 const MAX_CONFLICT_RETRIES = 3;
 
 class SyncError extends Error {
@@ -5112,38 +6262,89 @@ class SyncError extends Error {
   }
 }
 
-class SelectionChanged extends SyncError {
-  constructor() {
-    super('Uplink selection changed', 409);
-  }
-}
+const sessionChanged = () =>
+  new SyncError('Sync session changed', SYNC_CONFLICT);
 
-const boundedVersion = (version) =>
-  typeof version === 'string' && version.length > 0 && version.length <= 128;
+const checkSession = (signal) => {
+  if (signal.aborted) throw sessionChanged();
+};
+
+const syncToken = (value) =>
+  typeof value === 'string' && value.length > 0 && value.length <= 128;
+
+const resumeExchange = (cursor) =>
+  cursor?.mode === 'recent' && cursor.position === cursor.horizon
+    ? { position: cursor.position }
+    : cursor;
 
 class SyncService {
   #replica;
   #unit;
-  #access;
+  #session;
+  #relay;
+  #validate;
+  #encryption;
   #clients = new Map();
   #listener;
   #closed = false;
   api;
 
   constructor(replica, options) {
-    const { unit = 'sync', access } = options ?? {};
-    if (typeof access !== 'function') {
-      throw new TypeError('Sync requires authenticated connection access');
+    const {
+      unit = 'sync',
+      session,
+      relay = false,
+      validate,
+      encryption,
+    } = options ?? {};
+    if (typeof session !== 'function') {
+      throw new TypeError('Sync requires an authenticated session resolver');
+    }
+    if (validate !== undefined && typeof validate !== 'function') {
+      throw new TypeError('Invalid sync record validator');
     }
     this.#replica = replica;
     this.#unit = unit;
-    this.#access = access;
+    this.#session = session;
+    this.#relay = relay;
+    this.#validate = validate;
+    this.#encryption = syncEncryption(encryption);
     this.#listener = (event) => this.#announce(event);
     replica.on('change', this.#listener);
     this.api = {
       subscribe: (args, context) => this.#subscribe(context),
       pull: (args, context) => this.#pull(args, context),
       push: (args, context) => this.#push(args, context),
+      binaryManifest: async (args, context) => {
+        const grant = await this.#grant(this.#link(context), context);
+        return serveBinaryManifest(this.#replica, args, {
+          ...grant,
+          encryption: this.#encryption,
+        });
+      },
+      binaryChunk: async (args, context) => {
+        const link = this.#link(context);
+        const grant = await this.#grant(link, context);
+        return serveBinaryChunk(this.#replica, link.client, args, {
+          ...grant,
+          encryption: this.#encryption,
+        });
+      },
+      binaryUpload: async (args, context) => {
+        const link = this.#link(context);
+        const grant = await this.#grant(link, context);
+        const result = await serveBinaryUpload(this.#replica, args, grant);
+        if (result.complete) this.#announce({ changes: [{ id: args.record }] });
+        return result;
+      },
+      binaryPut: async (args, context) => {
+        const link = this.#link(context);
+        const grant = await this.#grant(link, context);
+        return serveBinaryPut(this.#replica, link.client, args, {
+          ...grant,
+          encryption: this.#encryption,
+        });
+      },
     };
   }
 
@@ -5157,13 +6358,12 @@ class SyncService {
     if (this.#clients.size >= MAX_SUBSCRIBERS) {
       throw new SyncError('Too many sync connections', 503);
     }
-    const abort = new AbortController();
     const link = {
       client,
-      abort,
-      context,
+      abort: new AbortController(),
       close: () => this.#disconnect(client),
-      version: '',
+      grant: null,
+      granting: null,
       cursor: null,
       token: '',
       subscribed: false,
@@ -5183,120 +6383,145 @@ class SyncService {
     link.abort.abort();
   }
 
-  async #policy(link, direction) {
-    const access = await this.#access(link.context);
-    const policy = access?.[direction];
-    if (
-      !boundedVersion(access?.version) ||
-      !(policy?.permissions instanceof Permissions)
-    ) {
+  #grant(link, context) {
+    if (link.grant?.signal.aborted) {
+      link.grant = null;
+      link.cursor = null;
+      link.token = '';
+    }
+    if (link.grant) return link.grant;
+    link.granting ??= this.#openGrant(link, context).finally(() => {
+      link.granting = null;
+    });
+    return link.granting;
+  }
+
+  async #openGrant(link, context) {
+    const lifecycle = link.abort.signal;
+    const permissions = await this.#session(context, lifecycle);
+    checkSession(lifecycle);
+    if (!(permissions instanceof Permissions)) {
+      this.#disconnect(link.client);
       throw new SyncError('Sync access denied', ACCESS_DENIED);
     }
-    link.abort.signal.throwIfAborted();
-    return {
-      ...policy,
-      selection: access.version,
-      signal: policy.signal
-        ? AbortSignal.any([policy.signal, link.abort.signal])
-        : link.abort.signal,
-    };
+    const signal = AbortSignal.any([lifecycle, permissions.signal]);
+    checkSession(signal);
+    const validate = this.#validate
+      ? (record, previous) => this.#validate(record, previous, context)
+      : undefined;
+    const grant = { permissions, signal, validate };
+    link.grant = grant;
+    return grant;
   }
 
   async #subscribe(context) {
     const link = this.#link(context);
-    const policy = await this.#policy(link, 'outbound');
+    const { signal } = await this.#grant(link, context);
     await this.#replica.open();
-    policy.signal.throwIfAborted();
+    checkSession(signal);
     link.subscribed = true;
     return { source: this.#replica.id };
   }
 
-  async #pull(args, context) {
+  async #run(context, action) {
     const link = this.#link(context);
-    if (link.busy) throw new SyncError('Sync request already in progress', 409);
+    if (link.busy) {
+      throw new SyncError('Sync request already in progress', SYNC_CONFLICT);
+    }
     link.busy = true;
+    let grant;
     try {
-      const policy = await this.#policy(link, 'outbound');
+      grant = await this.#grant(link, context);
+      checkSession(grant.signal);
+      return await action(link, grant);
+    } catch (error) {
+      if (grant) checkSession(grant.signal);
+      throw error;
+    } finally {
+      link.busy = false;
+    }
+  }
+
+  #pull(args, context) {
+    return this.#run(context, async (link, { permissions, signal }) => {
       const replica = await this.#replica.open();
-      const same =
-        args?.source === replica.id &&
-        args?.cursor === link.token &&
-        policy.selection === link.version;
-      let cursor = same ? link.cursor : null;
-      if (cursor?.mode === 'recent' && cursor.position === cursor.horizon) {
-        cursor = { position: cursor.position };
-      }
-      let page = await replica.exchange(cursor, policy);
+      checkSession(signal);
+      const same = args?.source === replica.id && args?.cursor === link.token;
+      const cursor = same ? resumeExchange(link.cursor) : null;
+      const options = { permissions, signal };
+      let page = await replica.exchange(cursor, options);
       for (
         let i = 1;
         page.records.length === 0 && page.more && i < MAX_SCAN_PAGES;
         i++
       ) {
-        page = await replica.exchange(page.cursor, policy);
+        checkSession(signal);
+        page = await replica.exchange(page.cursor, options);
       }
-      await this.#confirmPolicy(link, 'outbound', policy);
-      if (!page.isCurrent()) throw new SyncError('Sync state changed', 409);
+      checkSession(signal);
+      const token = generateUUID();
+      const records = await sealSync(
+        this.#encryption,
+        page.records,
+        ['pull', replica.id, token, page.more],
+        signal,
+      );
+      checkSession(signal);
       link.cursor = page.cursor;
-      link.version = policy.selection;
-      link.token = generateUUID();
+      link.token = token;
       return {
         source: replica.id,
         cursor: link.token,
-        records: page.records,
+        records,
         more: page.more,
       };
-    } finally {
-      link.busy = false;
-    }
-  }
-
-  async #confirmPolicy(link, direction, policy) {
-    const latest = await this.#policy(link, direction);
-    policy.signal.throwIfAborted();
-    latest.signal.throwIfAborted();
-    if (latest.selection !== policy.selection) {
-      throw new SyncError('Sync selection changed', 409);
-    }
+    });
   }
 
   async #push(args, context) {
-    const link = this.#link(context);
-    if (link.busy) throw new SyncError('Sync request already in progress', 409);
-    if (!Array.isArray(args?.records) || args.records.length > MAX_EXCHANGE) {
-      throw new SyncError('Invalid incoming records', 400);
-    }
-    link.busy = true;
-    try {
-      const policy = await this.#policy(link, 'inbound');
-      const origin = policy.origin ?? '';
-      const applied = await this.#replica.receive(args.records, {
-        ...policy,
-        origin,
-        confirm: () => this.#confirmPolicy(link, 'inbound', policy),
+    return this.#run(context, async (link, grant) => {
+      const records = await openSync(
+        this.#encryption,
+        args?.records,
+        ['push'],
+        grant.signal,
+      );
+      if (!Array.isArray(records) || records.length > MAX_EXCHANGE) {
+        throw new SyncError('Invalid incoming records', 400);
+      }
+      const applied = await this.#replica.receive(records, {
+        ...grant,
+        relay: this.#relay,
       });
+      checkSession(grant.signal);
       return { accepted: true, applied: applied.length };
-    } finally {
-      link.busy = false;
-    }
+    });
   }
 
   #announce(event) {
     for (const link of this.#clients.values()) {
-      if (!link.subscribed || link.notifying) continue;
+      const grant = link.grant;
+      if (
+        !link.subscribed ||
+        link.notifying ||
+        !grant ||
+        grant.signal.aborted
+      ) {
+        continue;
+      }
       link.notifying = true;
-      const notify = this.#notify(link, event.changes).finally(() => {
+      const notify = this.#notify(link, grant, event.changes).finally(() => {
         link.notifying = false;
       });
       notify.catch(() => {});
     }
   }
 
-  async #notify(link, changes) {
-    const policy = await this.#policy(link, 'outbound');
-    const visible = await this.#replica.observable(changes, policy);
-    if (!visible) return;
-    await this.#confirmPolicy(link, 'outbound', policy);
-    await link.client.emit(`${this.#unit}/changed`, null);
+  async #notify(link, { permissions, signal }, changes) {
+    const visible = await this.#replica.observable(changes, permissions);
+    if (visible && !signal.aborted) {
+      await link.client.emit(`${this.#unit}/changed`, null);
+    }
   }
 
   close() {
@@ -5307,51 +6532,109 @@ class SyncService {
   }
 }
 
+const uplinkOptions = (options) => {
+  const {
+    unit = 'sync',
+    name = 'uplink',
+    endpoint,
+    parent = null,
+    session,
+    relay = false,
+    validate,
+    encryption,
+    maxTransfers = 8,
+  } = options ?? {};
+  if (
+    typeof session !== 'function' ||
+    typeof endpoint !== 'string' ||
+    !endpoint
+  ) {
+    throw new TypeError(
+      'Uplink requires a session resolver and a verified endpoint',
+    );
+  }
+  if (validate !== undefined && typeof validate !== 'function') {
+    throw new TypeError('Invalid sync record validator');
+  }
+  if (!Number.isSafeInteger(maxTransfers) || maxTransfers < 1) {
+    throw new RangeError('Invalid uplink transfer limit');
+  }
+  return {
+    unit,
+    name,
+    endpoint,
+    parent,
+    session,
+    relay,
+    validate,
+    maxTransfers,
+    encryption: syncEncryption(encryption),
+  };
+};
+
+const openUplinkGrant = async (link) => {
+  link.inbound = null;
+  link.outbound = null;
+  const lifecycle = link.abort.signal;
+  const permissions = await link.options.session(lifecycle);
+  lifecycle.throwIfAborted();
+  if (!(permissions instanceof Permissions)) {
+    throw new SyncError('Uplink access denied', ACCESS_DENIED);
+  }
+  const signal = AbortSignal.any([lifecycle, permissions.signal]);
+  checkSession(signal);
+  const grant = { permissions, signal };
+  link.grant = grant;
+  link.pinsRequested = true;
+  return grant;
+};
+
+const uplinkGrant = (link) => {
+  if (link.grant && !link.grant.signal.aborted) return link.grant;
+  link.granting ??= openUplinkGrant(link).finally(() => {
+    link.granting = null;
+  });
+  return link.granting;
+};
+
 class Uplink extends Emitter {
   #replica;
   #metacom;
   #options;
-  #controller = null;
-  #api = null;
-  #syncing = null;
-  #requested = false;
-  #periodic = null;
-  #inbound = null;
-  #outbound = null;
+  #connection = null;
+  #lifetime = null;
+  #ready = Promise.withResolvers();
+  #transfers = 0;
   #opening = () => this.#connected();
   #closing = () => this.#disconnected();
-  #changed = () => this.#request();
+  #changed = () => {
+    this.#request();
+    this.#requestPins();
+  };
+  #pinned = () => this.#requestPins();
   #local = async ({ origin, changes }) => {
-    if (origin === this.#options.name) return;
-    const eligible = await this.#replica.observable(changes);
-    if (eligible) this.#request();
+    const link = this.#connection;
+    if (!link || origin === this.#options.name) return;
+    const grant = link.grant;
+    const permissions = grant?.signal.aborted ? undefined : grant?.permissions;
+    try {
+      const visible = await this.#replica.observable(changes, permissions);
+      if (visible && this.#connection === link) this.#request();
+    } catch (error) {
+      if (!grant?.signal.aborted && !link.abort.signal.aborted) throw error;
+    }
   };
 
   constructor(replica, metacom, options) {
     super();
     this.#replica = replica;
-    this.#configure(metacom, options);
-  }
-
-  #configure(metacom, options) {
-    const {
-      unit = 'sync',
-      name = 'uplink',
-      access,
-      endpoint,
-      parent = null,
-    } = options ?? {};
-    if (
-      typeof access !== 'function' ||
-      typeof endpoint !== 'string' ||
-      !endpoint
-    ) {
-      throw new TypeError(
-        'Uplink requires access policy and a verified endpoint',
-      );
-    }
     this.#metacom = metacom;
-    this.#options = { unit, name, access, endpoint, parent };
+    this.#options = uplinkOptions(options);
+    this.binary = Object.freeze({
+      download: (id, options) => this.#transfer(fetchBinary, id, options),
+      upload: (id, options) => this.#transfer(uploadBinary, id, options),
+      pin: (id, pinned) => this.#pin(id, pinned),
+    });
   }
 
   get link() {
@@ -5364,7 +6647,9 @@ class Uplink extends Emitter {
     if (active === this) return;
     if (active) throw new Error('An uplink is already active');
     activeUplinks.set(this.#replica, this);
+    this.#lifetime = new AbortController();
     this.#replica.on('change', this.#local);
+    this.#replica.on('pin', this.#pinned);
     this.#metacom.on('open', this.#opening);
     this.#metacom.on('close', this.#closing);
     if (this.#metacom.active) this.#connected();
@@ -5372,8 +6657,10 @@ class Uplink extends Emitter {
 
   stop() {
     if (activeUplinks.get(this.#replica) !== this) return;
+    this.#lifetime.abort();
     this.#disconnected();
     this.#replica.off('change', this.#local);
+    this.#replica.off('pin', this.#pinned);
     this.#metacom.off('open', this.#opening);
     this.#metacom.off('close', this.#closing);
     activeUplinks.delete(this.#replica);
@@ -5386,178 +6673,272 @@ class Uplink extends Emitter {
     if (!approved) {
       throw new Error('Uplink switch was not approved');
     }
-    if (typeof options?.access !== 'function' || !options.endpoint) {
-      throw new TypeError(
-        'The new uplink has no verified endpoint or access policy',
-      );
-    }
+    const next = uplinkOptions(options);
     this.stop();
-    this.#configure(metacom, options);
+    this.#metacom = metacom;
+    this.#options = next;
     this.start();
   }
 
   #connected() {
-    if (this.#controller) return;
-    this.#controller = new AbortController();
-    this.#periodic = setInterval(this.#changed, 15_000);
-    this.#periodic.unref?.();
+    if (this.#connection) return;
+    const periodic = setInterval(() => this.#request(), 15_000);
+    periodic.unref?.();
+    this.#connection = {
+      abort: new AbortController(),
+      periodic,
+      metacom: this.#metacom,
+      options: this.#options,
+      api: null,
+      loading: null,
+      grant: null,
+      granting: null,
+      inbound: null,
+      outbound: null,
+      syncing: null,
+      requested: false,
+      checkingPins: null,
+      pinsRequested: true,
+    };
+    this.#ready.resolve();
     this.#request();
   }
 
   #disconnected() {
-    this.#controller?.abort();
-    this.#controller = null;
-    clearInterval(this.#periodic);
-    this.#periodic = null;
-    this.#api?.off?.('changed', this.#changed);
-    this.#api = null;
-    this.#inbound = null;
-    this.#outbound = null;
-    this.#requested = false;
+    const link = this.#connection;
+    if (!link) return;
+    this.#connection = null;
+    this.#ready = Promise.withResolvers();
+    link.abort.abort();
+    clearInterval(link.periodic);
+    link.api?.off?.('changed', this.#changed);
   }
 
   #request() {
-    if (this.#controller) report(this.sync(), this);
+    if (this.#connection) report(this.sync(), this);
   }
 
   sync() {
-    if (!this.#controller) return Promise.resolve(false);
-    this.#requested = true;
-    this.#syncing ??= this.#cycle().finally(() => {
-      this.#syncing = null;
-      if (this.#requested && this.#controller) this.#request();
+    const link = this.#connection;
+    if (!link) return Promise.resolve(false);
+    link.requested = true;
+    link.syncing ??= this.#cycle(link).finally(() => {
+      link.syncing = null;
+      if (link.requested && this.#connection === link) this.#request();
     });
-    return this.#syncing;
+    return link.syncing;
   }
 
-  async #cycle() {
-    const controller = this.#controller;
-    const { signal } = controller;
+  async #cycle(link) {
+    const lifecycle = link.abort.signal;
     let retries = MAX_CONFLICT_RETRIES;
-    try {
-      do {
-        this.#requested = false;
-        const api = await this.#load(signal);
-        const access = await this.#options.access();
-        if (
-          !boundedVersion(access?.version) ||
-          !access.inbound ||
-          !access.outbound
-        ) {
-          throw new SyncError('Uplink access denied', ACCESS_DENIED);
-        }
-        const signalFor = (policy) =>
-          policy.signal ? AbortSignal.any([signal, policy.signal]) : signal;
-        const inbound = {
-          ...access.inbound,
-          origin: this.#options.name,
-          signal: signalFor(access.inbound),
-          confirm: () => this.#confirm(access.version, signal),
-        };
-        const outbound = {
-          ...access.outbound,
-          signal: signalFor(access.outbound),
-        };
-        try {
-          await this.#pull(api, inbound, access.version);
-          await this.#push(api, outbound, access.version);
-        } catch (error) {
-          if (signal.aborted) return false;
-          const outdated =
-            inbound.signal.aborted ||
-            outbound.signal.aborted ||
-            error instanceof SelectionChanged;
-          if (!outdated) {
-            if (error?.code !== 409 || retries === 0) throw error;
-            retries--;
-          }
-          this.#requested = true;
-        }
-      } while (this.#requested && !signal.aborted);
-      return !signal.aborted;
-    } catch (error) {
-      if (signal.aborted) return false;
-      throw error;
-    }
+    do {
+      link.requested = false;
+      let grant;
+      try {
+        grant = await uplinkGrant(link);
+        const api = await this.#load(link, grant.signal);
+        await this.#pull(link, api, grant);
+        await this.#push(link, api, grant);
+        this.#runPins(link, api, grant);
+      } catch (error) {
+        if (lifecycle.aborted) return false;
+        const retryable =
+          grant?.signal.aborted || error?.code === SYNC_CONFLICT;
+        if (!retryable || retries === 0) throw error;
+        retries--;
+        link.requested = true;
+      }
+    } while (link.requested && !lifecycle.aborted);
+    return !lifecycle.aborted;
   }
 
-  async #load(signal) {
-    if (this.#api) return this.#api;
+  #load(link, signal) {
+    if (link.api) return Promise.resolve(link.api);
+    link.loading ??= this.#subscribe(link, signal).finally(() => {
+      link.loading = null;
+    });
+    return link.loading;
+  }
+
+  async #subscribe(link, signal) {
     await this.#replica.open();
     signal.throwIfAborted();
-    const { unit } = this.#options;
-    if (!this.#metacom.api[unit]?.pull) await this.#metacom.load(unit);
+    const {
+      metacom,
+      options: { unit },
+    } = link;
+    if (!metacom.api[unit]?.pull) await metacom.load(unit);
     signal.throwIfAborted();
-    const api = this.#metacom.api[unit];
+    const api = metacom.api[unit];
     if (!api) throw new Error(`Unit ${unit} is not available`);
     await api.subscribe();
     signal.throwIfAborted();
-    this.#api = api;
+    link.api = api;
     api.on('changed', this.#changed);
     return api;
   }
 
-  async #confirm(version, signal) {
-    const access = await this.#options.access();
-    signal.throwIfAborted();
-    if (access?.version !== version) {
-      throw new SelectionChanged();
+  async #pin(record, pinned = true) {
+    const view = await this.#replica.read(record);
+    const reference = view?.data?.binary;
+    if (!reference) throw new SyncError('Binary resource is unavailable', 404);
+    return this.#replica.binary.pin({ record, ...reference }, pinned);
+  }
+
+  #requestPins() {
+    const link = this.#connection;
+    if (!link) return;
+    link.pinsRequested = true;
+    if (link.api && link.grant) this.#runPins(link, link.api, link.grant);
+  }
+
+  #runPins(link, api, grant) {
+    if (
+      !link.pinsRequested ||
+      link.checkingPins ||
+      grant.signal.aborted ||
+      typeof api.binaryManifest !== 'function'
+    ) {
+      return;
+    }
+    link.pinsRequested = false;
+    const pins = this.#replica.binary.pins(grant.signal);
+    link.checkingPins = syncBinaryPins(this.#replica, link.metacom, api, pins, {
+      ...grant,
+      encryption: link.options.encryption,
+    }).finally(() => {
+      link.checkingPins = null;
+      this.#runPins(link, api, grant);
+    });
+    report(link.checkingPins, this);
+  }
+
+  async #waitForConnection(signal) {
+    if (this.#connection) return this.#connection;
+    const aborted = Promise.withResolvers();
+    const cancel = () => aborted.reject(signal.reason);
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      await Promise.race([this.#ready.promise, aborted.promise]);
+      signal.throwIfAborted();
+      return this.#connection;
+    } finally {
+      signal.removeEventListener('abort', cancel);
     }
   }
 
-  async #pull(api, policy, version) {
-    const previous = this.#inbound?.local === version ? this.#inbound : null;
-    let next = previous;
+  async #transfer(run, record, { signal, progress, concurrency } = {}) {
+    const own = this.#lifetime?.signal;
+    if (!own || own.aborted) throw new SyncError('Uplink is stopped', 409);
+    if (this.#transfers >= this.#options.maxTransfers) {
+      throw new SyncError('Uplink transfers are busy', 503);
+    }
+    const active = signal ? AbortSignal.any([signal, own]) : own;
+    this.#transfers++;
+    try {
+      const view = await this.#replica.read(record);
+      const reference = view?.data?.binary;
+      if (!reference) {
+        throw new SyncError('Binary resource is unavailable', 404);
+      }
+      for (;;) {
+        active.throwIfAborted();
+        const link = await this.#waitForConnection(active);
+        if (!link) continue;
+        try {
+          const grant = await uplinkGrant(link);
+          const api = await this.#load(link, grant.signal);
+          return await run(
+            this.#replica,
+            link.metacom,
+            api,
+            { record, reference },
+            {
+              permissions: grant.permissions,
+              signal: AbortSignal.any([active, grant.signal]),
+              progress,
+              concurrency,
+              encryption: link.options.encryption,
+            },
+          );
+        } catch (error) {
+          if (!link.abort.signal.aborted) throw error;
+          active.throwIfAborted();
+        }
+      }
+    } finally {
+      this.#transfers--;
+    }
+  }
+
+  async #pull(link, api, grant) {
+    const { name: origin, relay, validate, encryption } = link.options;
+    const { signal } = grant;
+    const options = { ...grant, origin, relay, validate };
     for (;;) {
+      signal.throwIfAborted();
+      const previous = link.inbound;
       const result = await api.pull({
-        source: next?.source,
-        cursor: next?.cursor,
+        source: previous?.source,
+        cursor: previous?.cursor,
       });
-      policy.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (
-        !boundedVersion(result?.source) ||
-        !boundedVersion(result?.cursor) ||
-        !Array.isArray(result.records) ||
-        result.records.length > MAX_EXCHANGE
+        !syncToken(result?.source) ||
+        !syncToken(result?.cursor) ||
+        typeof result.more !== 'boolean'
       ) {
         throw new SyncError('Invalid uplink reply', 502);
       }
-      await this.#replica.receive(result.records, policy);
-      next = { source: result.source, cursor: result.cursor, local: version };
-      this.#inbound = next;
-      if (result.more !== true) return;
+      const records = await openSync(
+        encryption,
+        result.records,
+        ['pull', result.source, result.cursor, result.more],
+        signal,
+      );
+      if (!Array.isArray(records) || records.length > MAX_EXCHANGE) {
+        throw new SyncError('Invalid uplink records', 502);
+      }
+      await this.#replica.receive(records, options);
+      signal.throwIfAborted();
+      link.inbound = { source: result.source, cursor: result.cursor };
+      if (!result.more) return;
     }
   }
 
-  async #push(api, policy, version) {
-    let cursor =
-      this.#outbound?.local === version ? this.#outbound.cursor : null;
-    if (cursor?.mode === 'recent' && cursor.position === cursor.horizon) {
-      cursor = { position: cursor.position };
-    }
+  async #push(link, api, grant) {
+    const { signal } = grant;
+    let cursor = resumeExchange(link.outbound);
     for (;;) {
-      const result = await this.#replica.exchange(cursor, policy);
-      await this.#confirm(version, policy.signal);
-      if (!result.isCurrent()) throw new SyncError('Sync state changed', 409);
+      signal.throwIfAborted();
+      const result = await this.#replica.exchange(cursor, grant);
+      signal.throwIfAborted();
       if (result.records.length > 0) {
-        const answer = await api.push({ records: result.records });
-        policy.signal.throwIfAborted();
+        const records = await sealSync(
+          link.options.encryption,
+          result.records,
+          ['push'],
+          signal,
+        );
+        const answer = await api.push({ records });
+        signal.throwIfAborted();
         if (answer?.accepted !== true) {
           throw new SyncError('Uplink rejected batch', 502);
         }
       }
       cursor = result.cursor;
-      this.#outbound = { cursor, local: version };
+      link.outbound = cursor;
       if (!result.more) return;
     }
   }
 }
 
 export {
-  emitError,
-  follow,
-  settle,
-  report,
+  downloadBinary,
+  receiveBinaryChunk,
+  sendBinaryStream,
   diff,
   merge,
   apply,
@@ -5567,38 +6948,17 @@ export {
   increment,
   isDelta,
   isJson,
-  fsi,
   calculateHash,
-  sha256Wasm,
-  createHash,
-  BinaryFiles,
-  sendBinaryStream,
-  receiveBinaryChunk,
-  downloadBinary,
-  PARENT_LIMIT,
   canonicalize,
-  isRecordId,
-  isRevision,
-  recordProjection,
-  recordRevision,
-  validRecordIdentity,
-  validState,
-  RecordQuery,
-  isSyncCursor,
-  RecordFiles,
-  BATCH_LIMIT,
-  RECORD_LIMIT,
-  Revisions,
-  isRevisionBody,
-  RevisionRecords,
-  isVersionBody,
-  encryptChunk,
   decryptChunk,
-  sealBytes,
+  encryptChunk,
   openBytes,
+  sealBytes,
   Permissions,
   Replica,
+  createHash,
   SyncError,
   SyncService,
   Uplink,
+  emitError,
 };

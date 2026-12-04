@@ -34,10 +34,8 @@ const values = async (replica) => {
 const permissions = new Permissions([
   { operations: ['read', 'write', 'delete', 'sync'] },
 ]);
-const allow = () => true;
-const outbound = { authorize: allow, permissions };
-const accept = () => ({ accept: true, sync: true });
-const inbound = { authorize: accept, permissions, origin: 'peer' };
+const outbound = { permissions };
+const inbound = { permissions, relay: true, origin: 'peer' };
 const exported = async (replica) => {
   const records = [];
   let cursor = null;

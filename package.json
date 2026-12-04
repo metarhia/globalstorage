@@ -35,7 +35,7 @@
     "globalstorage.mjs"
   ],
   "scripts": {
-    "build": "metarhia-build",
+    "build": "node build.js",
     "test": "npm run lint && npm run types && node --test",
     "types": "tsc -p tsconfig.json",
     "lint": "eslint . && prettier -c \"**/*.js\" \"**/*.json\" \"**/*.md\" \"**/*.ts\"",

@@ -51,6 +51,7 @@ export function increment(
 ): CrdtState;
 export function isDelta(delta: unknown): delta is CrdtState;
 export function isJson(value: unknown, depth: number): value is JSONSafe;
+export function canonicalize<T extends JSONSafe>(value: T): T;
 export function emitError(emitter: Emitter, error: Error): void;
 
 export type RecordStrategy = 'mutable' | 'immutable' | 'versioned';
@@ -160,12 +161,12 @@ export interface BinaryStorage {
     reference: BinaryReference;
     signal?: AbortSignal;
   }): Promise<SealedBinary>;
-  open(options: {
-    record: string;
-    signal?: AbortSignal;
-    permissions?: Permissions;
-    authorize?: (record: RecordView) => MaybePromise<boolean>;
-  }): Promise<SealedBinary>;
+  open(
+    options: {
+      record: string;
+    } & BinaryAccess,
+  ): Promise<SealedBinary>;
+  reference(id: string, options: BinaryAccess): Promise<BinaryReference>;
   publish(
     file: OpenBinary,
     command: MutationOptions & {
@@ -177,7 +178,6 @@ export interface BinaryStorage {
     options?: {
       signal?: AbortSignal;
       permissions?: Permissions;
-      confirm?(): MaybePromise<void>;
     },
   ): Promise<RecordView>;
   link(
@@ -187,9 +187,16 @@ export interface BinaryStorage {
       entity: string;
       fields?: Record<string, JSONSafe>;
     },
-    authorize: (record: RecordView) => MaybePromise<boolean>,
+    options: BinaryAccess,
   ): Promise<RecordView>;
-  pin(reference: BinaryReference, pinned?: boolean): Promise<boolean>;
+  pin(
+    reference: BinaryReference & { record?: string },
+    pinned?: boolean,
+  ): Promise<boolean>;
+  pins(signal?: AbortSignal): AsyncIterableIterator<{
+    record: string;
+    reference: BinaryReference;
+  }>;
   evict(
     reference: BinaryReference,
     options: { remote: boolean },
@@ -250,6 +257,7 @@ export interface PermissionRule {
   namespaces?: readonly string[];
   entities?: readonly string[];
   ids?: readonly string[];
+  fields?: Readonly<Record<string, string | number | boolean | null>>;
 }
 
 export class Permissions {
@@ -331,26 +339,29 @@ export interface QueryOptions {
   sort?: { field: string; order: 'asc' | 'desc' };
   offset?: number;
   limit?: number;
+  permissions?: Permissions;
 }
 
 type MaybePromise<T> = T | Promise<T>;
 
-export interface OutboundPolicy {
+export interface RecordAccess {
   permissions: Permissions;
-  authorize?(record: RecordState): MaybePromise<boolean>;
   signal?: AbortSignal;
 }
 
-export interface InboundPolicy {
-  permissions: Permissions;
-  authorize?(
+export interface BinaryAccess extends RecordAccess {
+  expectedRevision?: string;
+  sync?: boolean;
+  operation?: 'read' | 'write';
+}
+
+export interface ReceiveOptions extends RecordAccess {
+  validate?(
     record: RecordState,
     previous: RecordState | null,
-  ): MaybePromise<{ accept: boolean; sync?: boolean }>;
+  ): MaybePromise<boolean>;
   relay?: boolean;
-  confirm?(): MaybePromise<void>;
   origin?: string;
-  signal?: AbortSignal;
 }
 
 export interface ExchangeCursor {
@@ -383,14 +394,14 @@ export class Replica extends Emitter {
   readonly clock: number;
   readonly binary: BinaryStorage;
   readonly revisions: {
-    history(resource: string): AsyncIterableIterator<RecordView>;
+    history(
+      resource: string,
+      options?: RecordAccess,
+    ): AsyncIterableIterator<RecordView>;
     merge(
       resource: string,
       parents?: readonly string[],
-      policy?: {
-        signal?: AbortSignal;
-        confirm?: () => MaybePromise<boolean | void>;
-      },
+      options?: { signal?: AbortSignal },
     ): Promise<RecordView | null>;
     compact(
       resource: string,
@@ -402,10 +413,10 @@ export class Replica extends Emitter {
   close(): Promise<void>;
   get(id: string): Promise<RecordView['data']>;
   state(id: string): Promise<RecordState['state'] | null>;
-  read(id: string): Promise<RecordView | null>;
+  read(id: string, permissions?: Permissions): Promise<RecordView | null>;
   query(
     options?: QueryOptions,
-    authorize?: (record: RecordView) => MaybePromise<boolean>,
+    matches?: (record: RecordView) => MaybePromise<boolean>,
   ): Promise<{ records: RecordView[]; nextOffset: number | null }>;
   assign(
     entity: string,
@@ -422,23 +433,19 @@ export class Replica extends Emitter {
   ): Promise<RecordView | null>;
   mutate(
     commands: readonly Mutation[],
-    policy?: {
-      signal?: AbortSignal;
-      confirm?: () => boolean | void | Promise<boolean | void>;
-    },
+    options?: { signal?: AbortSignal },
   ): Promise<RecordView[]>;
   exchange(
     cursor: ExchangeCursor | null,
-    policy: OutboundPolicy,
+    options: RecordAccess,
   ): Promise<{
     records: unknown[];
     cursor: ExchangeCursor;
     more: boolean;
-    isCurrent(): boolean;
   }>;
   receive(
     records: readonly unknown[],
-    policy: InboundPolicy,
+    options: ReceiveOptions,
   ): Promise<RecordView[]>;
 
   on(
@@ -463,8 +470,15 @@ export function createHash(algorithm: 'sha256'): IncrementalHash;
 export interface PullReply {
   readonly source: string;
   readonly cursor: string;
-  readonly records: readonly unknown[];
+  readonly records: SyncRecords;
   readonly more: boolean;
+}
+
+type SyncRecords = readonly unknown[] | { nonce: string; ciphertext: string };
+
+export interface SyncEncryption {
+  key: CryptoKey;
+  context: string;
 }
 
 export interface PushReply {
@@ -489,20 +503,60 @@ export interface SyncApi {
     context: SyncContext,
   ): Promise<PullReply>;
   push(
-    args: { records: readonly unknown[] },
+    args: { records: SyncRecords },
     context: SyncContext,
   ): Promise<PushReply>;
+  binaryManifest(
+    args: BinarySyncResource,
+    context: SyncContext,
+  ): Promise<{ manifest: BinaryManifest }>;
+  binaryChunk(
+    args: BinarySyncResource & {
+      stream: string;
+      offset: number;
+      length: number;
+    },
+    context: SyncContext,
+  ): Promise<BinarySyncReceipt>;
+  binaryUpload(
+    args: BinarySyncResource & { manifest: BinaryManifest },
+    context: SyncContext,
+  ): Promise<{ missing: number[]; complete: boolean }>;
+  binaryPut(
+    args: BinarySyncResource & { stream: string; index: number },
+    context: SyncContext,
+  ): Promise<BinarySyncReceipt>;
 }
 
-export interface SyncAccess {
-  version: string;
-  inbound?: InboundPolicy;
-  outbound?: OutboundPolicy;
+export interface BinarySyncResource {
+  record: string;
+  digest: string;
+}
+
+export interface BinarySyncReceipt {
+  id: string;
+  size: number;
+}
+
+export interface BinarySyncOptions {
+  signal?: AbortSignal;
+  concurrency?: number;
+  progress?(received: number, total: number): void;
 }
 
 export interface SyncServiceOptions {
   unit?: string;
-  access(context: SyncContext): MaybePromise<SyncAccess | null>;
+  session(
+    context: SyncContext,
+    signal: AbortSignal,
+  ): MaybePromise<Permissions | null>;
+  relay?: boolean;
+  encryption?: SyncEncryption;
+  validate?(
+    record: RecordState,
+    previous: RecordState | null,
+    context: SyncContext,
+  ): MaybePromise<boolean>;
 }
 
 export class SyncError extends Error {
@@ -535,12 +589,21 @@ export interface UplinkOptions {
   name?: string;
   endpoint: string;
   parent?: string | null;
-  access(): MaybePromise<SyncAccess | null>;
+  session(signal: AbortSignal): MaybePromise<Permissions | null>;
+  relay?: boolean;
+  encryption?: SyncEncryption;
+  maxTransfers?: number;
+  validate?: ReceiveOptions['validate'];
 }
 
 export class Uplink extends Emitter {
   constructor(replica: Replica, metacom: MetacomLike, options: UplinkOptions);
   readonly link: { endpoint: string; parent: string | null };
+  readonly binary: {
+    download(id: string, options?: BinarySyncOptions): Promise<BinaryReference>;
+    upload(id: string, options?: BinarySyncOptions): Promise<BinaryReference>;
+    pin(id: string, pinned?: boolean): Promise<boolean>;
+  };
   start(): void;
   stop(): void;
   switch(

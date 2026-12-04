@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const { Emitter } = require('metautil');
 
-const { SyncService, Uplink } = require('..');
+const { Permissions, SyncService, Uplink } = require('..');
 const { Connection, tick, until } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 const {
@@ -17,37 +17,26 @@ const {
   permissions,
 } = require('./utils/records.js');
 
-const allow = () => true;
-const serverAccess = ({ client }) =>
-  client && {
-    version: 'default',
-    outbound: { permissions, authorize: allow },
-    inbound: { permissions, authorize: () => ({ accept: true, sync: true }) },
-  };
-const localAccess = () => ({
-  version: 'local',
-  outbound: { permissions, authorize: allow },
-  inbound: { permissions, authorize: () => ({ accept: true, sync: false }) },
-});
+const serverSession = ({ client }) => (client ? permissions : null);
+const localSession = () => permissions;
 
-const createServer = async (t, access = serverAccess, options) => {
+const createServer = async (t, session = serverSession, options, sync) => {
   const replica = await openReplica(t, options);
-  const service = new SyncService(replica, { access });
+  const service = new SyncService(replica, { session, relay: true, ...sync });
   t.after(() => service.close());
   return { replica, service, units: { sync: service.api } };
 };
 
-const uplinkOptions = (endpoint) => ({ endpoint, access: localAccess });
+const uplinkOptions = (endpoint) => ({ endpoint, session: localSession });
 
 const connect = async (t, server, options = {}) => {
   let { replica } = options;
   replica ??= await openReplica(t);
   const connection = new Connection(server.units);
-  const uplink = new Uplink(
-    replica,
-    connection,
-    uplinkOptions(options.endpoint ?? 'https://node.example'),
-  );
+  const uplink = new Uplink(replica, connection, {
+    ...uplinkOptions(options.endpoint ?? 'https://node.example'),
+    encryption: options.encryption,
+  });
   t.after(() => {
     uplink.stop();
     connection.close();
@@ -84,8 +73,46 @@ test('Uplink: clients converge through authorized service', async (t) => {
   });
 });
 
+test('Uplink authenticates encrypted records before applying', async (t) => {
+  const key = await crypto.subtle.generateKey(
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+  const encryption = { key, context: 'private-replica-sync' };
+  const server = await createServer(t, serverSession, {}, { encryption });
+  await message(server.replica, 'server', 'server plaintext');
+  const { connection, replica, uplink } = await connect(t, server, {
+    encryption,
+  });
+  assert.equal((await replica.get('server')).content, 'server plaintext');
+  const pulled = calls(connection, 'pull').filter(({ reply }) => reply);
+  assert.ok(
+    pulled.every(({ reply }) => typeof reply.records.ciphertext === 'string'),
+  );
+  assert.ok(!JSON.stringify(pulled).includes('server plaintext'));
+  await message(replica, 'client', 'client plaintext');
+  await uplink.sync();
+  assert.equal(
+    (await server.replica.get('client')).content,
+    'client plaintext',
+  );
+  const sent = calls(connection, 'push').at(-1).args.records;
+  assert.ok(!JSON.stringify(sent).includes('client plaintext'));
+  const replacement = sent.ciphertext.startsWith('A') ? 'B' : 'A';
+  const corrupted = {
+    ...sent,
+    ciphertext: replacement + sent.ciphertext.slice(1),
+  };
+  const position = server.replica.position;
+  await assert.rejects(connection.api.sync.push({ records: corrupted }));
+  assert.equal(server.replica.position, position);
+});
+
 test('Uplink: offline changes and missed wakeups reconcile', async (t) => {
-  const server = await createServer(t);
+  const server = await createServer(t, serverSession, {
+    recent: { segments: 1 },
+  });
   const client = await connect(t, server);
   client.connection.close();
   assert.equal(await client.uplink.sync(), false);
@@ -98,20 +125,22 @@ test('Uplink: offline changes and missed wakeups reconcile', async (t) => {
   assert.deepEqual(await values(client.replica), await values(server.replica));
   client.connection.isDropping = true;
   await message(server.replica, 'm3', 'missed event');
+  await message(server.replica, 'm4', 'expired journal window');
   assert.equal(await client.replica.get('m3'), null);
   await client.uplink.sync();
   assert.deepEqual(await values(client.replica), await values(server.replica));
 });
 
 test('Uplink: a pending flush follows the current selection', async (t) => {
-  let selection = 'old';
-  const server = await createServer(t, ({ client }) => {
-    const version = selection;
-    return {
-      ...serverAccess({ client }),
-      version,
-      outbound: { permissions, authorize: ({ id }) => id === version },
-    };
+  const selected = (id, operations) =>
+    new Permissions([{ ids: [id], operations: [...operations, 'sync'] }]);
+  let remoteGrant = selected('old', ['read']);
+  let localGrant = selected('old', ['write']);
+  let remoteSessions = 0;
+  let localSessions = 0;
+  const server = await createServer(t, () => {
+    remoteSessions++;
+    return remoteGrant;
   });
   await message(server.replica, 'old', 'former selection');
   await message(server.replica, 'new', 'current selection');
@@ -136,21 +165,11 @@ test('Uplink: a pending flush follows the current selection', async (t) => {
     return reply;
   };
   const connection = new Connection(server.units);
-  let controller = new AbortController();
   const uplink = new Uplink(replica, connection, {
     endpoint: 'https://node.example',
-    access() {
-      const version = selection;
-      const { signal } = controller;
-      return {
-        version,
-        outbound: { permissions, signal, authorize: () => false },
-        inbound: {
-          permissions,
-          signal,
-          authorize: ({ id }) => ({ accept: id === version, sync: false }),
-        },
-      };
+    session() {
+      localSessions++;
+      return localGrant;
     },
   });
   t.after(() => {
@@ -162,12 +181,15 @@ test('Uplink: a pending flush follows the current selection', async (t) => {
   connection.open();
   const flushed = uplink.sync();
   await entered.promise;
-  controller.abort();
-  controller = new AbortController();
-  selection = 'new';
+  remoteGrant.revoke();
+  localGrant.revoke();
+  remoteGrant = selected('new', ['read']);
+  localGrant = selected('new', ['write']);
   resume.resolve();
   assert.equal(await flushed, true);
   assert.equal(conflict, false);
+  assert.equal(remoteSessions, 2);
+  assert.equal(localSessions, 2);
   assert.equal(await replica.get('old'), null);
   assert.equal((await replica.get('new')).content, 'current selection');
 });
@@ -189,7 +211,7 @@ test('Uplink: read-only and local-only rows stay private', async (t) => {
 });
 
 test('Uplink: full state exchange uses bounded pages', async (t) => {
-  const server = await createServer(t, serverAccess, {
+  const server = await createServer(t, serverSession, {
     recent: { segments: 1 },
   });
   for (let offset = 0; offset < 66; offset += 22) {
@@ -299,18 +321,15 @@ test('SyncService: scoped wakeups and explicit close', async (t) => {
   const client = new Subscriber();
   const denied = new Subscriber();
   const other = new Subscriber();
-  const access = ({ client: target }) => {
+  const session = ({ client: target }) => {
     if (target === denied) return null;
-    const allowed = target === client;
-    return {
-      version: 'filter',
-      outbound: {
-        permissions,
-        authorize: ({ scope }) => allowed && scope === 'allowed',
-      },
-    };
+    return new Permissions(
+      target === client
+        ? [{ scopes: ['allowed'], operations: ['read', 'sync'] }]
+        : [],
+    );
   };
-  const { service, replica } = await createServer(t, access);
+  const { service, replica } = await createServer(t, session);
   assert.deepEqual(await service.api.subscribe({}, { client }), {
     source: replica.id,
   });
@@ -335,19 +354,12 @@ test('SyncService: scoped wakeups and explicit close', async (t) => {
 test('SyncService: new selections reconcile tombstones', async (t) => {
   const a = { client: new Subscriber() };
   const b = { client: new Subscriber() };
-  const aPolicy = { version: 'a', scope: 'alpha' };
-  const bPolicy = { version: 'b', scope: 'beta' };
-  const access = ({ client }) => {
-    const selected = client === a.client ? aPolicy : bPolicy;
-    return {
-      version: selected.version,
-      outbound: {
-        permissions,
-        authorize: ({ scope }) => scope === selected.scope,
-      },
-    };
-  };
-  const { replica, service } = await createServer(t, access);
+  const selected = (scopes) =>
+    new Permissions([{ scopes, operations: ['read', 'sync'] }]);
+  let aGrant = selected(['alpha']);
+  const bGrant = selected(['beta']);
+  const session = ({ client }) => (client === a.client ? aGrant : bGrant);
+  const { replica, service } = await createServer(t, session);
   await message(replica, 'alpha', 'a', { scope: 'alpha' });
   await message(replica, 'beta', 'b', { scope: 'beta' });
   await message(replica, 'local', 'private', { scope: 'beta', sync: false });
@@ -363,16 +375,16 @@ test('SyncService: new selections reconcile tombstones', async (t) => {
   const previous = { source: first.source, cursor: first.cursor };
   const unchanged = await pull(a, previous);
   assert.deepEqual(ids(unchanged), []);
-  aPolicy.scope = 'beta';
-  aPolicy.version = 'new';
+  aGrant.revoke();
+  aGrant = selected(['beta']);
   const changed = await pull(a, {
     source: unchanged.source,
     cursor: unchanged.cursor,
   });
   assert.deepEqual(ids(changed), ['beta']);
   assert.equal(changed.records[0].deleted, true);
-  aPolicy.version = 'revoked';
-  aPolicy.scope = '';
+  aGrant.revoke();
+  aGrant = new Permissions();
   const revoked = await pull(a, {
     source: changed.source,
     cursor: changed.cursor,
@@ -384,36 +396,35 @@ test('SyncService: stale grants deny reads and writes', async (t) => {
   const context = { client: new Subscriber() };
   let entered = Promise.withResolvers();
   let release = Promise.withResolvers();
-  let version = 'old';
+  let grant = new Permissions([{ operations: ['read', 'write', 'sync'] }]);
   const pause = async () => {
     entered.resolve();
     await release.promise;
   };
-  const access = () => ({
-    version,
-    outbound: {
-      permissions,
-      async authorize() {
-        await pause();
-        return true;
-      },
-    },
-    inbound: {
-      permissions,
-      async authorize() {
-        await pause();
-        return { accept: true, sync: false };
-      },
+  const { replica, service } = await createServer(t, () => grant, undefined, {
+    async validate(record, previous, authenticated) {
+      assert.equal(authenticated, context);
+      assert.equal(record.id, 'incoming');
+      assert.equal(previous, null);
+      await pause();
+      return true;
     },
   });
-  const { replica, service } = await createServer(t, access);
   await message(replica, 'visible', 'before');
+  const exchange = replica.exchange.bind(replica);
+  const reading = t.mock.method(replica, 'exchange', async (...args) => {
+    const page = await exchange(...args);
+    await pause();
+    return page;
+  });
   const pulling = service.api.pull({}, context);
   const rejected = assert.rejects(pulling, { code: 409 });
   await entered.promise;
-  version = 'new';
+  grant.revoke();
   release.resolve();
   await rejected;
+  reading.mock.restore();
+  grant = new Permissions([{ operations: ['write', 'sync'] }]);
   const source = await openReplica(t);
   await message(source, 'incoming', 'from source');
   const records = await exported(source);
@@ -422,7 +433,7 @@ test('SyncService: stale grants deny reads and writes', async (t) => {
   const pushing = service.api.push({ records }, context);
   const refused = assert.rejects(pushing, { code: 409 });
   await entered.promise;
-  version = 'revoked';
+  grant.revoke();
   release.resolve();
   await refused;
   assert.equal(await replica.get('incoming'), null);
@@ -431,19 +442,14 @@ test('SyncService: stale grants deny reads and writes', async (t) => {
 
 test('SyncService: atomic inbound validation and local policy', async (t) => {
   const accepted = new Subscriber();
-  const access = ({ client }) =>
-    client === accepted && {
-      version: 'inbound',
-      outbound: { permissions, authorize: allow },
-      inbound: {
-        permissions,
-        authorize: ({ scope }) => ({
-          accept: scope === 'allowed',
-          sync: false,
-        }),
-      },
-    };
-  const { replica, service } = await createServer(t, access);
+  const grant = new Permissions([
+    { scopes: ['allowed'], operations: ['write', 'sync'] },
+    { operations: ['read', 'sync'] },
+  ]);
+  const session = ({ client }) => (client === accepted ? grant : null);
+  const { replica, service } = await createServer(t, session, undefined, {
+    relay: false,
+  });
   const source = await openReplica(t);
   await message(source, 'good', 'incoming', { scope: 'allowed' });
   await message(source, 'bad', 'forbidden', { scope: 'denied' });

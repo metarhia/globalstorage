@@ -131,3 +131,39 @@ test('a deferred merge cannot cover an available branch', async (t) => {
   await peer.receive(records, inbound);
   assert.deepEqual(await peer.get(RESOURCE), { heads: [child.id] });
 });
+
+test('GC keeps retained and concurrently published binaries', async (t) => {
+  const replica = await openReplica(t, { strategy });
+  const stage = async (id) => {
+    const file = await replica.binary.open({ id, namespace: 'versions' });
+    await file.write(Buffer.from(id));
+    return file;
+  };
+  const orphan = await stage('orphan');
+  await orphan.seal();
+  await orphan.complete();
+  await orphan.close();
+
+  const history = await stage('history');
+  const pending = await stage('pending');
+  t.after(async () => {
+    await Promise.all([history.close(), pending.close()]);
+  });
+  const historical = await history.seal();
+  const referenced = { entity: 'article', id: RESOURCE, sync: true };
+  await replica.binary.publish(history, referenced);
+  await history.close();
+  await revise(replica, { padding });
+
+  const publishing = await pending.seal();
+  const publication = replica.binary.publish(pending, {
+    ...referenced,
+    id: 'new-document',
+  });
+  const [removed] = await Promise.all([replica.binary.gc(), publication]);
+  assert.equal(removed, 1);
+  for (const reference of [historical, publishing]) {
+    const file = await replica.binary.open({ reference });
+    await file.close();
+  }
+});

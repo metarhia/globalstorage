@@ -32,6 +32,20 @@ committed remain visible and subsequent commands are skipped. Pass
 leaves a synchronized tombstone. Local eviction and reset apply to local
 mutable state.
 
+## Revisions
+
+Use a `revise` mutation with the document in `fields`. For a new resource,
+omit `parents`. With one head, the same call advances that head. When there
+are alternatives, read `data.heads` and name a parent to advance its branch.
+Use `replica.revisions.merge(id)` to try a deterministic three-way merge,
+or explicitly supply the resolved document and its parent heads. A conflict
+or unresolved ancestor leaves the alternatives available.
+
+Read a revision by its ID to reconstruct its document. `revisions.history(id)`
+iterates retained history. `revisions.compact(id, { retain })` prunes history
+explicitly and keeps the heads, their reconstruction dependencies, and the
+requested revisions. An interruption can leave a safe prefix pruned.
+
 ## Binary resources
 
 ```js
@@ -60,36 +74,49 @@ deduplicates by digest within a namespace. Publishing writes the structured
 reference after sealing.
 
 A sealed handle is opened from its binary reference or an authorized record.
-It supports streaming, range reads and manifest lookup. Close handles promptly
-when done. Use `binary.pin` to retain offline bytes. Explicit
-`binary.evict(reference, { remote: true })` requires the caller to confirm a
-remote copy. Use `binary.gc()` to collect unreferenced files. Open and pinned
-files are protected.
-
-`receiveBinaryChunk` reads and verifies the length of a Metacom byte stream.
-`downloadBinary` requests only missing chunks, verifies them through the
-opened transfer and reports progress. A new call after reconnect resumes from
-confirmed data.
+The record form of `binary.open` requires `Permissions` and accepts
+`expectedRevision` to bind the lookup to an observed record. Close handles when
+done. Explicit `binary.evict(reference, { remote: true })` requires the caller
+to confirm a remote copy. `binary.gc()` marks references from current records
+and retained history, then sweeps the binary store. Open and pinned files
+are protected. Incomplete history defers collection.
 
 ## Synchronization
 
-`SyncService` exposes subscribe, pull and push handlers for a Metacom unit.
-`Uplink` follows a selected endpoint and resumes exchange after reconnection.
-A replica can have one active uplink. Applications authenticate connections,
-select scopes and issue revocable `Permissions` with read, write, delete and
-sync operations. Rules can further restrict entities and resource IDs. The
-application can also enforce its own record-specific policies.
+`SyncService.api` exposes subscribe, pull, push, and binary transfer handlers
+for a Metacom unit. A service takes `session(context, signal)`, which returns
+`Permissions` for the authenticated connection. `Uplink` takes the selected
+endpoint and a local `session(signal)` resolver. A replica has one active
+uplink. Revoke a permission object when its grants change. Affected operations
+stop and the next session discovers its selection again.
 
-A full exchange scans the selected state from a recorded generation and
-replays subsequent journal entries. New mutable changes use CRDT deltas.
-Expired or inconsistent journal windows trigger a fresh full scan.
-Synchronization is idempotent. Structured references and binary transfer
-intentions are separate.
+Rules cover read, write, delete, and sync, with selectors for scope,
+namespace, entity, and resource ID. Rules can also require exact scalar
+fields, such as the author of a record. Protocol and schema validation
+belong in the application's validator.
 
-AES-GCM helpers accept application-supplied keys and authenticated metadata.
-`encryptChunk` generates a random nonce. For protocols that derive their own
-unique nonces, `sealBytes` and `openBytes` operate on the protocol nonce.
-Applications own key generation, exchange and revocation.
+A full exchange scans selected state from a recorded generation and replays
+subsequent journal entries. New mutable changes use CRDT deltas. Expired or
+inconsistent journal windows trigger a fresh full scan. Duplicates are safe.
+
+Use `uplink.binary.upload(id)` and `uplink.binary.download(id)` after
+synchronizing the record that references the content. They use Metacom streams
+and confirm each chunk against the pending transfer manifest. A temporary
+disconnect preserves confirmed chunks and resumes the operation on reconnect.
+Pass an abort signal to cancel it or a progress callback to observe confirmed
+chunks.
+
+`uplink.binary.pin(id)` persists retention even if the bytes are missing.
+The uplink checks pins on reconnect and when an authorized source reports a
+change. Use `uplink.binary.pin(id, false)` to release retention. Record
+synchronization alone leaves binary data on demand.
+
+Set `encryption: { key, context }` on both ends of a synchronization session
+to encrypt record batches and binary chunks using AES-GCM. The context binds
+messages to the application protocol and authenticated metadata binds binary
+ranges to their record and digest. The application owns key generation,
+exchange, and revocation. A relay without the key can store and forward
+application-created opaque immutable records and binaries.
 
 ## Storage and ownership
 
@@ -98,10 +125,12 @@ detects duplicate openings within that worker. In the browser, the
 application hosts the replica in a Dedicated Worker. A Web Lock protects the
 root and active binary transfers use synchronous OPFS access handles.
 
-Records are individual hashed JSON files. The record index is derived and can
-be rebuilt. A dirty marker identifies the shard to repair after an interrupted
-write and invalidates the old journal window. Binary contents and manifests are
-stored individually. Pending transfers retain confirmed range metadata.
+Records and revisions are individual hashed JSON files. The record indexes
+and revision tips are derived from those files. A small position marker
+identifies interrupted writes and recovery invalidates inconsistent journal
+windows. Ordinary field updates leave index shards untouched. Binary
+contents and manifests are stored individually. Pending transfers retain
+confirmed ranges.
 
 Run `npm test` for linting, declaration checks and tests. Run `npm run build`
 to regenerate the browser module.
