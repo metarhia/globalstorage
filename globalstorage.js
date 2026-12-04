@@ -13,7 +13,6 @@ const replica = require('./lib/replica.js');
 const { canonicalize } = require('./lib/record-state.js');
 const sha256 = require('./lib/sha256-node.js');
 const sync = require('./lib/sync.js');
-const { emitError } = require('./lib/utils.js');
 
 module.exports = {
   downloadBinary,
@@ -28,5 +27,4 @@ module.exports = {
   ...replica,
   ...sha256,
   ...sync,
-  emitError,
 };

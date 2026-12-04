@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-const { Permissions, Replica, calculateHash, emitError } = require('..');
+const { Permissions, Replica, calculateHash } = require('..');
 const { fsi } = require('../lib/fsi-node.js');
 const { recordRevision } = require('../lib/record-state.js');
 const { useTemp } = require('./utils/temp.js');
@@ -431,14 +431,4 @@ test('Replica: pruning resumes after a committed prefix', async (t) => {
   await peer.receive(records, inbound);
   assert.deepEqual((await peer.get('asset')).heads, [ids[3]]);
   assert.equal((await peer.get(ids[3])).n, 3);
-});
-
-test('emitError reports only to listeners', async (t) => {
-  const replica = await openReplica(t);
-  const error = new Error('boom');
-  assert.doesNotThrow(() => emitError(replica, error));
-  const errors = [];
-  replica.on('error', (reported) => errors.push(reported));
-  emitError(replica, error);
-  assert.deepEqual(errors, [error]);
 });

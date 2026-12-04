@@ -52,7 +52,6 @@ export function increment(
 export function isDelta(delta: unknown): delta is CrdtState;
 export function isJson(value: unknown, depth: number): value is JSONSafe;
 export function canonicalize<T extends JSONSafe>(value: T): T;
-export function emitError(emitter: Emitter, error: Error): void;
 
 export type RecordStrategy = 'mutable' | 'immutable' | 'versioned';
 
