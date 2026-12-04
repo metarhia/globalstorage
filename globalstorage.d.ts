@@ -68,7 +68,6 @@ export interface RecordView extends RecordIdentity {
   readonly data: Record<string, JSONSafe> | null;
   readonly resource: string | null;
   readonly parents: readonly string[];
-  readonly historyComplete: boolean;
 }
 
 export interface RecordState extends RecordIdentity {
@@ -437,6 +436,7 @@ export class Replica extends Emitter {
     event: 'change',
     listener: (event: {
       changes: readonly RecordView[];
+      released?: readonly string[];
       position: number;
       origin: string;
     }) => void,

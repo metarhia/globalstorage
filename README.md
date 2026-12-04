@@ -96,8 +96,12 @@ fields, such as the author of a record. Protocol and schema validation
 belong in the application's validator.
 
 A full exchange scans selected state from a recorded generation and replays
-subsequent journal entries. New mutable changes use CRDT deltas. Expired or
-inconsistent journal windows trigger a fresh full scan. Duplicates are safe.
+subsequent journal entries. Identity-based grants can send mutable CRDT deltas.
+For mutable and plain immutable records selected by fields or binary namespace,
+the sender checks and sends the current state. Version history exchanges use
+the resource identity and immutable revision envelopes. A newly eligible peer can reconstruct the
+record from that state. Revocation stops future transfers. A peer retains data
+it received earlier. Expired or inconsistent journals trigger a fresh scan.
 
 Use `uplink.binary.upload(id)` and `uplink.binary.download(id)` after
 synchronizing the record that references the content. They use Metacom streams

@@ -110,26 +110,38 @@ test('implicit saves preserve alternatives and merges converge', async (t) => {
 });
 
 test('a deferred merge cannot cover an available branch', async (t) => {
-  const replica = await openReplica(t, { strategy });
+  const replica = await openReplica(t, {
+    strategy,
+    revisions: { maxDepth: 1 },
+  });
   const value = { padding, left: 0, right: 0 };
   const base = await revise(replica, value);
   const left = await revise(replica, { ...value, left: 1 }, [base.id]);
   const right = await revise(replica, { ...value, right: 2 }, [base.id]);
   const merged = await replica.revisions.merge(RESOURCE);
   const child = await revise(replica, { ...merged.data, child: true });
+  const checkpoint = await revise(replica, { ...child.data, checkpoint: true });
   const records = await exported(replica);
   const select = (...ids) => records.filter(({ id }) => ids.includes(id));
+  assert.deepEqual(select(checkpoint.id)[0].state, {
+    snapshot: checkpoint.data,
+  });
   const peer = await openReplica(t, { strategy });
   await peer.receive(select(base.id, left.id), inbound);
   await peer.receive(select(merged.id, child.id), inbound);
   assert.deepEqual(await peer.get(RESOURCE), {
     heads: [child.id, left.id].sort(),
   });
+  await peer.receive(select(checkpoint.id), inbound);
+  assert.deepEqual(await peer.get(RESOURCE), {
+    heads: [checkpoint.id, left.id].sort(),
+  });
   assert.equal(await peer.revisions.merge(RESOURCE), null);
   assert.deepEqual(await peer.revisions.compact(RESOURCE), []);
+  assert.deepEqual(await peer.get(left.id), left.data);
   await peer.receive(select(right.id), inbound);
   await peer.receive(records, inbound);
-  assert.deepEqual(await peer.get(RESOURCE), { heads: [child.id] });
+  assert.deepEqual(await peer.get(RESOURCE), { heads: [checkpoint.id] });
 });
 
 test('GC keeps retained and concurrently published binaries', async (t) => {
@@ -154,6 +166,11 @@ test('GC keeps retained and concurrently published binaries', async (t) => {
   await replica.binary.publish(history, referenced);
   await history.close();
   await revise(replica, { padding });
+
+  const reference = { ...historical };
+  const discard = replica.binary.discard(reference);
+  reference.digest = 'a'.repeat(64);
+  assert.equal(await discard, false);
 
   const publishing = await pending.seal();
   const publication = replica.binary.publish(pending, {

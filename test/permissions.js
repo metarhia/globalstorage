@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { createDecipheriv, randomBytes } = require('node:crypto');
 const test = require('node:test');
 
-const { Permissions } = require('..');
+const { assign, Permissions } = require('..');
 const { encryptChunk, decryptChunk } = require('../lib/encryption.js');
 const {
   openReplica,
@@ -91,6 +91,78 @@ test('Field rules check merged deltas and the existing author', async (t) => {
   const forged = next.records.find(({ id }) => id === 'other');
   await assert.rejects(target.receive([forged], { permissions }), /denied/);
   assert.equal((await target.get('other')).author, 'bob');
+});
+
+test('Journal pages deliver current state for content grants', async (t) => {
+  for (const rule of [
+    { fields: { group: 'shared' } },
+    { namespaces: ['shared'] },
+  ]) {
+    const permissions = new Permissions([
+      { ...rule, operations: ['read', 'write', 'sync'] },
+    ]);
+    const source = await openReplica(t);
+    const target = await openReplica(t);
+    await message(source, 'boundary', 'start', { sync: false });
+    const { cursor } = await source.exchange(null, { permissions });
+    const assign = (fields) =>
+      source.assign('file', 'attachment', fields, { sync: true });
+    const selection = (group) => ({ group, binary: { namespace: group } });
+    await assign({ ...selection('local'), title: 'draft', size: 1024 });
+    await assign({ title: 'published' });
+    await assign(selection('shared'));
+    const page = await source.exchange(cursor, { permissions });
+    assert.ok(page.records.length > 0);
+    for (const record of page.records) {
+      assert.equal(record.delta, undefined);
+      assert.equal(record.state.title.$lww.value, 'published');
+    }
+    await target.receive(page.records, { permissions });
+    assert.deepEqual(
+      await target.get('attachment'),
+      await source.get('attachment'),
+    );
+    await assign(selection('local'));
+    const hidden = await source.exchange(page.cursor, { permissions });
+    assert.deepEqual(hidden.records, []);
+    assert.equal((await target.get('attachment')).group, 'shared');
+  }
+});
+
+test('Full state grants and validators check the CRDT join', async (t) => {
+  const source = await openReplica(t);
+  const target = await openReplica(t);
+  const join = (replica, fields, time) =>
+    replica.mutate([
+      {
+        op: 'join',
+        entity: 'document',
+        id: 'doc',
+        sync: true,
+        delta: assign(fields, { time, replica: 'writer' }),
+      },
+    ]);
+  await join(source, { region: 'shared' }, 1);
+  await join(target, { role: 'owner' }, 2);
+  await join(source, { role: 'guest' }, 3);
+  await join(target, { region: 'local' }, 4);
+  const records = await exported(source);
+  const operations = ['write', 'sync'];
+  const permissions = new Permissions([
+    { operations, fields: { region: 'shared' } },
+    { operations, fields: { role: 'owner' } },
+  ]);
+  await assert.rejects(target.receive(records, { permissions }), /denied/);
+  await assert.rejects(
+    target.receive(records, {
+      permissions: new Permissions([{ operations }]),
+      validate(record) {
+        return record.state.region.$lww.value === 'shared';
+      },
+    }),
+    /session validation/,
+  );
+  assert.deepEqual(await target.get('doc'), { role: 'owner', region: 'local' });
 });
 
 test('Field rules read immutable state as stored', () => {

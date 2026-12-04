@@ -2937,6 +2937,9 @@ const PARENT_LIMIT = 16;
 const STRATEGIES = new Set(['mutable', 'immutable', 'versioned']);
 const DIGEST = /^[a-f0-9]{64}$/;
 
+const jsonObject = (value) =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
 const isRecordId = (id) =>
   typeof id === 'string' && id.length > 0 && id.length <= RECORD_ID_LIMIT;
 
@@ -2969,7 +2972,7 @@ const recordRevision = (record) => {
   ]);
 };
 
-const recordProjection = (record) => ({
+const recordProjection = (record, data) => ({
   id: record.id,
   entity: record.entity,
   scope: record.scope,
@@ -2978,14 +2981,15 @@ const recordProjection = (record) => ({
   deleted: record.deleted,
   resource: record.resource ?? null,
   parents: record.parents?.slice() ?? [],
-  historyComplete: record.historyComplete ?? true,
-  data: record.deleted
-    ? null
-    : structuredClone(
-        record.strategy === 'immutable' && record.resource === undefined
-          ? record.state
-          : materialize(record.state),
-      ),
+  data:
+    data ??
+    (record.deleted
+      ? null
+      : structuredClone(
+          record.strategy === 'immutable'
+            ? record.state
+            : materialize(record.state),
+        )),
 });
 
 const validRecordIdentity = ({ id, entity, scope, strategy }) =>
@@ -3011,24 +3015,70 @@ const validRevisionLinks = ({ id, resource, parents, strategy }) => {
   return true;
 };
 
-const validRecordData = ({ resource, strategy, state }, validVersionBody) => {
-  if (resource !== undefined) return validVersionBody(state);
-  if (strategy !== 'immutable') return isDelta(state);
-  return (
-    state !== null &&
-    typeof state === 'object' &&
-    !Array.isArray(state) &&
-    isJson(state, 0)
-  );
+const comparePath = (a, b) => {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length - b.length;
 };
 
-const validState = (record, validVersionBody) => {
+const validVersionBody = (state, parents) => {
+  if (!jsonObject(state) || Object.keys(state).length !== 1) return false;
+  if (Object.hasOwn(state, 'snapshot')) {
+    return jsonObject(state.snapshot) && isJson(state.snapshot, 0);
+  }
+  if (parents.length !== 1 || !Array.isArray(state.changes)) return false;
+  let previous;
+  for (const change of state.changes) {
+    if (!Array.isArray(change) || change.length < 1 || change.length > 2) {
+      return false;
+    }
+    const [path, value] = change;
+    if (
+      !Array.isArray(path) ||
+      path.length === 0 ||
+      path.length > 33 ||
+      (change.length === 2 && !isJson(value, path.length))
+    ) {
+      return false;
+    }
+    for (const key of path) {
+      if (typeof key !== 'string' || !isJson({ [key]: null }, 0)) return false;
+    }
+    if (
+      previous &&
+      (comparePath(previous, path) >= 0 ||
+        previous.every((key, index) => key === path[index]))
+    ) {
+      return false;
+    }
+    previous = path;
+  }
+  return true;
+};
+
+const validRecordData = ({
+  id,
+  resource,
+  parents,
+  strategy,
+  state,
+  deleted,
+}) => {
+  if (resource !== undefined) {
+    return !deleted && id !== resource && validVersionBody(state, parents);
+  }
+  if (strategy !== 'immutable') return isDelta(state);
+  return jsonObject(state) && isJson(state, 0);
+};
+
+const validState = (record) => {
   if (record === null || typeof record !== 'object') return false;
   return (
     validRecordIdentity(record) &&
     validRevisionLinks(record) &&
     typeof record.deleted === 'boolean' &&
-    validRecordData(record, validVersionBody) &&
+    validRecordData(record) &&
     isRevision(record.revision) &&
     (record.provenance === undefined || isJson(record.provenance, 0))
   );
@@ -3224,8 +3274,6 @@ class RecordQuery {
   }
 }
 
-const isSyncCursor = (cursor) => cursor === '' || isRevision(cursor);
-
 // record-files.js
 
 const FORMAT = 2;
@@ -3252,6 +3300,31 @@ const headLocation = async (resource) => {
   return [`indexes/heads/${key.slice(0, 2)}`, fileOf(key)];
 };
 
+const headIndex = (resource, { heads, missing, required }) => ({
+  resource,
+  heads: [...heads].sort(),
+  missing: [...missing].sort(),
+  required: [...required].sort(),
+});
+
+const headState = (graph) => {
+  const ids = new Set(graph.keys());
+  const children = new Map();
+  for (const [id, parents] of graph) {
+    for (const parent of parents) {
+      if (!children.has(parent)) children.set(parent, new Set());
+      children.get(parent).add(id);
+    }
+  }
+  const parents = new Set(children.keys());
+  return {
+    heads: ids.difference(parents),
+    missing: parents.difference(ids),
+    required: new Set(),
+    children,
+  };
+};
+
 const encode = (value, limit) => {
   const raw = JSON.stringify(value);
   if (textSize(raw) > limit) throw new RangeError('Storage file is too large');
@@ -3273,13 +3346,10 @@ const validGeneration = (value) => Number.isSafeInteger(value) && value >= 0;
 
 const validHeader = (value) => {
   if (typeof value !== 'object' || value === null) return false;
-  const { id, key, entity, scope, generation, deleted, revision, sync } = value;
+  const { key, generation, deleted, revision, sync } = value;
   return (
-    isRecordId(id) &&
+    validRecordIdentity(value) &&
     isRevision(key) &&
-    isRecordId(entity) &&
-    typeof scope === 'string' &&
-    scope.length <= 128 &&
     validGeneration(generation) &&
     generation > 0 &&
     typeof deleted === 'boolean' &&
@@ -3365,7 +3435,6 @@ class RecordFiles {
   #cacheSize;
   #recordBytes;
   #indexBytes;
-  #validate;
   #recent;
 
   constructor(path, recent, options = {}) {
@@ -3373,7 +3442,6 @@ class RecordFiles {
       cacheSize = 64,
       recordBytes = RECORD_LIMIT,
       indexBytes = INDEX_LIMIT,
-      validate,
     } = options;
     if (typeof path !== 'string' || path === '') {
       throw new TypeError('A record storage path is required');
@@ -3393,7 +3461,6 @@ class RecordFiles {
     this.#cacheSize = cacheSize;
     this.#recordBytes = recordBytes;
     this.#indexBytes = indexBytes;
-    this.#validate = validate;
   }
 
   get meta() {
@@ -3414,24 +3481,21 @@ class RecordFiles {
   async #load() {
     this.#release = await fsi.acquireWriter(this.#path);
     try {
-      const raw = await this.#read('', META, CATALOG_LIMIT);
-      const meta = raw === null ? await this.#initialize() : JSON.parse(raw);
-      if (!validMeta(meta)) throw new Error('Unsupported record metadata');
-      if (meta.indexFormat === INDEX_FORMAT) {
-        if (!validCatalog(meta.indexes)) {
-          throw new Error('Corrupt record index catalog');
-        }
-        this.#meta = {
-          format: FORMAT,
-          indexFormat: INDEX_FORMAT,
-          id: meta.id,
-          indexes: meta.indexes,
-          ...positionOf(meta),
-        };
-      } else {
-        this.#meta = await this.#rebuildCatalog(meta);
+      const [raw, rawPosition] = await Promise.all([
+        this.#read('', META, CATALOG_LIMIT),
+        this.#read('', POSITION, POSITION_LIMIT),
+      ]);
+      if (raw === null && rawPosition !== null) {
+        throw new Error('Missing record metadata');
       }
-      const rawPosition = await this.#read('', POSITION, POSITION_LIMIT);
+      const meta = raw === null ? await this.#initialize() : JSON.parse(raw);
+      if (!validMeta(meta) || meta.indexFormat !== INDEX_FORMAT) {
+        throw new Error('Unsupported record metadata');
+      }
+      if (!validCatalog(meta.indexes)) {
+        throw new Error('Corrupt record index catalog');
+      }
+      this.#meta = meta;
       if (rawPosition !== null) await this.#recover(JSON.parse(rawPosition));
       await this.#trimJournal();
       return this;
@@ -3461,40 +3525,21 @@ class RecordFiles {
     return meta;
   }
 
-  async #rebuildCatalog({ id, generation, clock }) {
-    const meta = {
-      format: FORMAT,
-      indexFormat: INDEX_FORMAT,
-      id,
-      generation,
-      clock,
-      journalFloor: generation,
-      indexes: {},
-    };
-    for await (const shard of fsi.entries(this.#dir('records'))) {
-      if (!PARTITION.test(shard)) continue;
-      const { digest } = await this.#rebuildShard(shard, generation);
-      meta.indexes[shard] = digest;
-    }
-    await this.#savePosition(meta, true);
-    return meta;
-  }
-
   async #recover(position) {
     if (!validPosition(position)) throw new Error('Corrupt record position');
     if (position.generation < this.#meta.generation) return;
     const { pending } = position;
     this.#meta = { ...this.#meta, ...positionOf(position) };
     if (pending === undefined) return;
-    const { key, clock, indexed, removed, resource } = pending;
+    const { key, clock, removed, resource } = pending;
     const generation = position.generation + 1;
     if (
       !isRevision(key) ||
       !validGeneration(clock) ||
       !validGeneration(generation) ||
-      typeof indexed !== 'boolean' ||
+      clock < position.clock ||
       typeof removed !== 'boolean' ||
-      (resource !== undefined && (!indexed || !isRecordId(resource)))
+      (resource !== undefined && !isRecordId(resource))
     ) {
       throw new Error('Corrupt record mutation marker');
     }
@@ -3509,23 +3554,21 @@ class RecordFiles {
       await this.#savePosition(this.#meta, false);
       return;
     }
-    const meta = { ...this.#meta, generation, clock, journalFloor: generation };
-    if (indexed) {
-      const shard = key.slice(0, 2);
-      const { digest, entries } = await this.#rebuildShard(shard, generation);
-      meta.indexes = { ...meta.indexes, [shard]: digest };
-      if (resource !== undefined) {
-        const heads = await this.#headsFromRecords(resource, {
-          shard,
-          entries,
-        });
-        await this.#writeHeads(
-          resource,
-          await this.#encodeHeads(resource, heads),
-        );
-      }
+    const shard = key.slice(0, 2);
+    const { digest, entries } = await this.#rebuildShard(shard, generation);
+    const meta = {
+      ...this.#meta,
+      generation,
+      clock,
+      journalFloor: generation,
+      indexes: { ...this.#meta.indexes, [shard]: digest },
+    };
+    if (resource !== undefined) {
+      const heads = await this.#headsFromRecords(resource, { shard, entries });
+      const file = await headLocation(resource);
+      await this.#write(...file, await this.#encodeHeads(resource, heads));
     }
-    await this.#savePosition(meta, indexed);
+    await this.#savePosition(meta, true);
     this.#meta = meta;
   }
 
@@ -3580,10 +3623,7 @@ class RecordFiles {
     return this.#stableRead(
       key.slice(0, 2),
       async () => {
-        const record = await this.#readRecord(key);
-        if (record !== null && record.id !== id) {
-          throw new Error('Record ID collision');
-        }
+        const record = await this.#readRecord(key, id);
         if (record !== null && record.generation > this.#meta.generation) {
           throw new Error('Record generation exceeds committed state');
         }
@@ -3617,6 +3657,16 @@ class RecordFiles {
     }
   }
 
+  async *entries(entity, resource) {
+    let after = '';
+    for (;;) {
+      const page = await this.headers(after, 256, entity, resource);
+      yield* page;
+      if (page.length < 256) return;
+      after = page.at(-1).key;
+    }
+  }
+
   async #readHeaders(after, limit, entity, resource) {
     const headers = [];
     const start = after.slice(0, 2);
@@ -3645,36 +3695,27 @@ class RecordFiles {
         continue;
       }
       const generation = this.#meta.generation;
-      const { heads } = await this.#readHeads(resource);
+      const index = await this.#readHeads(resource);
       this.#check();
       if (
         this.#active?.resource !== resource &&
         generation === this.#meta.generation
       ) {
-        return [...heads].sort();
+        return index;
       }
     }
   }
 
-  async #encodeHeads(resource, { heads, missing }) {
-    const index = {
-      resource,
-      heads: [...heads].sort(),
-      missing: [...missing].sort(),
-    };
+  async #encodeHeads(resource, state) {
+    const index = headIndex(resource, state);
     return encode(
       { index, checksum: await calculateHash(index) },
       this.#indexBytes,
     );
   }
 
-  async #writeHeads(resource, raw) {
-    const [dir, name] = await headLocation(resource);
-    await this.#write(dir, name, raw);
-  }
-
-  async #readHeads(resource) {
-    const [dir, name] = await headLocation(resource);
+  async #readHeads(resource, file = headLocation(resource)) {
+    const [dir, name] = await file;
     try {
       const raw = await this.#read(dir, name, this.#indexBytes);
       if (raw !== null) {
@@ -3689,10 +3730,15 @@ class RecordFiles {
         ) {
           const actual = await calculateHash(index);
           if (actual === checksum) {
-            return {
-              heads: new Set(index.heads),
-              missing: new Set(index.missing),
-            };
+            if (
+              Array.isArray(index.required) &&
+              index.required.every(isRevision)
+            ) {
+              return index;
+            }
+            if (index.required === undefined && index.missing.length === 0) {
+              return { ...index, required: [] };
+            }
           }
         }
       }
@@ -3705,12 +3751,11 @@ class RecordFiles {
         throw error;
       }
     }
-    return this.#headsFromRecords(resource);
+    return headIndex(resource, await this.#headsFromRecords(resource));
   }
 
   async #headsFromRecords(resource, replacement) {
-    const ids = new Set();
-    const children = new Map();
+    const graph = new Map();
     const shards = new Set(Object.keys(this.#meta.indexes));
     if (replacement) shards.add(replacement.shard);
     for (const shard of shards) {
@@ -3720,32 +3765,50 @@ class RecordFiles {
           : await this.#readShard(shard);
       for (const entry of entries) {
         if (entry.resource !== resource || !liveRevision(entry)) continue;
-        ids.add(entry.id);
-        for (const parent of entry.parents) {
-          children.set(parent, (children.get(parent) ?? 0) + 1);
-        }
+        graph.set(entry.id, entry.parents);
       }
     }
-    const parents = new Set(children.keys());
-    return {
-      heads: ids.difference(parents),
-      missing: parents.difference(ids),
-      ids,
-      children,
-    };
+    return this.#headState(graph);
   }
 
-  async #addHead(resource, revision) {
-    const { heads, missing } = await this.#readHeads(resource);
-    if (!missing.delete(revision.id)) heads.add(revision.id);
-    for (const id of revision.parents) {
-      if (heads.delete(id) || missing.has(id)) continue;
-      const parent = await this.get(id);
-      if (!liveRevision(parent) || parent.resource !== resource) {
-        missing.add(id);
+  async #headState(graph) {
+    const state = headState(graph);
+    for (const id of state.missing) await this.#checkMissing(state, graph, id);
+    return state;
+  }
+
+  async #checkMissing({ children, required }, graph, id) {
+    required.delete(id);
+    for (const child of children.get(id) ?? []) {
+      if (graph.get(child).length > 1) {
+        required.add(id);
+        return;
+      }
+      const record = await this.#readRecord(await calculateHash(child), child);
+      if (record && needsRevisionParents(record)) {
+        required.add(id);
+        return;
       }
     }
-    return { heads, missing };
+  }
+
+  async #addHead(resource, revision, file) {
+    const index = await this.#readHeads(resource, file);
+    const heads = new Set(index.heads);
+    const missing = new Set(index.missing);
+    const required = new Set(index.required);
+    if (!missing.delete(revision.id)) heads.add(revision.id);
+    required.delete(revision.id);
+    for (const id of revision.parents) {
+      if (heads.delete(id)) continue;
+      if (!missing.has(id)) {
+        const parent = await this.get(id);
+        if (liveRevision(parent) && parent.resource === resource) continue;
+        missing.add(id);
+      }
+      if (needsRevisionParents(revision)) required.add(id);
+    }
+    return { heads, missing, required };
   }
 
   async recent(generation, end) {
@@ -3797,13 +3860,13 @@ class RecordFiles {
     return entry.records;
   }
 
-  async commit(record, clock, journalEnvelope, { signal } = {}) {
+  async commit(record, previous, clock, journalEnvelope, { signal } = {}) {
     if (!isRecordId(record?.id)) throw new TypeError('Invalid record ID');
     if (!validGeneration(clock)) throw new TypeError('Invalid replica clock');
     await this.open();
     this.#check();
     if (this.#writing) throw new Error('Record writes must be serialized');
-    this.#writing = this.#change(record.id, record, {
+    this.#writing = this.#change(previous, record, {
       clock,
       envelope: journalEnvelope,
       signal,
@@ -3815,26 +3878,16 @@ class RecordFiles {
     }
   }
 
-  async #change(id, record, { clock, envelope, signal, heads }) {
+  async #change(previous, record, { clock, envelope, signal, heads }) {
     signal?.throwIfAborted();
     const before = this.#meta;
     const generation = before.generation + 1;
     if (!validGeneration(generation)) {
       throw new RangeError('Generation overflow');
     }
-    let previous = this.#cache.get(id);
-    const key = previous ? previous.key : await calculateHash(id);
+    const id = (record ?? previous).id;
+    const { key = await calculateHash(id) } = previous ?? {};
     const shard = key.slice(0, 2);
-    let existing;
-    if (!previous) {
-      existing = await this.#readShard(shard);
-      previous = existing.find((entry) => entry.key === key);
-      if (previous && previous.id !== id) {
-        throw new Error('Record ID collision');
-      }
-    }
-    if (!record && !previous) return null;
-
     const next = record && { ...record, format: FORMAT, key, generation };
     if (next && !validHeader(next)) {
       throw new TypeError('Invalid record header');
@@ -3842,19 +3895,30 @@ class RecordFiles {
     if (previous && next && previous.resource !== next.resource) {
       throw new Error('Record resource cannot change');
     }
+    if (
+      previous?.parents &&
+      next &&
+      (previous.parents.length !== next.parents?.length ||
+        previous.parents.some(
+          (parent, index) => parent !== next.parents[index],
+        ))
+    ) {
+      throw new Error('Revision parents cannot change');
+    }
     const raw = next ? encode(next, this.#recordBytes) : null;
-    const header = next ? headerOf(next) : null;
     const indexed =
       !previous ||
       !next ||
-      JSON.stringify(headerOf(previous)) !== JSON.stringify(header);
+      next.entity !== previous.entity ||
+      next.scope !== previous.scope ||
+      next.deleted !== previous.deleted ||
+      next.sync !== previous.sync ||
+      Boolean(next.evicted) !== Boolean(previous.evicted);
     let indexRaw;
     let entries;
     let indexes = before.indexes;
     if (indexed) {
-      const current =
-        existing === undefined ? await this.#readShard(shard) : existing;
-      entries = current.slice();
+      entries = (await this.#readShard(shard)).slice();
       const at = entries.findIndex((entry) => entry.key === key);
       if (at !== -1 && entries[at].id !== id) {
         throw new Error('Record ID collision');
@@ -3862,10 +3926,10 @@ class RecordFiles {
       if (!next) {
         if (at !== -1) entries.splice(at, 1);
       } else if (at === -1) {
-        entries.push(header);
+        entries.push(headerOf(next));
         entries.sort(compareKeys);
       } else {
-        entries[at] = header;
+        entries[at] = headerOf(next);
       }
       indexRaw = encode(entries, this.#indexBytes);
       indexes = { ...indexes, [shard]: await calculateHash(indexRaw) };
@@ -3873,20 +3937,16 @@ class RecordFiles {
 
     const wasLive = liveRevision(previous);
     const isLive = liveRevision(next);
-    const linksChanged =
-      wasLive &&
-      isLive &&
-      JSON.stringify(previous.parents) !== JSON.stringify(next.parents);
     const resource =
-      wasLive !== isLive || linksChanged
-        ? (next ?? previous).resource
-        : undefined;
+      wasLive !== isLive ? (next ?? previous).resource : undefined;
+    let headFile;
     let headRaw;
     if (resource !== undefined) {
+      headFile = await headLocation(resource);
       if (heads === undefined) {
         heads = wasLive
           ? await this.#headsFromRecords(resource, { shard, entries })
-          : await this.#addHead(resource, next);
+          : await this.#addHead(resource, next, headFile);
       }
       headRaw = await this.#encodeHeads(resource, heads);
     }
@@ -3902,14 +3962,15 @@ class RecordFiles {
       pending: {
         key,
         clock: nextPosition.clock,
-        indexed,
         removed: raw === null,
         resource,
       },
     };
     const markerRaw = encode(marker, POSITION_LIMIT);
     const journal =
-      raw === null ? null : await this.#journalText(generation, envelope);
+      raw === null || envelope === undefined
+        ? null
+        : await this.#journalText(generation, envelope);
     const meta = { ...before, ...nextPosition, indexes };
     while (this.#repairs.has(shard)) await this.#repairs.get(shard);
     this.#check();
@@ -3926,7 +3987,7 @@ class RecordFiles {
       else await this.#write(dir, name, raw, signal);
       published = true;
       if (indexed) await this.#write('indexes', fileOf(shard), indexRaw);
-      if (headRaw !== undefined) await this.#writeHeads(resource, headRaw);
+      if (headFile !== undefined) await this.#write(...headFile, headRaw);
       const journaled =
         journal === null
           ? false
@@ -3966,25 +4027,19 @@ class RecordFiles {
     const entry = {
       generation,
       created: Date.now(),
-      records: envelope === null || envelope === undefined ? [] : [envelope],
+      records: envelope === null ? [] : [envelope],
     };
     const checksum = await calculateHash(entry);
     const text = JSON.stringify({ entry, checksum });
     return textSize(text) <= segmentBytes ? text : null;
   }
 
-  async prune(resource, ids) {
-    if (
-      !isRecordId(resource) ||
-      !Array.isArray(ids) ||
-      !ids.every(isRevision)
-    ) {
-      throw new TypeError('Invalid revision pruning set');
-    }
+  async prune(resource, ids, graph) {
+    if (ids.length === 0) return;
     await this.open();
     this.#check();
     if (this.#writing) throw new Error('Record writes must be serialized');
-    this.#writing = this.#prune(resource, ids);
+    this.#writing = this.#prune(resource, ids, graph);
     try {
       await this.#writing;
     } finally {
@@ -3992,37 +4047,32 @@ class RecordFiles {
     }
   }
 
-  async #prune(resource, ids) {
-    const keys = new Set(ids);
-    for (const id of keys) {
-      const record = await this.get(id);
-      if (
-        record &&
-        (record.resource !== resource || record.strategy !== 'immutable')
-      ) {
-        throw new Error('Revision does not belong to the resource');
+  async #prune(resource, ids, graph) {
+    const state = await this.#headState(graph);
+    for (const id of ids) {
+      const parents = graph.get(id);
+      graph.delete(id);
+      state.heads.delete(id);
+      if (state.children.has(id)) {
+        state.missing.add(id);
+        await this.#checkMissing(state, graph, id);
       }
-    }
-    if (keys.size === 0) return;
-    const state = await this.#headsFromRecords(resource);
-    for (const id of keys) {
-      const previous = await this.get(id);
-      if (!previous) continue;
-      if (state.ids.delete(id)) {
-        state.heads.delete(id);
-        if (state.children.has(id)) state.missing.add(id);
-        for (const parent of previous.parents) {
-          const count = state.children.get(parent) - 1;
-          if (count > 0) {
-            state.children.set(parent, count);
-          } else {
-            state.children.delete(parent);
-            state.missing.delete(parent);
-            if (state.ids.has(parent)) state.heads.add(parent);
-          }
+      for (const parent of parents) {
+        const children = state.children.get(parent);
+        children.delete(id);
+        if (children.size === 0) {
+          state.children.delete(parent);
+          state.missing.delete(parent);
+          state.required.delete(parent);
+          if (graph.has(parent)) state.heads.add(parent);
+        } else if (state.required.has(parent)) {
+          await this.#checkMissing(state, graph, parent);
         }
       }
-      await this.#change(id, null, { clock: this.#meta.clock, heads: state });
+      await this.#change({ id, resource }, null, {
+        clock: this.#meta.clock,
+        heads: state,
+      });
     }
   }
 
@@ -4035,7 +4085,7 @@ class RecordFiles {
     }
   }
 
-  async #readRecord(key, validate = this.#validate) {
+  async #readRecord(key, id, headerOnly = false) {
     const [dir, name] = recordLocation(key);
     const raw = await this.#read(dir, name, this.#recordBytes);
     if (raw === null) return null;
@@ -4047,10 +4097,17 @@ class RecordFiles {
     ) {
       throw new Error(`Corrupt record ${key}`);
     }
-    const actual = await calculateHash(record.id);
-    const valid = await validate?.(record);
-    if (actual !== key || valid === false) {
-      throw new Error(`Corrupt materialized record ${record.id}`);
+    if (id === undefined) {
+      const actual = await calculateHash(record.id);
+      if (actual !== key) throw new Error(`Corrupt record ID ${record.id}`);
+    } else if (record.id !== id) {
+      throw new Error(`Corrupt record ID ${record.id}`);
+    }
+    if (!headerOnly) {
+      const revision = validState(record) ? await recordRevision(record) : null;
+      if (revision !== record.revision) {
+        throw new Error(`Corrupt materialized record ${record.id}`);
+      }
     }
     return record;
   }
@@ -4142,7 +4199,11 @@ class RecordFiles {
       if (!PARTITION.test(part)) continue;
       for await (const name of fsi.entries(this.#dir(`${prefix}/${part}`))) {
         if (!RECORD_FILE.test(name) || !name.startsWith(shard + part)) continue;
-        const record = await this.#readRecord(name.slice(0, -5), null);
+        const record = await this.#readRecord(
+          name.slice(0, -5),
+          undefined,
+          true,
+        );
         if (record === null) continue;
         if (record.generation > generation) {
           throw new Error('Record generation exceeds committed state');
@@ -4172,8 +4233,6 @@ class RecordFiles {
 const encoder = new TextEncoder();
 const textBytes = (text) => encoder.encode(text).byteLength;
 const jsonBytes = (value) => textBytes(JSON.stringify(value));
-const jsonObject = (value) =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 const ownField = (object, key) =>
   Object.hasOwn(object, key) ? object[key] : undefined;
 const jsonEqual = (a, b) => {
@@ -4193,13 +4252,6 @@ const jsonEqual = (a, b) => {
 };
 const keysOf = (...values) => [...new Set(values.flatMap(Object.keys))].sort();
 
-const comparePath = (a, b) => {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-  }
-  return a.length - b.length;
-};
-
 const diffJson = (before, after, path = [], changes = []) => {
   if (jsonObject(before) && jsonObject(after)) {
     for (const key of keysOf(before, after)) {
@@ -4216,40 +4268,9 @@ const diffJson = (before, after, path = [], changes = []) => {
   return changes;
 };
 
-const validateChanges = (changes) => {
-  if (!Array.isArray(changes)) throw new TypeError('Invalid revision changes');
-  let previous;
-  for (const change of changes) {
-    if (!Array.isArray(change) || change.length < 1 || change.length > 2) {
-      throw new TypeError('Invalid revision change');
-    }
-    const [path, value] = change;
-    if (
-      !Array.isArray(path) ||
-      path.length > 33 ||
-      [...path].some(
-        (key) => typeof key !== 'string' || !isJson({ [key]: null }, 0),
-      ) ||
-      (change.length === 1 && path.length === 0) ||
-      (change.length === 2 && !isJson(value, path.length))
-    ) {
-      throw new TypeError('Invalid revision change value or path');
-    }
-    if (
-      previous &&
-      (comparePath(previous, path) >= 0 ||
-        comparePath(previous, path.slice(0, previous.length)) === 0)
-    ) {
-      throw new TypeError('Overlapping or unordered revision changes');
-    }
-    previous = path;
-  }
-};
-
 const applyChanges = (data, changes) => {
   for (const change of changes) {
     const [path, value] = change;
-    if (path.length === 0) return structuredClone(value);
     let target = data;
     for (let i = 0; i < path.length - 1 && jsonObject(target); i++) {
       target = ownField(target, path[i]);
@@ -4263,7 +4284,6 @@ const applyChanges = (data, changes) => {
     if (change.length === 1) delete target[key];
     else target[key] = structuredClone(value);
   }
-  return data;
 };
 
 const CONFLICT = Symbol('revision conflict');
@@ -4299,20 +4319,9 @@ const orderParents = (parents) => {
   return ordered.sort();
 };
 
-const hasSnapshot = (revision) => Object.hasOwn(revision, 'snapshot');
-
-const isRevisionBody = (body) => {
-  if (!jsonObject(body) || Object.keys(body).length !== 1) return false;
-  if (hasSnapshot(body)) return isJson(body.snapshot, 0);
-  if (!Object.hasOwn(body, 'changes')) return false;
-  try {
-    validateChanges(body.changes);
-    return true;
-  } catch (error) {
-    if (error instanceof TypeError) return false;
-    throw error;
-  }
-};
+const hasSnapshot = ({ state }) => Object.hasOwn(state, 'snapshot');
+const needsRevisionParents = (revision) =>
+  revision.parents.length > 1 || !hasSnapshot(revision);
 
 const revisionId = (resource, parents, provenance, body) =>
   calculateHash([
@@ -4345,7 +4354,7 @@ const topological = (graph) => {
   const ordered = [];
   for (const id of [...graph.keys()].sort()) {
     let count = 0;
-    for (const parent of graph.get(id).parents) {
+    for (const parent of graph.get(id)) {
       if (!graph.has(parent)) continue;
       if (!children.has(parent)) children.set(parent, []);
       children.get(parent).push(id);
@@ -4369,7 +4378,7 @@ const topological = (graph) => {
 
 const graphHeads = (graph) => {
   const heads = new Set(graph.keys());
-  for (const { parents } of graph.values()) {
+  for (const parents of graph.values()) {
     for (const parent of parents) heads.delete(parent);
   }
   return [...heads].sort();
@@ -4382,7 +4391,7 @@ const ancestors = (graph, start, stop) => {
     const id = pending.pop();
     if (id === stop || seen.has(id)) continue;
     seen.add(id);
-    for (const parent of graph.get(id)?.parents ?? []) pending.push(parent);
+    for (const parent of graph.get(id) ?? []) pending.push(parent);
   }
   return seen;
 };
@@ -4397,7 +4406,7 @@ const commonAncestor = (graph, [left, right]) => {
   // A common node's known parents cannot be best common ancestors.
   const best = new Set(common);
   for (const id of common) {
-    for (const parent of graph.get(id)?.parents ?? []) best.delete(parent);
+    for (const parent of graph.get(id) ?? []) best.delete(parent);
   }
   if (best.size !== 1) return null;
   const [base] = best;
@@ -4411,13 +4420,14 @@ const commonAncestor = (graph, [left, right]) => {
 };
 
 class Revisions {
+  #resource;
   #store;
   #maxDepth;
   #maxDeltaBytes;
   #maxReconstructionBytes;
   #maxRevisionBytes;
 
-  constructor(store, options = {}) {
+  constructor(resource, store, options = {}) {
     const {
       maxDepth = 32,
       maxDeltaBytes = 256 * 1024,
@@ -4434,6 +4444,7 @@ class Revisions {
     ) {
       throw new RangeError('Invalid revision limits');
     }
+    this.#resource = resource;
     this.#store = store;
     this.#maxDepth = maxDepth;
     this.#maxDeltaBytes = maxDeltaBytes;
@@ -4441,98 +4452,87 @@ class Revisions {
     this.#maxRevisionBytes = maxRevisionBytes;
   }
 
-  async get(resource, id) {
-    if (!isRecordId(resource) || !isRevision(id)) {
-      throw new TypeError('Invalid revision identity');
-    }
-    const revision = await this.#store.get(resource, id);
-    if (revision && (revision.resource !== resource || revision.id !== id)) {
-      throw new Error(`Corrupt revision ${id}`);
-    }
-    return revision ?? null;
-  }
-
-  async #graph(resource) {
-    if (!isRecordId(resource)) throw new TypeError('Invalid revision resource');
+  async #graph() {
     const graph = new Map();
-    for await (const revision of this.#store.entries(resource)) {
-      const { id, parents } = revision;
-      if (!isRevision(id) || revision.resource !== resource) {
-        throw new Error(`Corrupt revision ${id}`);
-      }
-      graph.set(id, { parents, snapshot: hasSnapshot(revision) });
+    for await (const { id, parents } of this.#store.entries()) {
+      graph.set(id, parents);
     }
     return graph;
   }
 
-  async heads(resource) {
-    const tips = await this.#store.heads(resource);
-    for (const id of tips) {
-      const revision = await this.get(resource, id);
-      const available = await this.#available(resource, revision);
-      if (!available) {
-        return this.#heads(resource, await this.#graph(resource));
-      }
-    }
-    return tips;
+  async heads() {
+    return this.#availableHeads(await this.#store.heads());
   }
 
-  async #available(resource, revision) {
+  async #availableHeads({ heads, required }) {
+    if (required.length > 0) return this.#heads(await this.#graph());
+    for (const id of heads) {
+      const available = await this.#available(await this.#store.get(id));
+      if (!available) {
+        return this.#heads(await this.#graph());
+      }
+    }
+    return heads;
+  }
+
+  async #available(revision) {
     if (!revision) return false;
     try {
-      const anchor = hasSnapshot(revision)
-        ? revision
-        : (await this.#reconstruct(resource, revision)).anchor;
+      const { anchor } = await this.#reconstruct(revision, false);
       if (anchor.parents.length > 1) {
         for (const id of anchor.parents) {
-          const data = await this.readAvailable(resource, id);
-          if (data === undefined) return false;
+          const parent = await this.#store.get(id);
+          if (!parent) return false;
+          await this.#reconstruct(parent, false);
         }
       }
+      return true;
     } catch (error) {
       if (!unresolved(error)) throw error;
       return false;
     }
-    return true;
   }
 
-  async #heads(resource, graph) {
+  async #heads(graph) {
     const covered = new Set();
     const heads = [];
     for (const id of topological(graph).reverse()) {
-      const { parents, snapshot } = graph.get(id);
-      if (!covered.has(id)) {
-        if (!snapshot) {
-          const data = await this.readAvailable(resource, id);
-          if (data === undefined) continue;
+      const parents = graph.get(id);
+      const uncovered = !covered.has(id);
+      if (uncovered || parents.length > 1) {
+        const revision = await this.#store.get(id);
+        if (!revision) continue;
+        if (uncovered) {
+          if (!hasSnapshot(revision)) {
+            const data = await this.read(revision, false);
+            if (data === undefined) continue;
+          }
+          heads.push(id);
         }
-        heads.push(id);
-      }
-      if (parents.length > 1) {
-        const revision = await this.get(resource, id);
-        const available = await this.#available(resource, revision);
-        if (!available) continue;
+        if (parents.length > 1) {
+          const available = await this.#available(revision);
+          if (!available) continue;
+        }
       }
       for (const parent of parents) covered.add(parent);
     }
     return heads.sort();
   }
 
-  async *history(resource) {
-    const graph = await this.#graph(resource);
-    for (const id of topological(graph)) {
-      const revision = await this.get(resource, id);
+  async *history() {
+    for (const id of topological(await this.#graph())) {
+      const revision = await this.#store.get(id);
       if (revision) yield revision;
     }
   }
 
-  async #reconstruct(resource, revision) {
+  async #reconstruct(revision, copy = true) {
     const deltas = [];
     let deltaBytes = 0;
     let current = revision;
     while (!hasSnapshot(current)) {
       const {
-        changes,
+        state: { changes },
         parents: [parent],
       } = current;
       deltaBytes += jsonBytes(changes);
@@ -4540,15 +4540,16 @@ class Revisions {
       if (deltas.length > this.#maxDepth || deltaBytes > this.#maxDeltaBytes) {
         throw reconstructionLimit();
       }
-      current = await this.get(resource, parent);
+      current = await this.#store.get(parent);
       if (current === null) throw missingParent(parent);
     }
-    const snapshotBytes = jsonBytes(current.snapshot);
+    const { snapshot } = current.state;
+    const snapshotBytes = jsonBytes(snapshot);
     if (snapshotBytes + deltaBytes > this.#maxReconstructionBytes) {
       throw reconstructionLimit();
     }
-    let data = structuredClone(current.snapshot);
-    for (const changes of deltas.reverse()) data = applyChanges(data, changes);
+    const data = copy || deltas.length ? structuredClone(snapshot) : snapshot;
+    for (const changes of deltas.reverse()) applyChanges(data, changes);
     return {
       data,
       anchor: current,
@@ -4558,67 +4559,55 @@ class Revisions {
     };
   }
 
-  async read(resource, id) {
-    const revision = await this.get(resource, id);
-    let data;
-    if (revision !== null) {
-      ({ data } = await this.#reconstruct(resource, revision));
-    }
-    return data;
-  }
-
-  async readAvailable(resource, id) {
+  async read(revision, copy = true) {
     let data;
     try {
-      data = await this.read(resource, id);
+      ({ data } = await this.#reconstruct(revision, copy));
     } catch (error) {
       if (!unresolved(error)) throw error;
     }
     return data;
   }
 
-  async #save(resource, parents, provenance, body) {
-    const id = await revisionId(resource, parents, provenance, body);
-    const existing = await this.get(resource, id);
-    if (existing !== null) return existing;
-    const revision = { resource, id, parents, ...body };
-    if (provenance !== undefined) revision.provenance = provenance;
-    if (jsonBytes(revision) > this.#maxRevisionBytes) {
+  #checkSize({ id, resource, parents, provenance, state }) {
+    if (
+      jsonBytes({ id, resource, parents, provenance, ...state }) >
+      this.#maxRevisionBytes
+    ) {
       throw new RangeError('Revision is too large');
     }
-    await this.#store.put(resource, revision);
-    return revision;
   }
 
-  async append(resource, value, options = {}) {
-    if (!isRecordId(resource)) throw new TypeError('Invalid revision resource');
-    const { parent, parents, provenance, forceSnapshot = false } = options;
-    if (parent !== undefined && parents !== undefined) {
-      throw new TypeError('Specify one parent or a list of parents');
-    }
+  async #save(parents, provenance, state) {
+    const resource = this.#resource;
+    const id = await revisionId(resource, parents, provenance, state);
+    const revision = { id, resource, parents, provenance, state };
+    this.#checkSize(revision);
+    return this.#store.put(revision);
+  }
+
+  async append(value, parents, provenance, sync) {
     if (
+      !jsonObject(value) ||
       !isJson(value, 0) ||
       (provenance !== undefined && !isJson(provenance, 0))
     ) {
-      throw new TypeError('Invalid revision JSON');
+      throw new TypeError('Revision fields and provenance must be JSON');
     }
     const snapshot = canonicalize(value);
     const meta = canonicalize(provenance);
-    const explicit = parent === undefined ? parents : [parent];
-    let ordered = explicit === undefined ? undefined : orderParents(explicit);
-    if (!ordered || ordered.length === 0) {
-      const heads = await this.heads(resource);
-      if (
-        heads.length === 0 &&
-        (await this.#store.heads(resource)).length > 0
-      ) {
+    let ordered = parents === undefined ? undefined : orderParents(parents);
+    if (!ordered?.length) {
+      const index = await this.#store.heads();
+      const heads = await this.#availableHeads(index);
+      if (heads.length === 0 && index.heads.length > 0) {
         throw new Error('Revision history is incomplete');
       }
       if (ordered && heads.length > 0) {
         throw new Error('Revision needs a parent');
       }
       if (heads.length > 1) throw new Error('Select a revision parent');
-      ordered ??= heads;
+      ordered = heads;
     }
     const snapshotBytes = jsonBytes(snapshot);
     if (snapshotBytes > this.#maxReconstructionBytes) {
@@ -4626,102 +4615,103 @@ class Revisions {
     }
     let previous;
     for (const id of ordered) {
-      previous = await this.get(resource, id);
-      if (previous === null) throw missingParent(id);
+      previous = await this.#store.get(id);
+      if (!previous) throw missingParent(id);
     }
-    if (ordered.length === 1 && !forceSnapshot) {
-      const base = await this.#reconstruct(resource, previous);
+    if (ordered.length === 1 && !(sync && previous.sync === false)) {
+      const base = await this.#reconstruct(previous, false);
       const changes = diffJson(base.data, snapshot);
-      const deltaBytes = jsonBytes(changes);
-      const accumulated = base.deltaBytes + deltaBytes;
+      const accumulated = base.deltaBytes + jsonBytes(changes);
       if (
         base.depth < this.#maxDepth &&
         accumulated <= this.#maxDeltaBytes &&
         accumulated < snapshotBytes &&
         base.snapshotBytes + accumulated <= this.#maxReconstructionBytes
       ) {
-        return this.#save(resource, ordered, meta, { changes });
+        return this.#save(ordered, meta, { changes });
       }
     }
-    return this.#save(resource, ordered, meta, { snapshot });
+    return this.#save(ordered, meta, { snapshot });
   }
 
-  async ingest(resource, revision, { allowMissing = false } = {}) {
-    if (!isRecordId(resource) || revision?.resource !== resource) {
-      throw new TypeError('Invalid revision resource');
-    }
-    const { id, parents, provenance } = revision;
-    const ordered = orderParents(parents);
-    if (
-      !isRevision(id) ||
-      ordered.includes(id) ||
-      !ordered.every((parent, i) => parent === parents[i]) ||
-      (provenance !== undefined && !isJson(provenance, 0)) ||
-      hasSnapshot(revision) === Object.hasOwn(revision, 'changes')
-    ) {
-      throw new TypeError('Invalid revision envelope');
-    }
-    const meta = canonicalize(provenance);
-    let body;
-    if (hasSnapshot(revision)) {
-      if (!isJson(revision.snapshot, 0)) {
-        throw new TypeError('Invalid snapshot');
-      }
-      body = { snapshot: canonicalize(revision.snapshot) };
-    } else {
-      if (ordered.length !== 1) throw new TypeError('A delta needs one parent');
-      validateChanges(revision.changes);
-      body = { changes: canonicalize(revision.changes) };
-    }
-    const expected = await revisionId(resource, ordered, meta, body);
-    if (expected !== id) {
-      throw new Error(`Invalid revision digest ${id}`);
-    }
-    if (
-      jsonBytes({ resource, id, parents: ordered, provenance: meta, ...body }) >
-      this.#maxRevisionBytes
-    ) {
-      throw new RangeError('Revision is too large');
-    }
-    const existing = await this.get(resource, id);
-    if (existing !== null) return existing;
+  async verify(revision) {
+    const { id, resource, parents, provenance, state } = revision;
+    const expected = await revisionId(
+      resource,
+      parents,
+      canonicalize(provenance),
+      canonicalize(state),
+    );
+    if (expected !== id) throw new Error(`Invalid revision digest ${id}`);
+    this.#checkSize(revision);
     try {
-      await this.#reconstruct(resource, { parents: ordered, ...body });
+      await this.#reconstruct(revision, false);
     } catch (error) {
-      if (!allowMissing || error.code !== 'ERR_REVISION_PARENT_MISSING') {
-        throw error;
-      }
+      if (error.code !== 'ERR_REVISION_PARENT_MISSING') throw error;
     }
-    return this.#save(resource, ordered, meta, body);
   }
 
-  async merge(resource, parents) {
-    const ordered =
-      parents === undefined
-        ? await this.heads(resource)
-        : orderParents(parents);
-    if (ordered.length !== 2) return null;
-    const graph = await this.#graph(resource);
-    const base = commonAncestor(graph, ordered);
+  async #mergeBase(heads) {
+    const [left, right] = heads;
+    if (
+      left.parents.length === 1 &&
+      right.parents.length === 1 &&
+      left.parents[0] === right.parents[0]
+    ) {
+      return this.#store.get(left.parents[0]);
+    }
+    const graph = new Map(heads.map(({ id, parents }) => [id, parents]));
+    const visited = new Set(graph.keys());
+    const pending = heads.flatMap(({ parents }) => parents);
+    for (const id of pending) {
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const revision = await this.#store.get(id);
+      if (!revision) continue;
+      graph.set(id, revision.parents);
+      for (const parent of revision.parents) pending.push(parent);
+    }
+    const base = commonAncestor(graph, [left.id, right.id]);
     if (base === null) return null;
-    const ancestor = await this.readAvailable(resource, base);
-    const left = await this.readAvailable(resource, ordered[0]);
-    const right = await this.readAvailable(resource, ordered[1]);
+    return heads.find(({ id }) => id === base) ?? this.#store.get(base);
+  }
+
+  async merge(parents) {
+    const ordered =
+      parents === undefined ? await this.heads() : orderParents(parents);
+    if (ordered.length !== 2) return null;
+    const heads = await Promise.all(ordered.map((id) => this.#store.get(id)));
+    if (heads.some((revision) => !revision)) return null;
+    const root = await this.#mergeBase(heads);
+    if (!root) return null;
+    const [ancestor, left, right] = await Promise.all([
+      this.read(root, false),
+      ...heads.map((head) => this.read(head, false)),
+    ]);
     if (ancestor === undefined || left === undefined || right === undefined) {
       return null;
     }
     const snapshot = mergeJson(ancestor, left, right);
     if (snapshot === CONFLICT) return null;
-    return this.append(resource, snapshot, { parents: ordered });
+    const state = { snapshot: canonicalize(snapshot) };
+    if (jsonBytes(state.snapshot) > this.#maxReconstructionBytes) {
+      throw reconstructionLimit();
+    }
+    return this.#save(ordered, undefined, state);
   }
 
-  async compact(resource, { retain = [] } = {}) {
-    const graph = await this.#graph(resource);
+  async compact({ retain = [] } = {}) {
+    const graph = await this.#graph();
     const ordered = topological(graph);
     const tips = graphHeads(graph);
-    for (const id of tips) {
-      const revision = await this.get(resource, id);
-      const available = await this.#available(resource, revision);
+    // A later snapshot can stand alone while an earlier merge still has
+    // unresolved parents. Compaction must preserve that merge and its branches.
+    const check = new Set(tips);
+    for (const [id, parents] of graph) {
+      if (parents.length > 1) check.add(id);
+    }
+    for (const id of check) {
+      const available = await this.#available(await this.#store.get(id));
       if (!available) return [];
     }
     const keep = new Set(retain);
@@ -4731,20 +4721,24 @@ class Revisions {
     // Keep descendants of explicitly retained revisions so archived history
     // continues to reach its original heads across snapshot boundaries.
     for (const id of ordered) {
-      if (graph.get(id).parents.some((parent) => keep.has(parent))) {
+      if (graph.get(id).some((parent) => keep.has(parent))) {
         keep.add(id);
       }
     }
     for (const id of tips) keep.add(id);
     for (const id of ordered.toReversed()) {
-      const { parents, snapshot } = graph.get(id);
       if (!keep.has(id)) continue;
-      if (!snapshot || parents.length > 1) {
-        for (const parent of parents) keep.add(parent);
+      const parents = graph.get(id);
+      if (parents.length === 0) continue;
+      if (parents.length === 1) {
+        const revision = await this.#store.get(id);
+        if (!revision) return [];
+        if (!needsRevisionParents(revision)) continue;
       }
+      for (const parent of parents) keep.add(parent);
     }
     const pruned = ordered.filter((id) => !keep.has(id));
-    await this.#store.prune(resource, pruned);
+    await this.#store.prune(pruned, graph);
     return pruned;
   }
 }
@@ -4752,29 +4746,6 @@ class Revisions {
 // revision-records.js
 
 const HEAD_STAMP = { time: 0, replica: 'globalstorage-heads' };
-const HEADER_PAGE = 100;
-
-const isDocument = (value) =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isVersionBody = (state) => {
-  if (!isRevisionBody(state)) return false;
-  if (Object.hasOwn(state, 'snapshot')) return isDocument(state.snapshot);
-  return state.changes.every(([path]) => path.length > 0);
-};
-
-const revisionBody = (revision) =>
-  Object.hasOwn(revision, 'snapshot')
-    ? { snapshot: revision.snapshot }
-    : { changes: revision.changes };
-
-const revisionEnvelope = ({ id, resource, parents, provenance, state }) => ({
-  id,
-  resource,
-  parents,
-  provenance,
-  ...revisionBody(state),
-});
 
 const graphOf = (record) => ({
   id: record.resource ?? record.id,
@@ -4804,7 +4775,7 @@ const versionRecord = async (revision, root) => {
     strategy: 'immutable',
     deleted: false,
     ...policyOf(root),
-    state: revisionBody(revision),
+    state: revision.state,
   };
   if (provenance !== undefined) record.provenance = provenance;
   record.revision = await recordRevision(record);
@@ -4815,65 +4786,49 @@ const versionRecord = async (revision, root) => {
 // authority for history and heads across partially committed batches.
 class RevisionRecords {
   #get;
-  #headers;
+  #all;
   #heads;
   #stage;
   #prune;
   #options;
 
-  constructor({ get, headers, heads, stage, prune, options }) {
+  constructor({ get, entries, heads, stage, prune, options }) {
     this.#get = get;
-    this.#headers = headers;
+    this.#all = entries;
     this.#heads = heads;
     this.#stage = stage;
     this.#prune = prune;
     this.#options = options;
   }
 
-  async *#records(entity, drafts, resource) {
-    let after = '';
-    for (;;) {
-      const page = await this.#headers(after, HEADER_PAGE, entity, resource);
-      for (const header of page) {
-        if (drafts?.has(header.id)) continue;
-        const record = await this.#get(header.id);
-        if (record?.resource !== undefined) yield record;
-      }
-      if (page.length < HEADER_PAGE) break;
-      after = page.at(-1).key;
-    }
-    for (const { record } of drafts?.values() ?? []) {
+  async *#entries(entity, resource, scope) {
+    for await (const header of this.#all(entity, resource)) {
       if (
-        record.resource !== undefined &&
-        (!entity || record.entity === entity)
+        header.resource !== undefined &&
+        (scope === undefined || header.scope === scope) &&
+        !header.deleted &&
+        !header.evicted
       ) {
-        yield record;
+        yield header;
       }
     }
   }
 
   #graph(root, drafts, put) {
-    const records = () => this.#records(root.entity, drafts, root.id);
-    const store = {
-      heads: () => this.#heads(root.id),
-      get: async (_resource, id) => {
-        const record = await this.#get(id, drafts);
-        if (!belongsTo(record, root)) return null;
-        return revisionEnvelope(record);
+    return new Revisions(
+      root.id,
+      {
+        heads: () => this.#heads(root.id),
+        get: async (id) => {
+          const record = await this.#get(id, drafts);
+          return belongsTo(record, root) ? record : null;
+        },
+        put,
+        entries: () => this.#entries(root.entity, root.id, root.scope),
+        prune: (ids, graph) => this.#prune(root.id, ids, graph),
       },
-      put: (_resource, revision) => put(revision),
-      async *entries() {
-        for await (const record of records()) {
-          if (belongsTo(record, root)) yield revisionEnvelope(record);
-        }
-      },
-      prune: async (resource, ids) => {
-        if (ids.length === 0) return;
-        if (!this.#prune) throw new Error('Revision pruning is unavailable');
-        await this.#prune(resource, ids);
-      },
-    };
-    return new Revisions(store, this.#options);
+      this.#options,
+    );
   }
 
   async #stageRoot(record, current, drafts) {
@@ -4883,8 +4838,7 @@ class RevisionRecords {
       !current ||
       root.revision !== current.revision ||
       root.sync !== current.sync ||
-      root.receiveOnly !== current.receiveOnly ||
-      JSON.stringify(root.provenance) !== JSON.stringify(current.provenance)
+      root.receiveOnly !== current.receiveOnly
     ) {
       await this.#stage(root, current, drafts);
     }
@@ -4893,9 +4847,11 @@ class RevisionRecords {
   #writing(root, drafts) {
     return this.#graph(root, drafts, async (revision) => {
       const previous = await this.#get(revision.id, drafts);
+      if (belongsTo(previous, root)) return previous;
       if (previous) throw new Error('Revision ID is already in use');
       const record = await versionRecord(revision, root);
       await this.#stage(record, previous, drafts);
+      return record;
     });
   }
 
@@ -4904,37 +4860,17 @@ class RevisionRecords {
       throw new Error('Record is not versioned');
     }
     const { fields, parents } = command;
-    if (!isDocument(fields) || !isJson(fields, 0)) {
-      throw new TypeError('Revision fields must be a JSON object');
-    }
-    const graph = this.#writing(record, drafts);
-    let selected = parents;
-    if (selected === undefined) {
-      selected = await graph.heads(record.id);
-      if (selected.length > 1) throw new Error('Select a revision parent');
-    }
     await this.#stageRoot(record, current, drafts);
-    let forceSnapshot = false;
-    if (record.sync && Array.isArray(selected) && selected.length === 1) {
-      const predecessor = await this.#get(selected[0], drafts);
-      forceSnapshot = predecessor?.sync === false;
-    }
-    return graph.append(record.id, fields, {
-      parents: selected,
-      provenance: record.provenance,
-      forceSnapshot,
-    });
+    return this.#writing(record, drafts).append(
+      fields,
+      parents,
+      record.provenance,
+      record.sync,
+    );
   }
 
   async receive(record, current, drafts) {
     const { resource, entity, scope } = record;
-    if (
-      record.deleted ||
-      record.id === resource ||
-      !isVersionBody(record.state)
-    ) {
-      throw new Error('Invalid history revision');
-    }
     let root = await this.#get(resource, drafts);
     if (root) {
       if (
@@ -4956,44 +4892,37 @@ class RevisionRecords {
       };
       await this.#stageRoot(root, null, drafts);
     }
-    const graph = this.#graph(root, drafts, async () => {
-      if (current) throw new Error('Revision ID is already in use');
-      await this.#stage(record, current, drafts);
-    });
-    return graph.ingest(resource, revisionEnvelope(record), {
-      allowMissing: true,
-    });
+    if (belongsTo(current, root) && current.revision === record.revision) {
+      return;
+    }
+    await this.#graph(root, drafts).verify(record);
+    if (current) throw new Error('Revision ID is already in use');
+    await this.#stage(record, current, drafts);
   }
 
-  async current(record, drafts) {
+  async current(record) {
     if (record?.strategy !== 'versioned' || record.deleted) return record;
-    const heads = await this.#graph(record, drafts).heads(record.id);
+    const heads = await this.#graph(record).heads();
     if (heads.length === 0) return null;
     const root = { ...record, state: assign({ heads }, HEAD_STAMP) };
     root.revision = await recordRevision(root);
     return root;
   }
 
-  async project(record, drafts) {
+  async project(record) {
     if (!record || record.evicted) return null;
     if (record.resource === undefined) {
-      const current = await this.current(record, drafts);
+      const current = await this.current(record);
       return current ? recordProjection(current) : null;
     }
-    const root = graphOf(record);
-    const data = await this.#graph(root, drafts).readAvailable(
-      root.id,
-      record.id,
-    );
-    if (data === undefined) return null;
-    const view = recordProjection({ ...record, state: {} });
-    return { ...view, data, historyComplete: true };
+    const data = await this.#graph(graphOf(record)).read(record);
+    return data === undefined ? null : recordProjection(record, data);
   }
 
   async *history(resource) {
     if (resource === undefined) {
-      for await (const record of this.#records()) {
-        const view = await this.project(record);
+      for await (const { id } of this.#entries()) {
+        const view = await this.project(await this.#get(id));
         if (view) yield view;
       }
       return;
@@ -5001,22 +4930,22 @@ class RevisionRecords {
     const root = await this.#get(resource);
     if (root?.strategy !== 'versioned') return;
     const graph = this.#graph(root);
-    for await (const { id } of graph.history(resource)) {
-      const view = await this.project(await this.#get(id));
-      if (view) yield view;
+    for await (const record of graph.history()) {
+      const data = await graph.read(record);
+      if (data !== undefined) yield recordProjection(record, data);
     }
   }
 
   async compact(resource, options) {
     const root = await this.#get(resource);
     if (root?.strategy !== 'versioned') return [];
-    return this.#graph(root).compact(resource, options);
+    return this.#graph(root).compact(options);
   }
 
   async merge(resource, parents, drafts) {
     const root = await this.#get(resource, drafts);
     if (root?.strategy !== 'versioned' || root.deleted) return null;
-    return this.#writing(root, drafts).merge(resource, parents);
+    return this.#writing(root, drafts).merge(parents);
   }
 }
 
@@ -5356,33 +5285,22 @@ class Replica extends Emitter {
     const {
       path,
       strategy = {},
-      validate = () => true,
+      validate,
       cacheSize = 64,
       recordBytes,
       recent,
       revisions,
       binary,
     } = options ?? {};
-    this.#files = new RecordFiles(path, recent, {
-      cacheSize,
-      recordBytes,
-      validate: async (record) => {
-        const revision = validState(record, isVersionBody)
-          ? await recordRevision(record)
-          : null;
-        if (revision !== record.revision) {
-          throw new Error(`Corrupt materialized record ${record.id}`);
-        }
-      },
-    });
+    this.#files = new RecordFiles(path, recent, { cacheSize, recordBytes });
     this.#revisions = new RevisionRecords({
       get: (id, drafts) =>
-        drafts ? this.#current(id, drafts) : this.#fetch(id),
-      headers: (...args) => this.#files.headers(...args),
+        drafts ? this.#current(id, drafts) : this.#files.get(id),
+      entries: (entity, resource) => this.#files.entries(entity, resource),
       heads: (resource) => this.#files.revisionHeads(resource),
       stage: (record, previous, drafts) =>
         this.#stage(record, previous, drafts),
-      prune: (resource, ids) => this.#files.prune(resource, ids),
+      prune: (...args) => this.#files.prune(...args),
       options: revisions,
     });
     this.revisions = Object.freeze({
@@ -5462,14 +5380,14 @@ class Replica extends Emitter {
 
   async state(id) {
     await this.open();
-    const record = await this.#revisions.current(await this.#fetch(id));
+    const record = await this.#revisions.current(await this.#files.get(id));
     return record ? structuredClone(record.state) : null;
   }
 
   async read(id, permissions) {
     await this.open();
     permissions?.signal.throwIfAborted();
-    const record = await this.#fetch(id);
+    const record = await this.#files.get(id);
     const view = await this.#revisions.project(record);
     if (view && permissions && !permissions.allows('read', view)) return null;
     return view;
@@ -5481,21 +5399,15 @@ class Replica extends Emitter {
     const { permissions } = options;
     permissions?.signal.throwIfAborted();
     const indexed = matches === readAll && !permissions;
-    let key = '';
-    for (;;) {
-      const headers = await this.#files.headers(key, 256, query.entity);
-      if (headers.length === 0) break;
-      for (const header of headers) {
-        if (!query.includes(header)) continue;
-        if (indexed && query.canSkipBody(header)) continue;
-        const record = await this.#fetch(header.id);
-        if (!record || record.evicted || !query.includes(record)) continue;
-        const view = await this.#revisions.project(record);
-        if (!view) continue;
-        if (permissions && !permissions.allows('read', view)) continue;
-        if (await matches(view)) query.add(view);
-      }
-      key = headers.at(-1).key;
+    for await (const header of this.#files.entries(query.entity)) {
+      if (!query.includes(header)) continue;
+      if (indexed && query.canSkipBody(header)) continue;
+      const record = await this.#files.get(header.id);
+      if (!record || record.evicted || !query.includes(record)) continue;
+      const view = await this.#revisions.project(record);
+      if (!view) continue;
+      if (permissions && !permissions.allows('read', view)) continue;
+      if (await matches(view)) query.add(view);
     }
     permissions?.signal.throwIfAborted();
     return query.result();
@@ -5531,7 +5443,7 @@ class Replica extends Emitter {
       if (merged === null) return null;
       const changes = await this.#commit(drafts, '', policy);
       const view = changes.find((record) => record.id === merged.id);
-      return view ?? this.#revisions.project(await this.#fetch(merged.id));
+      return view ?? this.#revisions.project(await this.#files.get(merged.id));
     });
   }
 
@@ -5549,8 +5461,8 @@ class Replica extends Emitter {
   }
 
   async #publishBinary(file, command, { signal, permissions } = {}) {
-    await this.open();
     const input = structuredClone(command);
+    await this.open();
     const allowed = (namespace) => {
       if (
         permissions &&
@@ -5631,7 +5543,7 @@ class Replica extends Emitter {
     const active = permissionSignal(permissions, signal);
     active.throwIfAborted();
     await this.open();
-    const record = await this.#fetch(id);
+    const record = await this.#files.get(id);
     if (sync && record) {
       const eligible =
         operation === 'write'
@@ -5657,35 +5569,30 @@ class Replica extends Emitter {
   }
 
   async *#binaryReferences() {
-    let cursor = '';
-    for (;;) {
-      const headers = await this.#files.headers(cursor, 256);
-      if (headers.length === 0) return;
-      for (const { id } of headers) {
-        const record = await this.#fetch(id);
-        if (!record || record.deleted || record.strategy === 'versioned') {
-          continue;
-        }
-        const view = await this.#revisions.project(record);
-        if (!view && record.resource !== undefined) {
-          yield null;
-          return;
-        }
-        const binary = view?.data?.binary;
-        if (binary) yield binaryKey(binary);
+    for await (const { id } of this.#files.entries()) {
+      const record = await this.#files.get(id);
+      if (!record || record.deleted || record.strategy === 'versioned') {
+        continue;
       }
-      cursor = headers.at(-1).key;
+      const view = await this.#revisions.project(record);
+      if (!view && record.resource !== undefined) {
+        yield null;
+        return;
+      }
+      const binary = view?.data?.binary;
+      if (binary) yield binaryKey(binary);
     }
   }
 
   #discardBinary(reference) {
     const { namespace, digest, size } = reference;
+    const target = { namespace, digest, size };
+    const key = binaryKey(target);
     return this.#run(async () => {
-      const key = binaryKey(reference);
       for await (const used of this.#binaryReferences()) {
         if (used === null || used === key) return false;
       }
-      return this.#binary.evict({ namespace, digest, size });
+      return this.#binary.evict(target);
     });
   }
 
@@ -5738,12 +5645,8 @@ class Replica extends Emitter {
     return pending;
   }
 
-  #fetch(id) {
-    return this.#files.get(id);
-  }
-
   async #current(id, drafts) {
-    return drafts.has(id) ? drafts.get(id).record : this.#fetch(id);
+    return drafts.has(id) ? drafts.get(id).record : this.#files.get(id);
   }
 
   #stamp() {
@@ -5767,7 +5670,7 @@ class Replica extends Emitter {
       throw new TypeError('Record identity does not match the schema');
     }
     if (expectedRevision !== undefined) {
-      const view = await this.#revisions.current(current, drafts);
+      const view = await this.#revisions.current(current);
       if (expectedRevision !== (view?.revision ?? null)) {
         throw new Error('Record revision changed');
       }
@@ -5869,12 +5772,12 @@ class Replica extends Emitter {
   }
 
   async #stage(record, previous, drafts) {
-    if (!validState(record, isVersionBody)) {
+    if (!validState(record)) {
       throw new TypeError('Invalid record state');
     }
-    const valid = await this.#validate(structuredClone(wireRecord(record)));
-    if (!valid) {
-      throw new TypeError('Record failed application validation');
+    if (this.#validate !== undefined) {
+      const valid = await this.#validate(structuredClone(wireRecord(record)));
+      if (!valid) throw new TypeError('Record failed application validation');
     }
     const time = record.strategy === 'mutable' ? latestTime(record.state) : 0;
     if (!Number.isSafeInteger(time)) {
@@ -5890,8 +5793,9 @@ class Replica extends Emitter {
 
   async #commit(drafts, origin, policy) {
     const results = new Map();
-    const committed = new Map();
-    const views = new Map();
+    const committed = new Set();
+    const released = [];
+    const views = [];
     try {
       for (const { record, previous } of drafts.values()) {
         if (
@@ -5903,40 +5807,47 @@ class Replica extends Emitter {
           results.set(record.id, previous);
           continue;
         }
-        const journal = await journalEntry(record, previous);
+        // Re-enabling a resource can release earlier immutable revisions.
+        const rescan =
+          record.strategy === 'versioned' &&
+          record.sync &&
+          previous?.sync === false;
+        const journal = rescan
+          ? undefined
+          : await journalEntry(record, previous);
         const written = await this.#files.commit(
           record,
+          previous,
           this.#clock,
           journal,
           policy,
         );
+        if (rescan) released.push(written.id);
         results.set(written.id, written);
-        committed.set(written.id, written);
+        committed.add(written.id);
         if (written.resource !== undefined) {
-          const owner = await this.#fetch(written.resource);
+          const owner = await this.#files.get(written.resource);
           if (owner) {
             results.set(owner.id, owner);
-            committed.set(owner.id, owner);
+            committed.add(owner.id);
           }
         }
       }
-      for (const [id, record] of results) {
-        views.set(id, await this.#revisions.project(record));
-      }
-      return [...views.values()].filter(Boolean);
     } finally {
       const changes = [];
-      for (const [id, record] of committed) {
-        const view = views.has(id)
-          ? views.get(id)
-          : await this.#revisions.project(record);
-        if (view) changes.push(view);
+      for (const [id, record] of results) {
+        const view = await this.#revisions.project(record);
+        if (!view) continue;
+        views.push(view);
+        if (committed.has(id)) changes.push(view);
       }
       if (changes.length > 0) {
         const event = { changes, position: this.position, origin };
+        if (released.length) event.released = released;
         report(this.emit('change', structuredClone(event)), this);
       }
     }
+    return views;
   }
 
   async exchange(cursor, { permissions, signal } = {}) {
@@ -5946,11 +5857,22 @@ class Replica extends Emitter {
     }
     const active = permissionSignal(permissions, signal);
     active.throwIfAborted();
+    let page;
+    for (let i = 0; i < 8; i++) {
+      page = await this.#exchangePage(cursor, permissions, active);
+      active.throwIfAborted();
+      if (page.records.length || !page.more) break;
+      cursor = page.cursor;
+    }
+    return page;
+  }
+
+  async #exchangePage(cursor, permissions, active) {
     const { mode = 'recent', key = '', position = 0 } = cursor ?? {};
     let { horizon = this.position } = cursor ?? {};
     if (
       (mode !== 'recent' && mode !== 'state') ||
-      !isSyncCursor(key) ||
+      (key !== '' && !isRevision(key)) ||
       !Number.isSafeInteger(position) ||
       position < 0 ||
       !Number.isSafeInteger(horizon) ||
@@ -5960,9 +5882,49 @@ class Replica extends Emitter {
       throw new TypeError('Invalid exchange cursor');
     }
 
-    if (mode === 'recent' && position > 0) {
-      const records = [];
-      let bytes = 2;
+    const records = [];
+    let bytes = 2;
+    const append = async (id, change) => {
+      const record = await this.#files.get(id);
+      const eligible = await this.#canExchange(record);
+      if (!eligible) return true;
+      active.throwIfAborted();
+      const { entity, scope, resource } = record;
+      // A historical payload is safe only under an identity-only grant.
+      // Content-selected records must carry the same state we authorized.
+      let wire = change;
+      if (
+        !wire ||
+        !permissions.allows('read', { id, entity, scope, resource }, true)
+      ) {
+        if (!permissions.allows('read', record, true)) return true;
+        if (
+          records.some(
+            (sent) => sent.id === id && sent.revision === record.revision,
+          )
+        ) {
+          return true;
+        }
+        wire = wireRecord(record);
+      }
+      const size = syncSize(wire) + 1;
+      if (bytes + size > SYNC_BYTES) {
+        if (!records.length) {
+          throw new RangeError('Encoded record exceeds sync page size');
+        }
+        return false;
+      }
+      bytes += size;
+      records.push(structuredClone(wire));
+      return true;
+    };
+
+    if (
+      mode === 'recent' &&
+      cursor &&
+      (position > 0 || cursor.mode === 'recent')
+    ) {
+      if (position === horizon) horizon = this.position;
       let at = position;
       const end = Math.min(position + SYNC_PAGE, horizon);
       while (at < end) {
@@ -5970,21 +5932,8 @@ class Replica extends Emitter {
         if (page === null) break;
         const [entry] = page;
         if (entry) {
-          const record = await this.#fetch(entry.id);
-          const encoded = record
-            ? await this.#outbound(record, permissions, active, entry)
-            : null;
-          if (encoded !== null) {
-            const size = syncSize(encoded) + 1;
-            if (bytes + size > SYNC_BYTES) {
-              if (bytes === 2) {
-                throw new RangeError('Encoded record exceeds sync page size');
-              }
-              break;
-            }
-            bytes += size;
-            records.push(encoded);
-          }
+          const fits = await append(entry.id, entry);
+          if (!fits) break;
         }
         at++;
       }
@@ -5999,26 +5948,13 @@ class Replica extends Emitter {
       mode === 'recent' ? '' : key,
       SYNC_PAGE,
     );
-    const records = [];
-    let bytes = 2;
     let last = key;
     let more = headers.length === SYNC_PAGE;
     for (const header of headers) {
-      const record = header.sync ? await this.#fetch(header.id) : null;
-      const encoded = record
-        ? await this.#outbound(record, permissions, active)
-        : null;
-      if (encoded !== null) {
-        const size = syncSize(encoded) + 1;
-        if (size + 2 > SYNC_BYTES) {
-          throw new RangeError('Encoded record exceeds sync page size');
-        }
-        if (bytes + size > SYNC_BYTES) {
-          more = true;
-          break;
-        }
-        records.push(encoded);
-        bytes += size;
+      const fits = header.sync ? await append(header.id) : true;
+      if (!fits) {
+        more = true;
+        break;
       }
       last = header.key;
     }
@@ -6030,26 +5966,31 @@ class Replica extends Emitter {
     return { records, cursor: next, more: more || end > horizon };
   }
 
-  async #outbound(record, permissions, signal, change) {
-    signal.throwIfAborted();
-    if (!permissions.allows('read', record, true)) return null;
-    const eligible = await this.#canExchange(record);
-    if (!eligible) return null;
-    signal.throwIfAborted();
-    return structuredClone(change ?? wireRecord(record));
-  }
-
   async #canExchange(record) {
     if (!record?.sync) return false;
     if (record.strategy === 'versioned') return record.deleted;
     if (record.resource === undefined) return true;
-    const owner = await this.#fetch(record.resource);
+    const owner = await this.#files.get(record.resource);
     return owner?.sync === true;
   }
 
-  async observable(changes, permissions) {
+  async observable(changes, permissions, released = []) {
     for (const { id } of changes) {
-      const record = await this.#fetch(id);
+      const record = await this.#files.get(id);
+      if (record?.sync && !record.deleted && released.includes(id)) {
+        // A policy-only change can release previously stored revisions.
+        for await (const header of this.#files.entries(record.entity, id)) {
+          if (!header.sync || header.evicted || header.deleted) continue;
+          const revision = await this.#files.get(header.id);
+          if (
+            revision?.sync &&
+            (!permissions || permissions.allows('read', revision, true))
+          ) {
+            return true;
+          }
+        }
+        continue;
+      }
       const eligible = await this.#canExchange(record);
       if (!eligible) continue;
       if (!permissions || permissions.allows('read', record, true)) return true;
@@ -6080,17 +6021,16 @@ class Replica extends Emitter {
       const drafts = new Map();
       for (const envelope of input) {
         active.throwIfAborted();
-        const decoded = envelope;
         if (
-          !validState(decoded, isVersionBody) ||
-          (decoded.delta !== undefined &&
-            (decoded.delta !== true ||
-              decoded.strategy !== 'mutable' ||
-              decoded.deleted))
+          !validState(envelope) ||
+          (envelope.delta !== undefined &&
+            (envelope.delta !== true ||
+              envelope.strategy !== 'mutable' ||
+              envelope.deleted))
         ) {
           throw new TypeError('Invalid incoming record');
         }
-        const record = wireRecord(decoded);
+        const record = wireRecord(envelope);
         if (
           record.strategy === 'mutable' &&
           latestTime(record.state) > Date.now() + MAX_FUTURE_CLOCK
@@ -6102,25 +6042,26 @@ class Replica extends Emitter {
           throw new Error('Invalid record revision');
         }
         const current = await this.#current(record.id, drafts);
-        const previous =
-          current && !current.evicted
-            ? structuredClone(wireRecord(current))
-            : null;
-        const candidate = decoded.delta
-          ? await Replica.#joinIncoming(
-              record,
-              current?.evicted ? null : current,
-            )
-          : record;
+        const previous = current?.evicted ? null : current;
+        const candidate =
+          record.strategy === 'mutable'
+            ? await Replica.#joinIncoming(record, previous)
+            : record;
         const operation = record.deleted ? 'delete' : 'write';
         if (
           !permissions.allows(operation, candidate, true) ||
+          (!envelope.delta &&
+            record !== candidate &&
+            !permissions.allows(operation, record, true)) ||
           (previous && !permissions.allows(operation, previous, true))
         ) {
           throw new Error('Incoming record was denied');
         }
         if (validate) {
-          const valid = await validate(structuredClone(candidate), previous);
+          const valid = await validate(
+            structuredClone(candidate),
+            previous ? structuredClone(wireRecord(previous)) : null,
+          );
           if (!valid) {
             throw new Error('Incoming record failed session validation');
           }
@@ -6137,20 +6078,18 @@ class Replica extends Emitter {
         if (mode !== strategy) {
           throw new Error('Incoming record strategy does not match schema');
         }
-        record.sync =
+        candidate.sync =
           current && !current.evicted ? current.sync : relay === true;
-        if (!record.sync) record.receiveOnly = true;
+        if (!candidate.sync) candidate.receiveOnly = true;
         if (resource !== undefined) {
-          await this.#revisions.receive(record, current, drafts);
+          await this.#revisions.receive(candidate, current, drafts);
           continue;
         }
         if (strategy === 'versioned' && !record.deleted) continue;
-        const next = decoded.delta
-          ? { ...candidate, sync: record.sync, receiveOnly: record.receiveOnly }
-          : await Replica.#joinIncoming(
-              record,
-              current?.evicted ? null : current,
-            );
+        const next =
+          strategy === 'mutable'
+            ? candidate
+            : await Replica.#joinIncoming(candidate, previous);
         if (next.revision === current?.revision) continue;
         await this.#stage(next, current, drafts);
       }
@@ -6159,7 +6098,7 @@ class Replica extends Emitter {
   }
 
   static async #joinIncoming(record, current) {
-    if (!current) return record;
+    if (!current || record.revision === current.revision) return record;
     if (record.strategy === 'immutable') {
       const content = await recordRevision({ ...record, deleted: false });
       const previous = await recordRevision({ ...current, deleted: false });
@@ -6186,7 +6125,6 @@ class Replica extends Emitter {
 const activeUplinks = new WeakMap();
 const MAX_SUBSCRIBERS = 512;
 const MAX_EXCHANGE = 32;
-const MAX_SCAN_PAGES = 8;
 const ACCESS_DENIED = 403;
 const SYNC_CONFLICT = 409;
 const MAX_CONFLICT_RETRIES = 3;
@@ -6208,10 +6146,13 @@ const checkSession = (signal) => {
 const syncToken = (value) =>
   typeof value === 'string' && value.length > 0 && value.length <= 128;
 
-const resumeExchange = (cursor) =>
-  cursor?.mode === 'recent' && cursor.position === cursor.horizon
-    ? { position: cursor.position }
-    : cursor;
+const sessionGrant = (link, resolve) => {
+  if (link.grant && !link.grant.signal.aborted) return link.grant;
+  link.granting ??= resolve().finally(() => {
+    link.granting = null;
+  });
+  return link.granting;
+};
 
 class SyncService {
   #replica;
@@ -6247,40 +6188,29 @@ class SyncService {
     this.#encryption = syncEncryption(encryption);
     this.#listener = (event) => this.#announce(event);
     replica.on('change', this.#listener);
+    const binary = (serve) => async (args, context) => {
+      const link = this.#link(context);
+      const grant = await this.#grant(link, context);
+      return serve(args, grant, link.client);
+    };
     this.api = {
       subscribe: (args, context) => this.#subscribe(context),
       pull: (args, context) => this.#pull(args, context),
       push: (args, context) => this.#push(args, context),
-      binaryManifest: async (args, context) => {
-        const grant = await this.#grant(this.#link(context), context);
-        return serveBinaryManifest(this.#replica, args, {
-          ...grant,
-          encryption: this.#encryption,
-        });
-      },
-      binaryChunk: async (args, context) => {
-        const link = this.#link(context);
-        const grant = await this.#grant(link, context);
-        return serveBinaryChunk(this.#replica, link.client, args, {
-          ...grant,
-          encryption: this.#encryption,
-        });
-      },
-      binaryUpload: async (args, context) => {
-        const link = this.#link(context);
-        const grant = await this.#grant(link, context);
-        const result = await serveBinaryUpload(this.#replica, args, grant);
+      binaryManifest: binary((args, grant) =>
+        serveBinaryManifest(replica, args, grant),
+      ),
+      binaryChunk: binary((args, grant, client) =>
+        serveBinaryChunk(replica, client, args, grant),
+      ),
+      binaryPut: binary((args, grant, client) =>
+        serveBinaryPut(replica, client, args, grant),
+      ),
+      binaryUpload: binary(async (args, grant) => {
+        const result = await serveBinaryUpload(replica, args, grant);
         if (result.complete) this.#announce({ changes: [{ id: args.record }] });
         return result;
-      },
-      binaryPut: async (args, context) => {
-        const link = this.#link(context);
-        const grant = await this.#grant(link, context);
-        return serveBinaryPut(this.#replica, link.client, args, {
-          ...grant,
-          encryption: this.#encryption,
-        });
-      },
+      }),
     };
   }
 
@@ -6321,19 +6251,12 @@ class SyncService {
   }
 
   #grant(link, context) {
-    if (link.grant?.signal.aborted) {
-      link.grant = null;
-      link.cursor = null;
-      link.token = '';
-    }
-    if (link.grant) return link.grant;
-    link.granting ??= this.#openGrant(link, context).finally(() => {
-      link.granting = null;
-    });
-    return link.granting;
+    return sessionGrant(link, () => this.#openGrant(link, context));
   }
 
   async #openGrant(link, context) {
+    link.cursor = null;
+    link.token = '';
     const lifecycle = link.abort.signal;
     const permissions = await this.#session(context, lifecycle);
     checkSession(lifecycle);
@@ -6346,7 +6269,12 @@ class SyncService {
     const validate = this.#validate
       ? (record, previous) => this.#validate(record, previous, context)
       : undefined;
-    const grant = { permissions, signal, validate };
+    const grant = {
+      permissions,
+      signal,
+      validate,
+      encryption: this.#encryption,
+    };
     link.grant = grant;
     return grant;
   }
@@ -6384,17 +6312,8 @@ class SyncService {
       const replica = await this.#replica.open();
       checkSession(signal);
       const same = args?.source === replica.id && args?.cursor === link.token;
-      const cursor = same ? resumeExchange(link.cursor) : null;
-      const options = { permissions, signal };
-      let page = await replica.exchange(cursor, options);
-      for (
-        let i = 1;
-        page.records.length === 0 && page.more && i < MAX_SCAN_PAGES;
-        i++
-      ) {
-        checkSession(signal);
-        page = await replica.exchange(page.cursor, options);
-      }
+      const cursor = same ? link.cursor : null;
+      const page = await replica.exchange(cursor, { permissions, signal });
       checkSession(signal);
       const token = generateUUID();
       const records = await sealSync(
@@ -6441,13 +6360,17 @@ class SyncService {
       if (!link.subscribed || !grant || grant.signal.aborted) {
         continue;
       }
-      this.#notify(link, grant, event.changes).catch(() => {});
+      this.#notify(link, grant, event).catch(() => {});
     }
   }
 
-  async #notify(link, grant, changes) {
+  async #notify(link, grant, { changes, released }) {
     const { permissions, signal } = grant;
-    const visible = await this.#replica.observable(changes, permissions);
+    const visible = await this.#replica.observable(
+      changes,
+      permissions,
+      released,
+    );
     if (!visible || signal.aborted) return;
     link.wakeup = grant;
     if (link.notifying) return;
@@ -6533,21 +6456,13 @@ const openUplinkGrant = async (link) => {
   return grant;
 };
 
-const uplinkGrant = (link) => {
-  if (link.grant && !link.grant.signal.aborted) return link.grant;
-  link.granting ??= openUplinkGrant(link).finally(() => {
-    link.granting = null;
-  });
-  return link.granting;
-};
-
 class Uplink extends Emitter {
   #replica;
   #metacom;
   #options;
   #connection = null;
   #lifetime = null;
-  #ready = Promise.withResolvers();
+  #waiting = new Set();
   #transfers = 0;
   #opening = () => this.#connected();
   #closing = () => this.#disconnected();
@@ -6556,13 +6471,17 @@ class Uplink extends Emitter {
     this.#requestPins();
   };
   #pinned = () => this.#requestPins();
-  #local = async ({ origin, changes }) => {
+  #local = async ({ origin, changes, released }) => {
     const link = this.#connection;
     if (!link || origin === this.#options.name) return;
     const grant = link.grant;
     const permissions = grant?.signal.aborted ? undefined : grant?.permissions;
     try {
-      const visible = await this.#replica.observable(changes, permissions);
+      const visible = await this.#replica.observable(
+        changes,
+        permissions,
+        released,
+      );
       if (visible && this.#connection === link) this.#request();
     } catch (error) {
       if (!grant?.signal.aborted && !link.abort.signal.aborted) throw error;
@@ -6644,7 +6563,7 @@ class Uplink extends Emitter {
       checkingPins: null,
       pinsRequested: true,
     };
-    this.#ready.resolve();
+    for (const ready of this.#waiting) ready();
     this.#request();
   }
 
@@ -6652,7 +6571,6 @@ class Uplink extends Emitter {
     const link = this.#connection;
     if (!link) return;
     this.#connection = null;
-    this.#ready = Promise.withResolvers();
     link.abort.abort();
     clearInterval(link.periodic);
     link.api?.off?.('changed', this.#changed);
@@ -6680,7 +6598,7 @@ class Uplink extends Emitter {
       link.requested = false;
       let grant;
       try {
-        grant = await uplinkGrant(link);
+        grant = await sessionGrant(link, () => openUplinkGrant(link));
         const api = await this.#load(link, grant.signal);
         await this.#pull(link, api, grant);
         await this.#push(link, api, grant);
@@ -6753,22 +6671,24 @@ class Uplink extends Emitter {
       encryption: link.options.encryption,
     }).finally(() => {
       link.checkingPins = null;
-      this.#runPins(link, api, grant);
+      this.#runPins(link, api, link.grant);
     });
     report(link.checkingPins, this);
   }
 
   async #waitForConnection(signal) {
     if (this.#connection) return this.#connection;
-    const aborted = Promise.withResolvers();
-    const cancel = () => aborted.reject(signal.reason);
+    signal.throwIfAborted();
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const cancel = () => reject(signal.reason);
+    this.#waiting.add(resolve);
     signal.addEventListener('abort', cancel, { once: true });
     try {
-      signal.throwIfAborted();
-      await Promise.race([this.#ready.promise, aborted.promise]);
+      await promise;
       signal.throwIfAborted();
       return this.#connection;
     } finally {
+      this.#waiting.delete(resolve);
       signal.removeEventListener('abort', cancel);
     }
   }
@@ -6792,7 +6712,7 @@ class Uplink extends Emitter {
         const link = await this.#waitForConnection(active);
         if (!link) continue;
         try {
-          const grant = await uplinkGrant(link);
+          const grant = await sessionGrant(link, () => openUplinkGrant(link));
           const api = await this.#load(link, grant.signal);
           return await run(
             this.#replica,
@@ -6854,7 +6774,7 @@ class Uplink extends Emitter {
 
   async #push(link, api, grant) {
     const { signal } = grant;
-    let cursor = resumeExchange(link.outbound);
+    let cursor = link.outbound;
     for (;;) {
       signal.throwIfAborted();
       const result = await this.#replica.exchange(cursor, grant);
@@ -6866,6 +6786,7 @@ class Uplink extends Emitter {
           ['push'],
           signal,
         );
+        signal.throwIfAborted();
         const answer = await api.push({ records });
         signal.throwIfAborted();
         if (answer?.accepted !== true) {

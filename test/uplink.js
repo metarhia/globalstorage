@@ -351,6 +351,35 @@ test('SyncService: scoped wakeups and explicit close', async (t) => {
   assert.deepEqual(other.events, []);
 });
 
+test('Releasing version history wakes its authorized subscriber', async (t) => {
+  const allowed = new Subscriber();
+  const denied = new Subscriber();
+  const session = ({ client }) =>
+    client === allowed ? permissions : new Permissions();
+  const { replica, service } = await createServer(t, session, {
+    strategy: { article: 'versioned' },
+  });
+  const root = { id: 'book', entity: 'article' };
+  const [revision] = (
+    await replica.mutate([
+      { ...root, op: 'revise', fields: { title: 'Book' }, sync: true },
+    ])
+  ).filter((view) => view.resource);
+  await replica.mutate([{ ...root, op: 'policy', sync: false }]);
+  await service.api.subscribe({}, { client: allowed });
+  await service.api.subscribe({}, { client: denied });
+  const before = await service.api.pull({}, { client: allowed });
+  assert.deepEqual(before.records, []);
+  await replica.mutate([{ ...root, op: 'policy', sync: true }]);
+  await until(() => allowed.events.length === 1);
+  assert.deepEqual(denied.events, []);
+  const after = await service.api.pull(before, { client: allowed });
+  assert.deepEqual(
+    after.records.map(({ id }) => id),
+    [revision.id],
+  );
+});
+
 test('SyncService: hidden changes preserve visible wakeups', async (t) => {
   const client = new Subscriber();
   const permissions = new Permissions([
