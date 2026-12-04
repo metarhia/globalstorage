@@ -1,23 +1,30 @@
 'use strict';
 
-const chain = require('./lib/chain.js');
+const {
+  downloadBinary,
+  receiveBinaryChunk,
+  sendBinaryStream,
+} = require('./lib/binary-sync.js');
 const crypto = require('./lib/crypto-node.js');
-const keys = require('./lib/keys.js');
 const crdt = require('./lib/crdt.js');
-const contract = require('./lib/contract.js');
+const { openBytes, sealBytes } = require('./lib/encryption.js');
+const permissions = require('./lib/permissions.js');
 const replica = require('./lib/replica.js');
-const storage = require('./lib/storage.js');
+const { canonicalize } = require('./lib/record-state.js');
+const sha256 = require('./lib/sha256-node.js');
 const sync = require('./lib/sync.js');
-const { emitError } = require('./lib/utils.js');
 
 module.exports = {
-  ...chain,
-  ...contract,
+  downloadBinary,
+  receiveBinaryChunk,
+  sendBinaryStream,
   ...crdt,
   ...crypto,
-  ...keys,
+  canonicalize,
+  openBytes,
+  sealBytes,
+  ...permissions,
   ...replica,
-  ...storage,
+  ...sha256,
   ...sync,
-  emitError,
 };

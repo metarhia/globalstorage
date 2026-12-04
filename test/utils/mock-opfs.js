@@ -8,10 +8,7 @@ class MockFileHandle {
   }
 
   async getFile() {
-    const content = this.#entry.content;
-    return {
-      text: async () => content,
-    };
+    return new Blob([this.#entry.content]);
   }
 
   async createWritable() {
@@ -26,6 +23,7 @@ class MockFileHandle {
       close: async () => {
         entry.content = chunks.join('');
       },
+      abort: async () => {},
     };
   }
 }
