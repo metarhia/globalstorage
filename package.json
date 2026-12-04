@@ -44,8 +44,6 @@
     "node": ">=22"
   },
   "dependencies": {
-    "metacom": "^3.2.6",
-    "metaschema": "^2.2.2",
     "metautil": "^5.5.2"
   },
   "devDependencies": {
@@ -55,8 +53,7 @@
     "metarhia-build": "^0.0.3",
     "metaskills": "^1.0.6",
     "prettier": "^3.10.1",
-    "typescript": "^7.0.2",
-    "xxii-schema": "^0.0.1"
+    "typescript": "^7.0.2"
   },
   "overrides": {
     "minimatch": "^11.0.1"

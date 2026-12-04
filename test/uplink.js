@@ -14,19 +14,20 @@ const {
   values,
   scope,
   exported,
+  permissions,
 } = require('./utils/records.js');
 
 const allow = () => true;
 const serverAccess = ({ client }) =>
   client && {
     version: 'default',
-    outbound: { authorize: allow },
-    inbound: { authorize: () => ({ accept: true, sync: true }) },
+    outbound: { permissions, authorize: allow },
+    inbound: { permissions, authorize: () => ({ accept: true, sync: true }) },
   };
 const localAccess = () => ({
   version: 'local',
-  outbound: { authorize: allow },
-  inbound: { authorize: () => ({ accept: true, sync: false }) },
+  outbound: { permissions, authorize: allow },
+  inbound: { permissions, authorize: () => ({ accept: true, sync: false }) },
 });
 
 const createServer = async (t, access = serverAccess, options) => {
@@ -109,7 +110,7 @@ test('Uplink: a pending flush follows the current selection', async (t) => {
     return {
       ...serverAccess({ client }),
       version,
-      outbound: { authorize: ({ id }) => id === version },
+      outbound: { permissions, authorize: ({ id }) => id === version },
     };
   });
   await message(server.replica, 'old', 'former selection');
@@ -143,8 +144,9 @@ test('Uplink: a pending flush follows the current selection', async (t) => {
       const { signal } = controller;
       return {
         version,
-        outbound: { signal, authorize: () => false },
+        outbound: { permissions, signal, authorize: () => false },
         inbound: {
+          permissions,
           signal,
           authorize: ({ id }) => ({ accept: id === version, sync: false }),
         },
@@ -265,7 +267,7 @@ test('Uplink: restart uses a new authorized cursor', async (t) => {
   const second = await connect(t, server, { replica: restored });
   assert.deepEqual(calls(second.connection, 'pull')[0].args, {});
   assert.deepEqual(pushIds(second.connection), []);
-  assert.equal(restored.position, 2);
+  assert.equal(restored.position, 3);
   assert.deepEqual(await values(restored), await values(server.replica));
 });
 
@@ -302,7 +304,10 @@ test('SyncService: scoped wakeups and explicit close', async (t) => {
     const allowed = target === client;
     return {
       version: 'filter',
-      outbound: { authorize: ({ scope }) => allowed && scope === 'allowed' },
+      outbound: {
+        permissions,
+        authorize: ({ scope }) => allowed && scope === 'allowed',
+      },
     };
   };
   const { service, replica } = await createServer(t, access);
@@ -336,7 +341,10 @@ test('SyncService: new selections reconcile tombstones', async (t) => {
     const selected = client === a.client ? aPolicy : bPolicy;
     return {
       version: selected.version,
-      outbound: { authorize: ({ scope }) => scope === selected.scope },
+      outbound: {
+        permissions,
+        authorize: ({ scope }) => scope === selected.scope,
+      },
     };
   };
   const { replica, service } = await createServer(t, access);
@@ -384,12 +392,14 @@ test('SyncService: stale grants deny reads and writes', async (t) => {
   const access = () => ({
     version,
     outbound: {
+      permissions,
       async authorize() {
         await pause();
         return true;
       },
     },
     inbound: {
+      permissions,
       async authorize() {
         await pause();
         return { accept: true, sync: false };
@@ -424,8 +434,9 @@ test('SyncService: atomic inbound validation and local policy', async (t) => {
   const access = ({ client }) =>
     client === accepted && {
       version: 'inbound',
-      outbound: { authorize: allow },
+      outbound: { permissions, authorize: allow },
       inbound: {
+        permissions,
         authorize: ({ scope }) => ({
           accept: scope === 'allowed',
           sync: false,

@@ -8,28 +8,6 @@ export type JSONSafe =
   | { readonly [key: string]: JSONSafe }
   | readonly JSONSafe[];
 
-export interface KeyPair {
-  readonly publicKey: string;
-  readonly privateKey: string;
-}
-
-export function generateKeys(): Promise<KeyPair>;
-export function encrypt(data: unknown, publicKey: string): string;
-export function decrypt(data: string, privateKey: string): unknown;
-export function loadKeys(basePath: string): Promise<KeyPair>;
-
-export interface KeyFiles {
-  read(dir: string, filename: string): Promise<string | null>;
-  write(dir: string, filename: string, content: string): Promise<void>;
-}
-
-export function memoizeLast<T>(fn: (pem: string) => T): (pem: string) => T;
-export function loadKeyPair(
-  files: KeyFiles,
-  generateKeys: () => Promise<KeyPair>,
-  basePath: string,
-): Promise<KeyPair>;
-
 export type CrdtDelta = Record<string, unknown>;
 
 export interface CrdtStamp {
@@ -94,7 +72,8 @@ export interface RecordView extends RecordIdentity {
 }
 
 export interface RecordState extends RecordIdentity {
-  readonly state: CrdtState;
+  readonly state: Record<string, unknown>;
+  readonly delta?: true;
   readonly resource?: string;
   readonly parents?: readonly string[];
   readonly provenance?: JSONSafe;
@@ -125,6 +104,10 @@ export interface BinaryTransfer {
   id: string;
   namespace: string;
   manifest?: BinaryManifest | null;
+  size?: number;
+  chunkSize?: number;
+  digest?: string;
+  signal?: AbortSignal;
 }
 
 export interface BinaryProgress {
@@ -133,6 +116,7 @@ export interface BinaryProgress {
   readonly size: number;
   readonly manifest: BinaryManifest | null;
   readonly received: readonly number[];
+  readonly ranges: readonly (readonly [number, number])[];
   readonly sealed: boolean;
 }
 
@@ -141,6 +125,178 @@ export interface BinaryRange {
   length?: number;
   signal?: AbortSignal;
 }
+
+export interface SealedBinary {
+  readonly reference: BinaryReference;
+  read(range?: BinaryRange): AsyncIterableIterator<Uint8Array>;
+  manifest(): Promise<BinaryManifest>;
+  close(): Promise<void>;
+}
+
+export interface OpenBinary {
+  readonly id: string;
+  progress(): Promise<BinaryProgress>;
+  read(range?: BinaryRange): AsyncIterableIterator<Uint8Array>;
+  write(
+    bytes: Uint8Array,
+    offset?: number,
+    options?: { signal?: AbortSignal; overwrite?: boolean },
+  ): Promise<number>;
+  seal(options?: {
+    signal?: AbortSignal;
+  }): Promise<BinaryReference & { manifest: BinaryManifest }>;
+  complete(): Promise<void>;
+  abort(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface BinaryStorage {
+  open(options: BinaryTransfer): Promise<OpenBinary>;
+  open(options: {
+    id: string;
+    signal?: AbortSignal;
+  }): Promise<OpenBinary | null>;
+  open(options: {
+    reference: BinaryReference;
+    signal?: AbortSignal;
+  }): Promise<SealedBinary>;
+  open(options: {
+    record: string;
+    signal?: AbortSignal;
+    permissions?: Permissions;
+    authorize?: (record: RecordView) => MaybePromise<boolean>;
+  }): Promise<SealedBinary>;
+  publish(
+    file: OpenBinary,
+    command: MutationOptions & {
+      id: string;
+      entity: string;
+      fields?: Record<string, JSONSafe>;
+      parents?: readonly string[];
+    },
+    options?: {
+      signal?: AbortSignal;
+      permissions?: Permissions;
+      confirm?(): MaybePromise<void>;
+    },
+  ): Promise<RecordView>;
+  link(
+    source: string,
+    command: MutationOptions & {
+      id: string;
+      entity: string;
+      fields?: Record<string, JSONSafe>;
+    },
+    authorize: (record: RecordView) => MaybePromise<boolean>,
+  ): Promise<RecordView>;
+  pin(reference: BinaryReference, pinned?: boolean): Promise<boolean>;
+  evict(
+    reference: BinaryReference,
+    options: { remote: boolean },
+  ): Promise<boolean>;
+  discard(reference: BinaryReference): Promise<boolean>;
+  gc(): Promise<number>;
+}
+
+export interface BinaryStreamWriter {
+  write(bytes: Uint8Array): boolean;
+  drain(): Promise<void>;
+  end(): MaybePromise<void>;
+  terminate(): MaybePromise<void>;
+}
+
+export function sendBinaryStream(
+  stream: BinaryStreamWriter,
+  source: AsyncIterable<Uint8Array>,
+  options?: {
+    length?: number;
+    signal?: AbortSignal;
+    check?(sent: number): MaybePromise<void>;
+    finish?(): MaybePromise<void>;
+  },
+): Promise<void>;
+
+export function receiveBinaryChunk(
+  client: {
+    createReadable(): AsyncIterable<Uint8Array> & {
+      id: string;
+      terminate(): Promise<void>;
+    };
+  },
+  request: (stream: string) => Promise<{ id: string; size: number }>,
+  length: number,
+  options?: { signal?: AbortSignal },
+): Promise<Uint8Array>;
+
+export function downloadBinary(
+  file: OpenBinary,
+  source: (
+    index: number,
+    length: number,
+    signal: AbortSignal,
+  ) => Promise<Uint8Array>,
+  options?: {
+    signal?: AbortSignal;
+    concurrency?: number;
+    progress?(received: number, total: number): void;
+  },
+): Promise<void>;
+
+export type PermissionOperation = 'read' | 'write' | 'delete' | 'sync';
+
+export interface PermissionRule {
+  operations: readonly PermissionOperation[];
+  scopes?: readonly string[];
+  namespaces?: readonly string[];
+  entities?: readonly string[];
+  ids?: readonly string[];
+}
+
+export class Permissions {
+  constructor(rules?: readonly PermissionRule[], signal?: AbortSignal);
+  readonly signal: AbortSignal;
+  allows(
+    operation: PermissionOperation,
+    target: {
+      scope?: string;
+      namespace?: string;
+      id?: string;
+      entity?: string;
+      resource?: string;
+    },
+    sync?: boolean,
+  ): boolean;
+  revoke(): void;
+}
+
+export function sealBytes(
+  key: CryptoKey,
+  nonce: Uint8Array,
+  bytes: Uint8Array,
+  metadata: Uint8Array,
+): Promise<Uint8Array>;
+export function openBytes(
+  key: CryptoKey,
+  nonce: Uint8Array,
+  bytes: Uint8Array,
+  metadata: Uint8Array,
+): Promise<Uint8Array>;
+
+export interface EncryptedChunk {
+  nonce: Uint8Array;
+  bytes: Uint8Array;
+}
+
+export function encryptChunk(
+  key: CryptoKey,
+  bytes: Uint8Array,
+  metadata: Uint8Array,
+): Promise<EncryptedChunk>;
+export function decryptChunk(
+  key: CryptoKey,
+  chunk: EncryptedChunk,
+  metadata: Uint8Array,
+): Promise<Uint8Array>;
 
 type MutationChange =
   | { op: 'assign'; fields: Record<string, JSONSafe> }
@@ -167,36 +323,31 @@ export interface RecordFilter {
   value: string | number | boolean | null;
 }
 
-export interface RecordCursor {
-  readonly id: string;
-  readonly missing: boolean;
-  readonly sort: string | number | boolean | null;
-}
-
 export interface QueryOptions {
   entity?: string;
   scope?: string;
   includeDeleted?: boolean;
   filters?: readonly RecordFilter[];
   sort?: { field: string; order: 'asc' | 'desc' };
-  cursor?: RecordCursor | null;
+  offset?: number;
   limit?: number;
 }
 
 type MaybePromise<T> = T | Promise<T>;
 
 export interface OutboundPolicy {
-  authorize(record: RecordState): MaybePromise<boolean>;
-  encode?(record: RecordState): MaybePromise<unknown>;
+  permissions: Permissions;
+  authorize?(record: RecordState): MaybePromise<boolean>;
   signal?: AbortSignal;
 }
 
 export interface InboundPolicy {
-  authorize(
+  permissions: Permissions;
+  authorize?(
     record: RecordState,
     previous: RecordState | null,
   ): MaybePromise<{ accept: boolean; sync?: boolean }>;
-  decode?(record: unknown): MaybePromise<unknown>;
+  relay?: boolean;
   confirm?(): MaybePromise<void>;
   origin?: string;
   signal?: AbortSignal;
@@ -211,10 +362,17 @@ export interface ExchangeCursor {
 
 export interface ReplicaOptions {
   path: string;
-  loading?: 'lazy' | 'eager';
   cacheSize?: number;
+  recordBytes?: number;
+  binary?: { maxFileSize?: number; chunkSize?: number };
   recent?: { segments?: number; segmentBytes?: number; ageMs?: number };
-  strategy?: (entity: string) => RecordStrategy;
+  revisions?: {
+    maxDepth?: number;
+    maxDeltaBytes?: number;
+    maxReconstructionBytes?: number;
+    maxRevisionBytes?: number;
+  };
+  strategy?: Record<string, RecordStrategy>;
   validate?: (record: RecordState) => MaybePromise<boolean>;
 }
 
@@ -223,17 +381,32 @@ export class Replica extends Emitter {
   readonly id: string;
   readonly position: number;
   readonly clock: number;
+  readonly binary: BinaryStorage;
+  readonly revisions: {
+    history(resource: string): AsyncIterableIterator<RecordView>;
+    merge(
+      resource: string,
+      parents?: readonly string[],
+      policy?: {
+        signal?: AbortSignal;
+        confirm?: () => MaybePromise<boolean | void>;
+      },
+    ): Promise<RecordView | null>;
+    compact(
+      resource: string,
+      options?: { retain?: readonly string[] },
+    ): Promise<string[]>;
+  };
 
   open(): Promise<Replica>;
-  save(): Promise<void>;
   close(): Promise<void>;
   get(id: string): Promise<RecordView['data']>;
-  state(id: string): Promise<CrdtState | null>;
+  state(id: string): Promise<RecordState['state'] | null>;
   read(id: string): Promise<RecordView | null>;
   query(
     options?: QueryOptions,
     authorize?: (record: RecordView) => MaybePromise<boolean>,
-  ): Promise<{ records: RecordView[]; cursor: RecordCursor | null }>;
+  ): Promise<{ records: RecordView[]; nextOffset: number | null }>;
   assign(
     entity: string,
     id: string,
@@ -254,65 +427,6 @@ export class Replica extends Emitter {
       confirm?: () => boolean | void | Promise<boolean | void>;
     },
   ): Promise<RecordView[]>;
-  beginBinary(options: BinaryTransfer): Promise<BinaryProgress>;
-  appendBinary(
-    transfer: string,
-    bytes: Uint8Array,
-    options?: { offset?: number },
-  ): Promise<number>;
-  writeBinaryChunk(
-    transfer: string,
-    index: number,
-    bytes: Uint8Array,
-  ): Promise<BinaryProgress>;
-  patchBinary(
-    transfer: string,
-    offset: number,
-    bytes: Uint8Array,
-    options?: { signal?: AbortSignal },
-  ): Promise<number>;
-  resumeBinary(
-    transfer: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<BinaryProgress | null>;
-  abortBinary(transfer: string): Promise<void>;
-  sealBinary(
-    transfer: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<BinaryReference & { manifest: BinaryManifest }>;
-  readPendingBinary(
-    transfer: string,
-    options?: BinaryRange,
-  ): AsyncIterable<Uint8Array>;
-  publishBinary(
-    transfer: string,
-    command: MutationOptions & {
-      id: string;
-      entity: string;
-      fields?: Record<string, JSONSafe>;
-      parents?: readonly string[];
-    },
-    options?: { signal?: AbortSignal; confirm?(): MaybePromise<void> },
-  ): Promise<RecordView>;
-  readBinary(
-    id: string,
-    options: BinaryRange | undefined,
-    authorize: (record: RecordView) => MaybePromise<boolean>,
-  ): AsyncIterable<Uint8Array>;
-  linkBinary(
-    source: string,
-    command: MutationOptions & {
-      id: string;
-      entity: string;
-      fields?: Record<string, JSONSafe>;
-    },
-    authorize: (record: RecordView) => MaybePromise<boolean>,
-  ): Promise<RecordView>;
-  binaryManifest(
-    id: string,
-    authorize: (record: RecordView) => MaybePromise<boolean>,
-  ): Promise<BinaryManifest>;
-  evictUnreferencedBinary(reference: BinaryReference): Promise<boolean>;
   exchange(
     cursor: ExchangeCursor | null,
     policy: OutboundPolicy,
@@ -339,81 +453,12 @@ export class Replica extends Emitter {
   on(event: string, listener: (...args: any[]) => void): void;
 }
 
-export interface Block<T = unknown> {
-  prev: string;
-  timestamp: number;
-  data: T;
-}
-
 export function calculateHash(data: JSONSafe): string;
-
-export interface Blockchain {
-  readonly path: string;
-  tailHash: string;
-
-  writeChain(): Promise<void>;
-  addBlock(data: unknown): Promise<string>;
-  writeBlock(block: Block): Promise<string>;
-  readBlock(hash: string): Promise<Block>;
-  validate(options?: { last?: number; from?: string }): Promise<boolean>;
+export interface IncrementalHash {
+  update(input: string | Uint8Array): this;
+  digest(encoding: 'hex'): string;
 }
-
-export interface BlockchainConstructor {
-  readonly prototype: Blockchain;
-  new (basePath: string): Promise<Blockchain>;
-}
-
-export const Blockchain: BlockchainConstructor;
-
-export interface ContractContext {
-  storage: Storage;
-  chain?: Blockchain;
-}
-
-export type ContractExecuteArgs = { id: string } & Record<string, unknown>;
-
-export type ContractProcedure = (
-  reader: DataReader,
-  args: ContractExecuteArgs,
-) => unknown | Promise<unknown>;
-
-export class DataReader {
-  constructor(storage: Storage);
-  get(id: string): Promise<unknown>;
-}
-
-export class SmartContract {
-  constructor(name: string, proc: ContractProcedure, context: ContractContext);
-  readonly name: string;
-
-  execute(args: ContractExecuteArgs): Promise<unknown>;
-
-  static save(
-    name: string,
-    chain: Blockchain,
-    proc: ContractProcedure,
-  ): Promise<string>;
-  static load(hash: string, context: ContractContext): Promise<SmartContract>;
-}
-
-export type SchemaEntity = { readonly [fieldName: string]: unknown };
-export type SchemaEntities =
-  { readonly [entityName: string]: SchemaEntity } | Map<string, SchemaEntity>;
-
-export interface Schema {
-  entities?: SchemaEntities;
-  readonly [key: string]: unknown;
-}
-
-export interface StorageOptions {
-  path?: string;
-  name?: string;
-  schema?: Schema;
-}
-
-export interface StorageDataOptions {
-  encrypted?: boolean;
-}
+export function createHash(algorithm: 'sha256'): IncrementalHash;
 
 export interface PullReply {
   readonly source: string;
@@ -507,71 +552,3 @@ export class Uplink extends Emitter {
   on(event: 'error', listener: (error: Error) => void): void;
   on(event: string, listener: (...args: any[]) => void): void;
 }
-
-export interface Storage {
-  readonly schema: Schema | null;
-  readonly chain: Blockchain;
-
-  saveData(
-    id: string,
-    data: unknown,
-    options?: StorageDataOptions,
-  ): Promise<void>;
-  loadData(id: string): Promise<unknown | null>;
-  validate(options?: { last?: number; from?: string }): Promise<boolean>;
-  insert(data: unknown): Promise<string>;
-  has(id: string): Promise<boolean>;
-  get(id: string): Promise<unknown>;
-  set(id: string, data: unknown): Promise<void>;
-  delete(id: string): Promise<void>;
-  update(id: string, delta: unknown): Promise<void>;
-  swap(id: string, changes: unknown, prev: unknown): Promise<boolean>;
-  record(id: string): Promise<Storage.StorageRecord>;
-  hasRecord(id: string): boolean;
-  referenceFields(type: string): string[];
-}
-
-export interface RecordUpdate {
-  data: unknown;
-  delta: Record<string, unknown>;
-}
-
-export interface GsRecord {
-  readonly id: string;
-  on(event: 'update', listener: (event: RecordUpdate) => void): void;
-  data(): Promise<unknown>;
-  delta(): Record<string, unknown>;
-  save(): Promise<void>;
-  delete(): Promise<void>;
-}
-
-declare class GsCollection {
-  constructor(storage: Storage, name: string);
-  readonly name: string;
-  insert(data: unknown): Promise<GsRecord>;
-  get(id: string): Promise<unknown | null>;
-  delete(id: string): Promise<void>;
-  update(id: string, delta: unknown): Promise<void>;
-  record(id: string): Promise<GsRecord>;
-}
-
-declare const GsRecordCtor: {
-  readonly prototype: GsRecord;
-  new (id: string, storage: Storage): Promise<GsRecord>;
-};
-
-export interface StorageConstructor {
-  readonly prototype: Storage;
-  new (options?: StorageOptions): Promise<Storage>;
-  Collection: typeof GsCollection;
-  Record: typeof GsRecordCtor;
-}
-
-export const Storage: StorageConstructor;
-
-export namespace Storage {
-  export type StorageRecord = GsRecord;
-  export type StorageCollection = GsCollection;
-}
-
-export function open(options?: StorageOptions): Promise<Storage>;

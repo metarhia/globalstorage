@@ -16,6 +16,8 @@ const {
   like,
   values,
   inbound,
+  outbound,
+  permissions,
   exported,
 } = require('./utils/records.js');
 
@@ -124,13 +126,17 @@ test('Replica: invalid and denied batches are atomic', async (t) => {
   );
   await assert.rejects(target.receive([badRevision], inbound), /revision/i);
   await assert.rejects(
-    target.receive([wire], { authorize: () => ({ accept: false }) }),
+    target.receive([wire], {
+      permissions,
+      authorize: () => ({ accept: false }),
+    }),
     /denied/,
   );
   await assert.rejects(target.assign('user', 'ada', {}), /validation/i);
   assert.equal(target.position, 0);
   assert.deepEqual(await values(target), {});
   await target.receive([{ ...wire, sync: true }], {
+    permissions,
     authorize: () => ({ accept: true, sync: false }),
   });
   assert.deepEqual(await exported(target), []);
@@ -162,15 +168,12 @@ test('Replica: sharded state, index repair and writer lock', async (t) => {
   await fs.writeFile(path.join(dir, 'indexes', `${shard}.json`), '{}');
   const lazy = await openReplica(t, { path: dir, cacheSize: 0 });
   assert.equal(lazy.id, id);
-  assert.equal(lazy.position, 1);
+  assert.equal(lazy.position, 3);
   assert.deepEqual(await values(lazy), expected);
   const rebuilt = JSON.parse(
     await fs.readFile(path.join(dir, 'indexes', `${shard}.json`), 'utf8'),
   );
   assert.ok(rebuilt.some(({ id }) => id === 'm1'));
-  await lazy.close();
-  const eager = await openReplica(t, { path: dir, loading: 'eager' });
-  assert.deepEqual(await values(eager), expected);
 });
 
 test('Replica: pre-open commands await initialization', async (t) => {
@@ -212,7 +215,7 @@ test('Replica: deterministic paging and predicate scans', async (t) => {
   const first = await replica.query(options);
   assert.deepEqual(ids(first), ['m1', 'm2']);
   assert.deepEqual(
-    ids(await replica.query({ ...options, cursor: first.cursor })),
+    ids(await replica.query({ ...options, offset: first.nextOffset })),
     ['m3', 'm4'],
   );
   const sorted = await replica.query({
@@ -227,7 +230,7 @@ test('Replica: deterministic paging and predicate scans', async (t) => {
     observed.add(id);
     return false;
   });
-  assert.deepEqual(empty, { records: [], cursor: null });
+  assert.deepEqual(empty, { records: [], nextOffset: null });
   assert.deepEqual([...observed].sort(), ['m1', 'm2', 'm3', 'm4', 'm5', 'm6']);
   await assert.rejects(
     replica.assign('message', 'c1', {}),
@@ -235,114 +238,87 @@ test('Replica: deterministic paging and predicate scans', async (t) => {
   );
 });
 
-test('Replica: uncommitted staging is discarded after restart', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await openReplica(t, { path: dir });
-  await message(replica, 'm1', 'old');
-  const commands = [
-    {
-      op: 'assign',
-      entity: 'message',
-      id: 'm1',
-      fields: { content: 'new' },
-      scope,
-    },
-    {
-      op: 'assign',
-      entity: 'message',
-      id: 'm2',
-      fields: { content: 'new' },
-      scope,
-    },
-  ];
+test('Replica: earlier batch commands survive a later failure', async (t) => {
+  const replica = await openReplica(t);
+  const command = {
+    op: 'assign',
+    entity: 'message',
+    fields: { content: 'new' },
+  };
+  await message(replica, 'existing', 'old');
   await assert.rejects(
-    replica.mutate(commands, { confirm: () => false }),
-    /not authorized/,
+    replica.mutate([
+      { ...command, id: 'first' },
+      { ...command, id: 'existing', scope, expectedRevision: null },
+      { ...command, id: 'last' },
+    ]),
+    /revision changed/,
   );
-  assert.equal(replica.position, 1);
-  assert.equal((await replica.get('m1')).content, 'old');
-  assert.equal(await replica.get('m2'), null);
-  const recovery = path.join(dir, 'recovery');
-  const staged = await fs.readdir(recovery);
-  assert.ok(staged.some((file) => /^\d+\.json$/.test(file)));
-  assert.ok(!staged.includes('active.json'));
-  await replica.close();
-  const next = await openReplica(t, { path: dir });
-  assert.equal(next.position, 1);
-  assert.equal((await next.get('m1')).content, 'old');
-  assert.equal(await next.get('m2'), null);
-  assert.deepEqual(await fs.readdir(recovery), []);
+  assert.equal(replica.position, 2);
+  assert.deepEqual(await replica.get('first'), { content: 'new' });
+  assert.equal((await replica.get('existing')).content, 'old');
+  assert.equal(await replica.get('last'), null);
 });
 
-test('Replica: committed intent recovers a batch once', async (t) => {
+test('Replica: recovery rebuilds indexes and expires journal', async (t) => {
   const dir = await useTemp(t);
   const replica = await openReplica(t, { path: dir });
   await message(replica, 'shared', 'old');
+  const { position } = replica;
   const { id } = replica;
   const original = fsi.writeDurable;
-  let intended = false;
   const mock = t.mock.method(
     fsi,
     'writeDurable',
     async (root, name, content) => {
-      if (root === dir && name === 'meta.json' && intended) {
-        throw new Error('Interrupted after intent');
+      if (path.relative(dir, root) === 'indexes') {
+        throw new Error('Interrupted index write');
       }
-      await original(root, name, content);
-      if (name === 'active.json' && path.relative(dir, root) === 'recovery') {
-        intended = true;
-      }
+      return original(root, name, content);
     },
   );
-  const events = [];
-  replica.on('change', (event) => events.push(event));
   await assert.rejects(
-    replica.mutate([
-      {
-        op: 'assign',
-        entity: 'message',
-        id: 'shared',
-        scope,
-        fields: { content: 'new' },
-      },
-      {
-        op: 'assign',
-        entity: 'message',
-        id: 'local',
-        scope,
-        fields: { content: 'private' },
-      },
-    ]),
-    /Interrupted after intent/,
-  );
-  assert.deepEqual(events, []);
-  assert.equal(replica.position, 1);
-  assert.equal(
-    JSON.parse(await fs.readFile(recordPath(dir, 'shared'), 'utf8')).generation,
-    2,
+    message(replica, 'shared', 'new'),
+    /Interrupted index write/,
   );
   mock.mock.restore();
   await replica.close();
   const restored = await openReplica(t, { path: dir });
   assert.equal(restored.id, id);
-  assert.equal(restored.position, 2);
-  assert.deepEqual(await values(restored), {
-    shared: { content: 'new', username: 'ada' },
-    local: { content: 'private' },
-  });
-  assert.deepEqual(
-    (await exported(restored)).map(({ id }) => id),
-    ['shared'],
-  );
-  assert.deepEqual(await fs.readdir(path.join(dir, 'recovery')), []);
-  await restored.close();
-  const again = await openReplica(t, { path: dir });
-  assert.equal(again.position, 2);
-  assert.equal((await again.get('shared')).content, 'new');
+  assert.ok(restored.position > position);
+  assert.equal((await restored.get('shared')).content, 'new');
+  const release = await restored.exchange({ position }, outbound);
+  assert.equal(release.records[0].delta, undefined);
+  assert.equal(release.records[0].state.content.$lww.value, 'new');
+});
+
+test('Replica: full scan replays concurrent field deltas', async (t) => {
+  const source = await openReplica(t, { recent: { segments: 100 } });
+  const target = await openReplica(t);
+  for (let index = 0; index < 40; index++) {
+    await message(source, `row-${index}`, 'original');
+  }
+  const first = await source.exchange(null, outbound);
+  assert.ok(first.more);
+  const { id } = first.records[0];
+  await source.assign('message', id, { content: 'updated' }, { scope });
+  let page = first;
+  let delta;
+  for (;;) {
+    await target.receive(page.records, inbound);
+    delta ??= page.records.find((record) => record.delta);
+    if (!page.more) break;
+    page = await source.exchange(page.cursor, outbound);
+  }
+  assert.equal(delta.id, id);
+  assert.deepEqual(Object.keys(delta.state), ['content']);
+  assert.equal((await target.get(id)).content, 'updated');
+  await target.receive([delta], inbound);
+  assert.equal((await target.get(id)).content, 'updated');
 });
 
 test('Replica: immutable values and version branches', async (t) => {
-  const strategy = (entity) => (entity === 'file' ? 'versioned' : 'immutable');
+  const strategy = { file: 'versioned', note: 'immutable' };
   const first = await openReplica(t, { strategy });
   const peer = await openReplica(t, { strategy });
   const receiver = await openReplica(t, { strategy });
@@ -360,7 +336,7 @@ test('Replica: immutable values and version branches', async (t) => {
         entity: 'file',
         id: 'asset',
         sync: true,
-        fields: { text },
+        fields: { text, padding: 'x'.repeat(500) },
         parents,
       },
     ]);
@@ -373,7 +349,12 @@ test('Replica: immutable values and version branches', async (t) => {
   const [b] = await revise(peer, 'right', [initial]);
   const left = (await exported(first)).find(({ id }) => id === a);
   const right = (await exported(peer)).find(({ id }) => id === b);
-  const readOnly = { authorize: () => ({ accept: true, sync: false }) };
+  assert.ok(Object.hasOwn(base.state, 'snapshot'));
+  assert.deepEqual(left.state, { changes: [[['text'], 'left']] });
+  const readOnly = {
+    permissions,
+    authorize: () => ({ accept: true, sync: false }),
+  };
   await receiver.receive([left], readOnly);
   assert.equal(await receiver.get('asset'), null);
   await receiver.receive([base], readOnly);
@@ -384,6 +365,73 @@ test('Replica: immutable values and version branches', async (t) => {
   const [resolved] = await revise(receiver, 'merged', [a, b]);
   assert.deepEqual((await receiver.read(resolved)).parents, [a, b].sort());
   assert.equal((await receiver.get(resolved)).text, 'merged');
+  const current = await receiver.read('asset');
+  for (const key of ['first', 'second']) {
+    await receiver.mutate([
+      {
+        op: 'revise',
+        entity: 'file',
+        id: 'asset',
+        parents: [resolved],
+        fields: { padding: 'x'.repeat(500), text: 'merged', [key]: true },
+      },
+    ]);
+  }
+  const merged = await receiver.revisions.merge('asset');
+  assert.equal(merged.data.first, true);
+  assert.equal(merged.data.second, true);
+  assert.notEqual((await receiver.read('asset')).revision, current.revision);
+  const history = await Array.fromAsync(receiver.revisions.history('asset'));
+  assert.equal(history.at(-1).id, merged.id);
+});
+
+test('Replica: recovered pruning exports snapshot anchors', async (t) => {
+  const dir = await useTemp(t);
+  const options = {
+    strategy: { file: 'versioned' },
+    revisions: { maxDepth: 1 },
+  };
+  const source = await openReplica(t, { ...options, path: dir });
+  const ids = [];
+  for (let n = 0; n < 4; n++) {
+    const views = await source.mutate([
+      {
+        id: 'asset',
+        entity: 'file',
+        op: 'revise',
+        sync: true,
+        fields: { n, padding: 'x'.repeat(500) },
+      },
+    ]);
+    ids.push(views.find((record) => record.resource === 'asset').id);
+  }
+
+  const remove = fsi.removeDurable;
+  let removed = 0;
+  fsi.removeDurable = async (directory, name) => {
+    if (++removed === 2) throw new Error('Interrupted revision pruning');
+    await remove(directory, name);
+  };
+  try {
+    await assert.rejects(source.revisions.compact('asset'), /interrupted/i);
+  } finally {
+    fsi.removeDurable = remove;
+  }
+  await source.close();
+
+  const restored = await openReplica(t, { ...options, path: dir });
+  assert.equal(await restored.read(ids[0]), null);
+  assert.equal(await restored.read(ids[1]), null);
+  assert.deepEqual((await restored.get('asset')).heads, [ids[3]]);
+  const records = await exported(restored);
+  assert.equal(records.length, 2);
+  const anchor = records.find(({ id }) => id === ids[2]);
+  assert.deepEqual(anchor.parents, [ids[1]]);
+  assert.ok(anchor.state.snapshot);
+  const peer = await openReplica(t, options);
+  await peer.receive(records, inbound);
+  assert.deepEqual((await peer.get('asset')).heads, [ids[3]]);
+  assert.equal((await peer.get(ids[3])).n, 3);
 });
 
 test('emitError reports only to listeners', async (t) => {

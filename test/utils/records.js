@@ -1,6 +1,6 @@
 'use strict';
 
-const { Replica } = require('../..');
+const { Permissions, Replica } = require('../..');
 const { cleanupTemp, createTemp } = require('./temp.js');
 
 const openReplica = async (t, options = {}) => {
@@ -31,10 +31,13 @@ const values = async (replica) => {
   return Object.fromEntries(records.map(({ id, data }) => [id, data]));
 };
 
+const permissions = new Permissions([
+  { operations: ['read', 'write', 'delete', 'sync'] },
+]);
 const allow = () => true;
-const outbound = { authorize: allow };
+const outbound = { authorize: allow, permissions };
 const accept = () => ({ accept: true, sync: true });
-const inbound = { authorize: accept, origin: 'peer' };
+const inbound = { authorize: accept, permissions, origin: 'peer' };
 const exported = async (replica) => {
   const records = [];
   let cursor = null;
@@ -52,6 +55,7 @@ module.exports = {
   message,
   like,
   values,
+  permissions,
   outbound,
   inbound,
   exported,

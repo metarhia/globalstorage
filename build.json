@@ -2,18 +2,20 @@
   "order": [
     "utils.js",
     "crdt.js",
-    "contract.js",
-    "fsi-browser-writer.js",
     "fsi-browser.js",
-    "keys.js",
     "crypto-browser.js",
+    "sha256-wasm.js",
+    "sha256-browser.js",
     "binary-files.js",
+    "binary-sync.js",
     "record-state.js",
     "record-query.js",
     "record-files.js",
+    "revisions.js",
+    "revision-records.js",
+    "encryption.js",
+    "permissions.js",
     "replica.js",
-    "sync.js",
-    "chain.js",
-    "storage.js"
+    "sync.js"
   ]
 }

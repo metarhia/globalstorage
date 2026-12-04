@@ -15,10 +15,10 @@ const runFsiTests = async (t, fsi, options = {}) => {
     const dir = await getRoot();
     try {
       assert.strictEqual(await fsi.exists(dir, 'a.txt'), false);
-      await fsi.write(dir, 'a.txt', 'hello');
+      await fsi.writeDurable(dir, 'a.txt', 'hello');
       assert.strictEqual(await fsi.exists(dir, 'a.txt'), true);
-      assert.strictEqual(await fsi.read(dir, 'a.txt'), 'hello');
-      await fsi.remove(dir, 'a.txt');
+      assert.strictEqual(await fsi.readDurable(dir, 'a.txt'), 'hello');
+      await fsi.removeDurable(dir, 'a.txt');
       assert.strictEqual(await fsi.exists(dir, 'a.txt'), false);
     } finally {
       await finish(dir);
@@ -29,9 +29,9 @@ const runFsiTests = async (t, fsi, options = {}) => {
     const root = await getRoot();
     try {
       const nested = joinPath(root, 'x', 'y');
-      await fsi.write(nested, 'f.json', '{}');
+      await fsi.writeDurable(nested, 'f.json', '{}');
       assert.strictEqual(await fsi.exists(nested, 'f.json'), true);
-      assert.strictEqual(await fsi.read(nested, 'f.json'), '{}');
+      assert.strictEqual(await fsi.readDurable(nested, 'f.json'), '{}');
     } finally {
       await finish(root);
     }
@@ -40,7 +40,7 @@ const runFsiTests = async (t, fsi, options = {}) => {
   await t.test('remove when missing does not throw', async () => {
     const dir = await getRoot();
     try {
-      await fsi.remove(dir, 'nope.txt');
+      await fsi.removeDurable(dir, 'nope.txt');
       assert.strictEqual(await fsi.exists(dir, 'nope.txt'), false);
     } finally {
       await finish(dir);
@@ -51,10 +51,10 @@ const runFsiTests = async (t, fsi, options = {}) => {
     const root = await getRoot();
     try {
       const dir = joinPath(root, 'list');
-      assert.deepStrictEqual(await fsi.list(dir), []);
-      await fsi.write(dir, 'a.json', '{}');
-      await fsi.write(dir, 'b.json', '{}');
-      const names = await fsi.list(dir);
+      assert.deepStrictEqual(await Array.fromAsync(fsi.entries(dir)), []);
+      await fsi.writeDurable(dir, 'a.json', '{}');
+      await fsi.writeDurable(dir, 'b.json', '{}');
+      const names = await Array.fromAsync(fsi.entries(dir));
       assert.deepStrictEqual(names.toSorted(), ['a.json', 'b.json']);
     } finally {
       await finish(root);
@@ -64,7 +64,7 @@ const runFsiTests = async (t, fsi, options = {}) => {
   await t.test('read when missing returns null', async () => {
     const dir = await getRoot();
     try {
-      assert.strictEqual(await fsi.read(dir, 'missing.txt'), null);
+      assert.strictEqual(await fsi.readDurable(dir, 'missing.txt'), null);
     } finally {
       await finish(dir);
     }
