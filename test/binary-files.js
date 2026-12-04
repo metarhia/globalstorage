@@ -7,14 +7,14 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 
+const { Permissions } = require('..');
 const { fsi } = require('../lib/fsi-node.js');
 const { useTemp } = require('./utils/temp.js');
-const { openReplica } = require('./utils/records.js');
+const { openReplica, permissions } = require('./utils/records.js');
 
 const BLOCK = 1024 * 1024;
 const CHUNK = BLOCK / 4;
 const hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const allow = () => true;
 
 const collect = async (source) => {
   const chunks = [];
@@ -100,16 +100,20 @@ test('Binary: recover chunks and stream a sealed file', async (t) => {
   assert.deepEqual(await fs.readdir(pending), []);
   assert.equal(await binCount(directory), 1);
   await assert.rejects(
-    restored.binary.open({ record: 'file', authorize: () => false }),
+    restored.binary.open({ record: 'file', permissions: new Permissions() }),
     /unavailable/,
   );
-  await assert.rejects(restored.binary.open({ record: 'file' }), /unavailable/);
+  await assert.rejects(
+    restored.binary.open({ record: 'file' }),
+    /permission session/,
+  );
   await restored.close();
 
   const reopened = await openReplica(t, { path: directory });
+  const opens = t.mock.method(fsi, 'openBinary');
   const sealed = await reopened.binary.open({
     record: 'file',
-    authorize: allow,
+    permissions,
   });
   assert.deepEqual(await sealed.manifest(), manifest);
   const offset = BLOCK - 300;
@@ -121,8 +125,11 @@ test('Binary: recover chunks and stream a sealed file', async (t) => {
     collect(sealed.read({ offset: size, length: 1 })),
     /range/i,
   );
-  assert.deepEqual(await collect(sealed.read()), bytes);
+  const second = await reopened.binary.open({ record: 'file', permissions });
   await sealed.close();
+  assert.deepEqual(await collect(second.read()), bytes);
+  assert.equal(opens.mock.callCount(), 1);
+  await second.close();
 });
 
 test('Binary: an interrupted overwrite withdraws confirmation', async (t) => {
@@ -226,7 +233,7 @@ test('Binary: scoped deduplication, pins, and eviction', async (t) => {
   const request = new AbortController();
   const source = await replica.binary.open({
     record: 'recorded',
-    authorize: allow,
+    permissions,
     signal: request.signal,
   });
   const read = source.read();
@@ -240,7 +247,7 @@ test('Binary: scoped deduplication, pins, and eviction', async (t) => {
   assert.equal(await replica.binary.evict(reference, { remote: true }), true);
   assert.deepEqual((await replica.read('recorded')).data.binary, reference);
   await assert.rejects(
-    replica.binary.open({ record: 'duplicate', authorize: allow }),
+    replica.binary.open({ record: 'duplicate', permissions }),
     /missing/,
   );
   assert.equal(await binCount(directory), 1);
@@ -287,8 +294,8 @@ test('Binary: a blocked transfer leaves other operations live', async (t) => {
   const open = fsi.openBinary;
   const blocked = Promise.withResolvers();
   const resume = Promise.withResolvers();
-  t.mock.method(fsi, 'openBinary', async (dir, name) => {
-    const writer = await open(dir, name);
+  t.mock.method(fsi, 'openBinary', async (dir, name, options) => {
+    const writer = await open(dir, name, options);
     if (name !== 'p-slow.part') return writer;
     return {
       ...writer,
