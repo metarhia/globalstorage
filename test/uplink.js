@@ -351,6 +351,34 @@ test('SyncService: scoped wakeups and explicit close', async (t) => {
   assert.deepEqual(other.events, []);
 });
 
+test('SyncService: hidden changes preserve visible wakeups', async (t) => {
+  const client = new Subscriber();
+  const permissions = new Permissions([
+    { scopes: ['allowed'], operations: ['read', 'sync'] },
+  ]);
+  const { service, replica } = await createServer(t, () => permissions);
+  const observable = replica.observable.bind(replica);
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  replica.observable = async (changes, grant) => {
+    if (changes[0].scope === 'hidden') {
+      started.resolve();
+      await resume.promise;
+    }
+    return observable(changes, grant);
+  };
+  await service.api.subscribe({}, { client });
+  try {
+    await message(replica, 'hidden', 'hidden', { scope: 'hidden' });
+    await started.promise;
+    await message(replica, 'visible', 'visible', { scope: 'allowed' });
+    await until(() => client.events.length === 1);
+    assert.deepEqual(client.events, [{ name: 'sync/changed', data: null }]);
+  } finally {
+    resume.resolve();
+  }
+});
+
 test('SyncService: new selections reconcile tombstones', async (t) => {
   const a = { client: new Subscriber() };
   const b = { client: new Subscriber() };

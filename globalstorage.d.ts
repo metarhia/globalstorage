@@ -290,22 +290,6 @@ export function openBytes(
   metadata: Uint8Array,
 ): Promise<Uint8Array>;
 
-export interface EncryptedChunk {
-  nonce: Uint8Array;
-  bytes: Uint8Array;
-}
-
-export function encryptChunk(
-  key: CryptoKey,
-  bytes: Uint8Array,
-  metadata: Uint8Array,
-): Promise<EncryptedChunk>;
-export function decryptChunk(
-  key: CryptoKey,
-  chunk: EncryptedChunk,
-  metadata: Uint8Array,
-): Promise<Uint8Array>;
-
 type MutationChange =
   | { op: 'assign'; fields: Record<string, JSONSafe> }
   | { op: 'increment'; path: readonly string[]; amount: number }

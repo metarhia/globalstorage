@@ -7,12 +7,7 @@ const {
 } = require('./lib/binary-sync.js');
 const crypto = require('./lib/crypto-node.js');
 const crdt = require('./lib/crdt.js');
-const {
-  decryptChunk,
-  encryptChunk,
-  openBytes,
-  sealBytes,
-} = require('./lib/encryption.js');
+const { openBytes, sealBytes } = require('./lib/encryption.js');
 const permissions = require('./lib/permissions.js');
 const replica = require('./lib/replica.js');
 const { canonicalize } = require('./lib/record-state.js');
@@ -27,8 +22,6 @@ module.exports = {
   ...crdt,
   ...crypto,
   canonicalize,
-  decryptChunk,
-  encryptChunk,
   openBytes,
   sealBytes,
   ...permissions,

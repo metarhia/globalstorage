@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const { createDecipheriv, randomBytes } = require('node:crypto');
 const test = require('node:test');
 
-const { Permissions, encryptChunk, decryptChunk } = require('..');
+const { Permissions } = require('..');
+const { encryptChunk, decryptChunk } = require('../lib/encryption.js');
 const {
   openReplica,
   message,
