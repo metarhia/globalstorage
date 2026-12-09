@@ -5,8 +5,14 @@
     "fsi-memory.js",
     "ownership.js",
     "fsi-browser.js",
+    "sha256-wasm.js",
+    "sha256-browser.js",
     "crypto.js",
     "keys.js",
+    "binary-encryption.js",
+    "binary.js",
+    "media.js",
+    "merkle.js",
     "owner.js"
   ]
 }

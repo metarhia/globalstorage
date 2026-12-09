@@ -2,12 +2,16 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 
 const { installMockOpfs } = require('./utils/mock-opfs.js');
 const { runFsiTests, checkMoves } = require('./utils/fsi.js');
-const { isPending } = require('./utils/owner.js');
+const { startExecutor, connectExecutor } = require('./utils/owner.js');
+const { countSyncWrites, isPending } = require('./utils/owner.js');
 
 const PART_SIZE = 4 * 1024 * 1024;
+
+const hash = (data) => createHash('sha256').update(data).digest('hex');
 
 test('browser filesystem adapter with an OPFS mock', async (t) => {
   const opfs = installMockOpfs();
@@ -124,6 +128,79 @@ test('a first write cut short leaves no file behind', async (t) => {
     entries.map(({ name }) => name),
     ['meta.json'],
   );
+});
+
+test('overlapping first writes of one file all succeed', async (t) => {
+  const opfs = installMockOpfs();
+  t.after(() => opfs.uninstall());
+  const { openFiles } = require('../lib/fsi-browser.js');
+  const files = await openFiles(`fsi-${crypto.randomUUID()}`);
+  t.after(() => files.close());
+  const texts = ['a', 'b', 'c', 'd'];
+  await Promise.all(texts.map((text) => files.write('keys', 'one', text)));
+  assert.equal(await files.read('keys', 'one'), 'd', 'the last one stays');
+  const entries = await files.measure('keys');
+  assert.equal(entries.length, 1);
+  const { KeyStore } = require('../lib/keys.js');
+  const keys = new KeyStore(files);
+  const ids = ['first', 'second', 'third', 'fourth'];
+  await Promise.all(ids.map((id) => keys.loadOrCreate(id, 'data')));
+  const reopened = new KeyStore(files);
+  for (const id of ids) assert.equal((await reopened.load(id)).version, 1);
+});
+
+test('browser executors write parts in place and seal across', async (t) => {
+  const { uninstall, browser } = installMockOpfs();
+  t.after(() => uninstall());
+  const executor = startExecutor(browser);
+  t.after(() => executor.server.close());
+  const syncWrites = countSyncWrites();
+  t.after(() => syncWrites.restore());
+
+  const { openFiles } = require('../lib/fsi-browser.js');
+  const openAttached = async () => {
+    const path = `sync-${crypto.randomUUID()}`;
+    const files = await openFiles(path);
+    await connectExecutor(executor, files, path);
+    return files;
+  };
+  await runFsiTests(t, openAttached, PART_SIZE);
+  assert.ok(syncWrites.count > 0);
+  const { BinaryStore } = require('../lib/binary.js');
+  const files = await openAttached();
+  const before = syncWrites.count;
+  const chunkSize = 3 * 1024 * 1024;
+  const store = new BinaryStore(files, { chunkSize });
+  t.after(async () => {
+    await store.close();
+    await files.close();
+  });
+  const size = PART_SIZE + 777;
+  const bytes = new Uint8Array(size).map((_, i) => (i * 3) % 241);
+  const draft = await store.open({ namespace: 'media' });
+  await draft.write(bytes.subarray(0, 1000), 0);
+  await draft.write(bytes.subarray(1000), 1000);
+  const patch = Uint8Array.of(1, 2, 3);
+  await draft.write(patch, 10, { overwrite: true });
+  bytes.set(patch, 10);
+  const ref = await draft.seal();
+  await draft.close();
+  const manifest = await store.manifest(ref);
+  assert.equal(manifest.digest, hash(bytes));
+  assert.deepEqual(manifest.chunks, [
+    hash(bytes.subarray(0, chunkSize)),
+    hash(bytes.subarray(chunkSize)),
+  ]);
+  const reader = await store.openSealed(ref);
+  t.after(() => reader.close());
+  const across = bytes.subarray(PART_SIZE - 4, PART_SIZE + 4);
+  assert.deepEqual(await reader.read(PART_SIZE - 4, 8), across);
+  const blob = await reader.blob({ type: 'video/webm' });
+  assert.equal(blob.type, 'video/webm');
+  assert.deepEqual(await blob.bytes(), bytes);
+  const slice = blob.slice(PART_SIZE - 4, PART_SIZE + 4);
+  assert.deepEqual(await slice.bytes(), across);
+  assert.ok(syncWrites.count > before);
 });
 
 test('browser part snapshots are reused and stay current', async (t) => {

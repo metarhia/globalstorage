@@ -1,3 +1,5 @@
+export * from './lib/binary';
+export * from './lib/media';
 export { KeyStore, verifyKeyHistory } from './lib/keys';
 export type * from './lib/keys';
 export {
@@ -216,3 +218,8 @@ export function createUuid(): string;
 export function compoundId(...parts: string[]): string;
 export function canonical(value: unknown): string;
 export function digest(domain: string, value: unknown): Promise<string>;
+export interface Hash {
+  update(chunk: string | Uint8Array): this;
+  digest(format: 'hex'): string;
+}
+export function createHash(algorithm: 'sha256'): Hash;
