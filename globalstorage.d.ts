@@ -1,3 +1,21 @@
+export { KeyStore, verifyKeyHistory } from './lib/keys';
+export type * from './lib/keys';
+export {
+  generateKeys,
+  importKey,
+  exportKey,
+  sign,
+  verify,
+  sealBytes,
+  openBytes,
+  sealJson,
+  openJson,
+  sealEnvelope,
+  openEnvelope,
+  deriveSessionKeys,
+} from './lib/crypto';
+export type * from './lib/crypto';
+
 type Awaitable<T> = T | Promise<T>;
 export type StorageOwnerTarget = 'service-worker' | 'tab';
 /** The incarnation that owns a browser root, as `files.owner`. */

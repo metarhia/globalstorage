@@ -5,6 +5,8 @@
     "fsi-memory.js",
     "ownership.js",
     "fsi-browser.js",
+    "crypto.js",
+    "keys.js",
     "owner.js"
   ]
 }
