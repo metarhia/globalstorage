@@ -15,6 +15,41 @@ installed Metautil package. When serving files directly, put
 name `metautil.js`. Service Workers and Dedicated Workers that import it
 must be module workers.
 
+## Compound ids
+
+`compoundId(...parts)` builds one storage key from several strings.
+When a part identifies an application object, keep that id globally
+unique even when the key also includes the entity and scope.
+
+```js
+const { compoundId } = require('globalstorage');
+
+const id = compoundId('message', 'hosted:chat:general', 'AbC');
+// '["message","hosted:chat:general","AbC"]'
+JSON.parse(id); // ['message', 'hosted:chat:general', 'AbC']
+```
+
+The result is the JSON array text of the parts. Component boundaries are
+kept, so `compoundId('a,b', 'c')` and `compoundId('a', 'b,c')` differ, and
+`JSON.parse` returns the parts. Empty parts are allowed. The helper throws
+`TypeError` when there are no parts or a part is not a well-formed string, and
+`RangeError` when the result is over 1,024 bytes (each `"` and `\` costs two
+bytes and each control character six).
+
+The id of `compoundId(a, b)` without its last `]`, plus a comma, is a prefix
+of every `compoundId(a, b, ...)`, so a permission `prefix` rule can grant all
+records below `a` and `b`. GlobalStorage reserves no namespace, but a compound
+id always starts with `["`: an application that mixes compound ids with bare
+ids must not use bare ids that begin with `[`, or a bare id can fall under a
+compound prefix rule.
+
+`prefix` rules match the id text that the writer chooses. They are not bound
+to an entity or a scope, so a writer can create ids under a prefix that it
+could not reach through the entity or scope rules. Do not rely on a
+prefix-only grant for confidentiality. For writes that arrive from a remote
+peer, check in `validate` that `id === compoundId(entity, scope, ...)` for the
+expected parts.
+
 ## Binaries and integrity
 
 Sealed references and input manifests require an explicit hash algorithm.

@@ -1,3 +1,8 @@
+import type { BinaryReference, SealedBinaryReference } from './lib/binary';
+import type { RecordFields } from './lib/views';
+import type { CrdtKind } from './lib/schema';
+export * from './lib/views';
+export type * from './lib/schema';
 export * from './lib/binary';
 export * from './lib/media';
 export { KeyStore, verifyKeyHistory } from './lib/keys';
@@ -214,6 +219,144 @@ export interface StorageOptions {
   durable?: boolean;
   files?: FileSystem;
 }
+/**
+ * `scope` and `entity` do not reserve ids: a `write` right can create a
+ * record under any free id unless `ids`, `prefix` or `validate` names it
+ */
+export interface GrantRule {
+  scope?: string;
+  entity?: string;
+  namespace?: string;
+  /** For binaries, prefixes and IDs match the algorithm-qualified hash key. */
+  prefix?: string;
+  ids?: readonly string[];
+  fields?: Record<string, string | number | boolean | null>;
+  read?: boolean;
+  write?: boolean;
+  delete?: boolean;
+}
+type Right = 'read' | 'write' | 'delete';
+type RecordResource = { id: string; scope?: string; entity?: string };
+export interface GrantOptions {
+  signal?: AbortSignal;
+  /**
+   * The replica that holds the grant, attested by the application from its
+   * own authentication (well-formed, 1 to 256 UTF-8 bytes). It grants no right; without
+   * it the grant is anonymous and its progress is not recorded. When it is
+   * the id of the client's storage (`storage.replica`, a UUID), a pushed
+   * version has to be its own and may name edits of other replicas only when
+   * the heads here have seen them. Without such an id versions of a
+   * versioned `snapshot` collection are refused, see `trustClocks`.
+   */
+  replica?: string;
+  /**
+   * Takes pushed versions of versioned `snapshot` collections without
+   * checking what their clocks say of other replicas, for a relay or a
+   * recovery. The peer can then replace any edit without a conflict. Default
+   * false for a grant, and true for `Permissions.local` without `replica`.
+   */
+  trustClocks?: boolean;
+  /**
+   * Binds the grant to a client and revokes it when the client closes. A
+   * client whose `closed` is true is refused with `EACCESS`. One without
+   * the property emits nothing after its close: after an `await`, pass a
+   * `signal` too
+   */
+  client?: object;
+  /** Seals what `SyncOptions.key` names, with the same key on both sides */
+  cipher?: CryptoKey;
+  validate?(
+    meta: RecordResource,
+    data: unknown,
+    previous: unknown,
+  ): Awaitable<boolean>;
+  filter?(meta: RecordResource, data: unknown): Awaitable<boolean>;
+  resource?(right: Right, ref: BinaryReference): Awaitable<boolean>;
+  verifyBinary?(
+    ref: SealedBinaryReference,
+    read: import('./lib/binary').BinaryRead,
+  ): Awaitable<boolean>;
+  publishedBinary?(ref: SealedBinaryReference): Awaitable<void>;
+  /**
+   * `finish` publishes only bytes this grant uploaded into a draft of its
+   * own, checked against the reference, also when the binary is already
+   * present: that body is kept and the draft removed. `prepare` answers
+   * the ranges this grant's draft misses, and `finish` without such a
+   * draft fails with `ENOTFOUND`, whether the binary is present or not.
+   */
+  requireUpload?: boolean;
+}
+export interface Access {
+  readonly token: string;
+  readonly replica: string | null;
+  /** Versions are taken without it only when `replica` is a storage id. */
+  readonly trustClocks?: boolean;
+  readonly signal: AbortSignal;
+  readonly needsData: boolean;
+  /**
+   * Whether `canRead` asks more than rules by entity, scope and id. Entry
+   * lists refuse such an access, and an export runs the filter outside its
+   * lock. Required: an access object without it is a `TypeError` at its
+   * first use.
+   */
+  readonly hasReadFilter: boolean;
+  /** Whether `validate` can refuse. Required, as `hasReadFilter`. */
+  readonly hasValidator: boolean;
+  readonly cipher: CryptoKey | null;
+  permit(right: Right, resource: RecordResource, data?: unknown): boolean;
+  /** Whether some rule could grant the right on the record, for any data */
+  mayPermit(right: Right, resource: RecordResource): boolean;
+  assert(right: Right, resource: RecordResource, data?: unknown): void;
+  canRead(meta: RecordResource, data?: unknown): Promise<boolean>;
+  validate(
+    meta: RecordResource,
+    data: unknown,
+    previous: unknown,
+  ): Promise<void>;
+  allowHistory(meta: RecordResource): boolean;
+  binary(right: Right, ref: BinaryReference): Promise<void>;
+}
+export class Permissions {
+  grant(rules: readonly GrantRule[], options?: GrantOptions): string;
+  revoke(token: string): boolean;
+  revokeClient(client: object): number;
+  use(token: string, context: { client?: object; peer?: object }): Access;
+  static local(rules: readonly GrantRule[], options?: GrantOptions): Access;
+}
+export type CrdtState = Record<string, unknown>;
+export interface CrdtStamp {
+  time: number;
+  replica: string;
+}
+export const KINDS: CrdtKind[];
+export function diff(source: CrdtState, target: CrdtState): CrdtState;
+export function merge(source: CrdtState, delta: CrdtState): CrdtState;
+type RemovableSetKind = 'or-set' | 'rw-set';
+export function setAdd(
+  state: CrdtState,
+  path: readonly string[],
+  kind: 'g-set' | RemovableSetKind,
+  values: readonly unknown[],
+  stamp: CrdtStamp,
+): CrdtState;
+export function setRemove(
+  state: CrdtState,
+  path: readonly string[],
+  kind: RemovableSetKind,
+  values: readonly unknown[],
+  stamp: CrdtStamp,
+): CrdtState;
+export function rgaInsert(
+  state: CrdtState,
+  path: readonly string[],
+  index: number,
+  values: readonly unknown[],
+  stamp: CrdtStamp,
+): CrdtState;
+export function materialize(state: CrdtState): RecordFields;
+export function isDelta(value: unknown): value is CrdtState;
+export function assign(fields: RecordFields, stamp: CrdtStamp): CrdtState;
+export function latestTime(state: CrdtState): number;
 export function createUuid(): string;
 /**
  * Builds a record id from strings: the JSON array text of the parts, so
