@@ -1,356 +1,200 @@
-import { Emitter } from 'metautil';
-
-export type JSONSafe =
-  | string
-  | number
-  | boolean
-  | null
-  | { readonly [key: string]: JSONSafe }
-  | readonly JSONSafe[];
-
-export interface KeyPair {
-  readonly publicKey: string;
-  readonly privateKey: string;
-}
-
-export function generateKeys(): Promise<KeyPair>;
-export function encrypt(data: unknown, publicKey: string): string;
-export function decrypt(data: string, privateKey: string): unknown;
-export function loadKeys(basePath: string): Promise<KeyPair>;
-
-export interface KeyFiles {
-  read(dir: string, filename: string): Promise<string | null>;
-  write(dir: string, filename: string, content: string): Promise<void>;
-}
-
-export function memoizeLast<T>(fn: (pem: string) => T): (pem: string) => T;
-export function loadKeyPair(
-  files: KeyFiles,
-  generateKeys: () => Promise<KeyPair>,
-  basePath: string,
-): Promise<KeyPair>;
-
-export type CrdtDelta = Record<string, unknown>;
-
-export interface CrdtStamp {
-  readonly time: number;
-  readonly replica: string;
-}
-
-export interface LwwRegister {
-  readonly $lww: CrdtStamp & { readonly value: JSONSafe };
-}
-
-export type CrdtCounts = { readonly [replica: string]: number };
-
-export interface CrdtCounter {
-  readonly $counter: { readonly inc?: CrdtCounts; readonly dec?: CrdtCounts };
-}
-
-export type CrdtSetItem = string | number | boolean | null;
-
-export type CrdtValue =
-  LwwRegister | CrdtCounter | readonly CrdtSetItem[] | CrdtState;
-
-export interface CrdtState {
-  readonly [key: string]: CrdtValue;
-}
-
-export function diff(source: unknown, target: unknown): CrdtDelta;
-export function merge(source: unknown, delta: unknown): unknown;
-export function apply(source: unknown, deltas: readonly unknown[]): unknown;
-export function materialize(state: unknown): unknown;
-export function latestTime(state: unknown): number;
-export function assign(
-  fields: Record<string, unknown>,
-  stamp: CrdtStamp,
-): CrdtState;
-export function increment(
-  state: unknown,
-  path: readonly string[],
-  amount: number,
-  replica: string,
-): CrdtState;
-export function isDelta(delta: unknown): delta is CrdtState;
-export function emitError(emitter: Emitter, error: Error): void;
-
-export interface Delta {
+type Awaitable<T> = T | Promise<T>;
+export type StorageOwnerTarget = 'service-worker' | 'tab';
+/** The incarnation that owns a browser root, as `files.owner`. */
+export interface StorageOwnership {
   readonly id: string;
-  readonly entity: string;
-  readonly target: string;
-  readonly data: CrdtState;
+  readonly generation: number;
+  readonly target: StorageOwnerTarget;
+  /** Aborts with `ESTALE` on replacement and `ECLOSED` on close. */
+  readonly signal: AbortSignal;
+  /** Throws `ESTALE` or `ECLOSED` once this incarnation ends. */
+  check(): void;
+  /**
+   * Refuses delegated I/O in a folder and below it until `restore`, waits
+   * for started operations and tells executors to drop their state for it.
+   */
+  invalidate(tag: string): Promise<void>;
+  restore(tag: string): void;
+  /**
+   * Reads the lease: false once it names another owner or a newer
+   * generation, which also ends this incarnation with `ESTALE`.
+   */
+  isCurrent(): Promise<boolean>;
 }
-
-export interface LogEntries {
-  readonly deltas: readonly Delta[];
-  readonly position: number;
+export interface StorageOwnerContext {
+  files: FileSystem;
+  signal: AbortSignal;
+  generation: number;
 }
-
-export interface LogEvent extends LogEntries {
-  readonly origin: string;
-}
-
-export interface Link {
-  source: string;
-  pulled: number;
-  pushed: number;
-}
-
-export interface ReplicaOptions {
-  path?: string;
-  validate?: (delta: Delta) => boolean;
-}
-
-export class Replica extends Emitter {
-  constructor(options?: ReplicaOptions);
-  readonly id: string;
-  readonly position: number;
-  readonly size: number;
-  readonly cleared: string[];
-
-  open(): Promise<Replica>;
-  get(target: string): Record<string, unknown> | null;
-  state(target: string): CrdtState | null;
-  keys(entity?: string): IterableIterator<string>;
-  since(position?: number, limit?: number): LogEntries;
-  origin(position: number): string;
-  assign(
-    entity: string,
-    target: string,
-    fields: Record<string, unknown>,
-  ): Delta | null;
-  increment(
-    entity: string,
-    target: string,
-    path: readonly string[],
-    amount?: number,
-  ): Delta | null;
-  merge(deltas: readonly unknown[], origin?: string): Delta[];
-  getLink(name: string): Link;
-  setLink(name: string, link: Link): void;
-  clear(): Promise<void>;
-  save(): Promise<void>;
-
-  on(event: 'log', listener: (event: LogEvent) => void): void;
-  on(event: 'clear', listener: () => void): void;
-  on(event: 'error', listener: (error: Error) => void): void;
-  on(event: string, listener: (...args: any[]) => void): void;
-}
-
-export interface Block<T = unknown> {
-  prev: string;
-  timestamp: number;
-  data: T;
-}
-
-export function calculateHash(data: JSONSafe): string;
-
-export interface Blockchain {
-  readonly path: string;
-  tailHash: string;
-
-  writeChain(): Promise<void>;
-  addBlock(data: unknown): Promise<string>;
-  writeBlock(block: Block): Promise<string>;
-  readBlock(hash: string): Promise<Block>;
-  validate(options?: { last?: number; from?: string }): Promise<boolean>;
-}
-
-export interface BlockchainConstructor {
-  readonly prototype: Blockchain;
-  new (basePath: string): Promise<Blockchain>;
-}
-
-export const Blockchain: BlockchainConstructor;
-
-export interface ContractContext {
-  storage: Storage;
-  chain?: Blockchain;
-}
-
-export type ContractExecuteArgs = { id: string } & Record<string, unknown>;
-
-export type ContractProcedure = (
-  reader: DataReader,
-  args: ContractExecuteArgs,
-) => unknown | Promise<unknown>;
-
-export class DataReader {
-  constructor(storage: Storage);
-  get(id: string): Promise<unknown>;
-}
-
-export class SmartContract {
-  constructor(name: string, proc: ContractProcedure, context: ContractContext);
-  readonly name: string;
-
-  execute(args: ContractExecuteArgs): Promise<unknown>;
-
-  static save(
-    name: string,
-    chain: Blockchain,
-    proc: ContractProcedure,
-  ): Promise<string>;
-  static load(hash: string, context: ContractContext): Promise<SmartContract>;
-}
-
-export type SchemaEntity = { readonly [fieldName: string]: unknown };
-export type SchemaEntities =
-  { readonly [entityName: string]: SchemaEntity } | Map<string, SchemaEntity>;
-
-export interface Schema {
-  entities?: SchemaEntities;
-  readonly [key: string]: unknown;
-}
-
-export interface StorageOptions {
-  path?: string;
-  name?: string;
-  schema?: Schema;
-}
-
-export interface StorageDataOptions {
-  encrypted?: boolean;
-}
-
-export interface SyncEntries extends LogEntries {
-  readonly source: string;
-}
-
-export interface PullReply extends SyncEntries {
-  readonly more: boolean;
-  readonly cleared: readonly string[];
-}
-
-export interface PushReply {
-  readonly source: string;
-  readonly position: number;
-  readonly applied: number;
-}
-
-export interface SyncClient {
-  emit(name: string, data: unknown): unknown;
-  on(name: 'close', listener: () => void): void;
-}
-
-export interface SyncContext {
-  client?: SyncClient | null;
-}
-
-export interface SyncApi {
-  subscribe(args?: unknown, context?: SyncContext): Promise<boolean>;
-  pull(args: { source?: string; position?: number }): Promise<PullReply>;
-  push(args: { deltas: readonly unknown[] }): Promise<PushReply>;
-}
-
-export interface SyncServiceOptions {
-  unit?: string;
-  name?: string;
-}
-
-export class SyncService {
-  constructor(replica: Replica, options?: SyncServiceOptions);
-  readonly api: SyncApi;
-  close(): void;
-}
-
-export interface MetacomUnitLike {
-  on(name: string, listener: (data: never) => void): void;
-  off(name: string, listener?: (data: never) => void): void;
-  listeners(name: string): Function[];
-  readonly [method: string]: unknown;
-}
-
-export interface MetacomLike {
-  readonly active: boolean;
-  readonly api: { readonly [unit: string]: MetacomUnitLike };
-  load(...units: string[]): Promise<void>;
-  on(name: 'open', listener: () => void): void;
-  off(name: 'open', listener?: () => void): void;
-}
-
-export interface UplinkOptions {
-  unit?: string;
-  name?: string;
-  clear?: 'follow' | 'resend';
-}
-
-export class Uplink extends Emitter {
-  constructor(replica: Replica, metacom: MetacomLike, options?: UplinkOptions);
-  readonly link: Link;
-  start(): void;
-  stop(): void;
-  sync(): Promise<boolean>;
-  pull(): Promise<boolean>;
-  flush(): Promise<boolean>;
-  on(event: 'error', listener: (error: Error) => void): void;
-  on(event: string, listener: (...args: any[]) => void): void;
-}
-
-export interface Storage {
-  readonly schema: Schema | null;
-  readonly chain: Blockchain;
-
-  saveData(
-    id: string,
-    data: unknown,
-    options?: StorageDataOptions,
-  ): Promise<void>;
-  loadData(id: string): Promise<unknown | null>;
-  validate(options?: { last?: number; from?: string }): Promise<boolean>;
-  insert(data: unknown): Promise<string>;
-  has(id: string): Promise<boolean>;
-  get(id: string): Promise<unknown>;
-  set(id: string, data: unknown): Promise<void>;
-  delete(id: string): Promise<void>;
-  update(id: string, delta: unknown): Promise<void>;
-  swap(id: string, changes: unknown, prev: unknown): Promise<boolean>;
-  record(id: string): Promise<Storage.StorageRecord>;
-  hasRecord(id: string): boolean;
-  referenceFields(type: string): string[];
-}
-
-export interface RecordUpdate {
-  data: unknown;
-  delta: Record<string, unknown>;
-}
-
-export interface GsRecord {
-  readonly id: string;
-  on(event: 'update', listener: (event: RecordUpdate) => void): void;
-  data(): Promise<unknown>;
-  delta(): Record<string, unknown>;
-  save(): Promise<void>;
-  delete(): Promise<void>;
-}
-
-declare class GsCollection {
-  constructor(storage: Storage, name: string);
-  readonly name: string;
-  insert(data: unknown): Promise<GsRecord>;
-  get(id: string): Promise<unknown | null>;
-  delete(id: string): Promise<void>;
-  update(id: string, delta: unknown): Promise<void>;
-  record(id: string): Promise<GsRecord>;
-}
-
-declare const GsRecordCtor: {
-  readonly prototype: GsRecord;
-  new (id: string, storage: Storage): Promise<GsRecord>;
+export function installStorageOwner<T extends { close(): Awaitable<void> }>(
+  name: string,
+  openOwner: (context: StorageOwnerContext) => Awaitable<T>,
+  dispatch: (
+    owner: T,
+    command: string,
+    input: unknown,
+    context: { signal: AbortSignal; transfer: Transferable[] },
+  ) => Awaitable<unknown>,
+  options?: {
+    target?: StorageOwnerTarget;
+    /** A tab owner starts its own I/O workers; each runs `serveStorageIo`. */
+    executors?: { worker: () => Worker; count?: number };
+  },
+): {
+  ready(): Promise<void>;
+  /** Aborts when this ownership incarnation ends. */
+  readonly signal: AbortSignal;
+  close(): Promise<void>;
 };
-
-export interface StorageConstructor {
-  readonly prototype: Storage;
-  new (options?: StorageOptions): Promise<Storage>;
-  Collection: typeof GsCollection;
-  Record: typeof GsRecordCtor;
+export function connectStorageOwner(
+  name: string,
+  options?: { target?: StorageOwnerTarget; signal?: AbortSignal },
+): Promise<{
+  request(
+    command: string,
+    input?: unknown,
+    options?: {
+      signal?: AbortSignal;
+      transfer?: Transferable[];
+      timeout?: number;
+    },
+  ): Promise<unknown>;
+  close(): Promise<void>;
+}>;
+/** Gives a page-created Dedicated Worker to the service worker owner. */
+export function attachStorageIo(
+  name: string,
+  worker: { postMessage(message: unknown, transfer: Transferable[]): void },
+  options?: { signal?: AbortSignal },
+): { detach(): void };
+/** Serves delegated binary part writes inside a Dedicated Worker. */
+export function serveStorageIo(): { close(): Promise<void> };
+export type FileMeasure =
+  | { name: string; kind: 'folder' }
+  | { name: string; kind: 'file'; size: number; allocated: number | null };
+export interface FileSystem {
+  readonly root: string;
+  /** Capacity of the backend, or `null` when it has no capacity information. */
+  estimate(): Promise<import('./lib/binary').BinaryStorageEstimate | null>;
+  readonly indexedDB?: boolean;
+  read(folder: string, name: string): Promise<string | undefined>;
+  /**
+   * `durable: false` asks a durable root not to flush the file and its
+   * folder: derived data that a later durable write commits. Backends
+   * without flushing ignore it.
+   */
+  write(
+    folder: string,
+    name: string,
+    text: string,
+    options?: { signal?: AbortSignal; durable?: boolean },
+  ): Promise<void>;
+  remove(
+    folder: string,
+    name: string,
+    options?: { durable?: boolean },
+  ): Promise<void>;
+  /**
+   * Moves text files from one folder to another, each `[from, to]` entry on
+   * its own. An entry moves atomically where the platform has a native move
+   * (a rename on Node.js, `FileSystemFileHandle.move` in OPFS); without one
+   * it is written and then removed, so a crash may leave it at both names,
+   * or its source beside an empty target, never at neither. An existing
+   * target is replaced, and a missing source rejects with `ENOTFOUND`. The
+   * call as a whole is not atomic, but every entry it started has settled
+   * when it rejects. On a durable root both folders are flushed before it
+   * resolves.
+   */
+  move(
+    fromFolder: string,
+    toFolder: string,
+    names: ReadonlyArray<readonly [from: string, to: string]>,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
+  list(folder: string): Promise<string[]>;
+  /**
+   * Direct children of a folder (the root when omitted), one directory read
+   * and no lock. A file reports the size seen by the file system and the disk
+   * space allocated to it, or `null` where the backend cannot tell.
+   */
+  measure(folder?: string): Promise<FileMeasure[]>;
+  readFolder(folder: string): Promise<{
+    names: string[];
+    read(name: string): Promise<string | undefined>;
+  }>;
+  lock<T>(
+    key: string,
+    mode: 'exclusive' | 'shared',
+    fn: () => Awaitable<T>,
+    options?: { signal?: AbortSignal },
+  ): Promise<T>;
+  tryLock<T>(key: string, fn: (held: boolean) => Awaitable<T>): Promise<T>;
+  /**
+   * Runs a protected boundary: in the browser it holds the root lock shared,
+   * checks the owner generation and ends after every native operation
+   * started in it settled. Custom file systems implement it as `task()`.
+   */
+  protect<T>(
+    task: () => Awaitable<T>,
+    options?: { signal?: AbortSignal },
+  ): Promise<T>;
+  /** Present on browser roots. */
+  readonly owner?: StorageOwnership;
+  binary: {
+    read(
+      folder: string,
+      id: string,
+      offset: number,
+      length: number,
+    ): Promise<Uint8Array>;
+    write(
+      folder: string,
+      id: string,
+      offset: number,
+      bytes: Uint8Array,
+      options?: { signal?: AbortSignal; transfer?: boolean },
+    ): Promise<void>;
+    /** Reads a body that does not change until the source is closed. */
+    open(
+      folder: string,
+      id: string,
+    ): {
+      read(offset: number, length: number): Promise<Uint8Array>;
+      blob?(size: number, type: string): Promise<Blob>;
+      close?(): Awaitable<void>;
+    };
+    size(folder: string, id: string): Promise<number>;
+    truncate(folder: string, id: string, size: number): Promise<void>;
+    remove(folder: string, id: string): Promise<void>;
+    bodies(folder: string): Promise<string[]>;
+  };
+  close(): Promise<void>;
 }
-
-export const Storage: StorageConstructor;
-
-export namespace Storage {
-  export type StorageRecord = GsRecord;
-  export type StorageCollection = GsCollection;
+export function createMemoryFiles(): FileSystem;
+export function openFiles(
+  path: string,
+  options?: StorageOptions & {
+    /** Browser only: the owner kind of this context. */
+    target?: StorageOwnerTarget;
+    /** Browser only: stops waiting for ownership. */
+    signal?: AbortSignal;
+  },
+): Promise<FileSystem>;
+export interface StorageOptions {
+  /** A directory in Node.js, an OPFS root name in the browser. */
+  path?: string;
+  memory?: boolean;
+  durable?: boolean;
+  files?: FileSystem;
 }
-
-export function open(options?: StorageOptions): Promise<Storage>;
+export function createUuid(): string;
+/**
+ * Builds a record id from strings: the JSON array text of the parts, so
+ * component boundaries are kept and `JSON.parse(compoundId(...parts))`
+ * returns the parts. Throws `TypeError` for no parts or a part that is not a
+ * well-formed string, and `RangeError` when the result exceeds 1,024 UTF-8
+ * bytes.
+ */
+export function compoundId(...parts: string[]): string;
+export function canonical(value: unknown): string;
+export function digest(domain: string, value: unknown): Promise<string>;
