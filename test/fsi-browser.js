@@ -2,9 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 
 const { installMockOpfs } = require('./utils/mock-opfs.js');
 const { runFsiTests } = require('./utils/fsi.js');
+
+const hash = (data) => createHash('sha256').update(data).digest('hex');
 
 test('browser filesystem adapter with an OPFS mock', async (t) => {
   const opfs = installMockOpfs();
@@ -22,6 +25,53 @@ test('browser filesystem adapter with an OPFS mock', async (t) => {
   await assert.rejects(files.read('records', 'is-directory'), {
     name: 'TypeMismatchError',
   });
+});
+
+test('browser adapter writes parts in place and seals across', async (t) => {
+  const opfs = installMockOpfs({ sync: true });
+  t.after(() => opfs.uninstall());
+  const { prototype } = globalThis.FileSystemFileHandle;
+  const createSync = prototype.createSyncAccessHandle;
+  let syncWrites = 0;
+  prototype.createSyncAccessHandle = function () {
+    syncWrites++;
+    return createSync.call(this);
+  };
+
+  const { openFiles } = require('../lib/fsi-browser.js');
+  await runFsiTests(t, () => openFiles(`sync-${crypto.randomUUID()}`));
+  assert.ok(syncWrites > 0);
+  const { BinaryStore } = require('../lib/binary.js');
+  const files = await openFiles(`sync-store-${crypto.randomUUID()}`);
+  const { partSize } = files;
+  const chunkSize = 3 * 1024 * 1024;
+  const store = new BinaryStore(files, { chunkSize });
+  t.after(() => store.close());
+  const size = partSize + 777;
+  const bytes = new Uint8Array(size).map((_, i) => (i * 3) % 241);
+  const draft = await store.open({ namespace: 'media' });
+  await draft.write(bytes.subarray(0, 1000), 0);
+  await draft.write(bytes.subarray(1000), 1000);
+  const patch = Uint8Array.of(1, 2, 3);
+  await draft.write(patch, 10, { overwrite: true });
+  bytes.set(patch, 10);
+  const ref = await draft.seal();
+  await draft.close();
+  const manifest = await store.manifest(ref);
+  assert.equal(manifest.digest, hash(bytes));
+  assert.deepEqual(manifest.chunks, [
+    hash(bytes.subarray(0, chunkSize)),
+    hash(bytes.subarray(chunkSize)),
+  ]);
+  const reader = await store.openSealed(ref);
+  t.after(() => reader.close());
+  const across = bytes.subarray(partSize - 4, partSize + 4);
+  assert.deepEqual(await reader.read(partSize - 4, 8), across);
+  const blob = await reader.blob({ type: 'video/webm' });
+  assert.equal(blob.type, 'video/webm');
+  assert.deepEqual(await blob.bytes(), bytes);
+  const slice = blob.slice(partSize - 4, partSize + 4);
+  assert.deepEqual(await slice.bytes(), across);
 });
 
 test('browser part snapshots are reused and stay current', async (t) => {
