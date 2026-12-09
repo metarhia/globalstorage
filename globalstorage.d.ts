@@ -1,356 +1,629 @@
-import { Emitter } from 'metautil';
+import type {
+  BinaryStore,
+  BinaryOptions,
+  BinaryReference,
+  SealedBinaryReference,
+} from './lib/binary';
+import type {
+  BinaryCollectionOptions,
+  BinaryCollectionResult,
+} from './lib/binary';
+import type { RecordView, RecordFields, Collection } from './lib/views';
+import type { Entity, Schema, RecordStrategy, CrdtKind } from './lib/schema';
+import type { Query, QueryResult } from './lib/query';
+import type {
+  Blockchain,
+  Signer,
+  ValidationOptions,
+  ChainValidation,
+} from './lib/chain';
+import type { KeyStore } from './lib/keys';
+import type { Checkpoint, Checkpoints } from './lib/checkpoints';
 
+export * from './lib/views';
+export type * from './lib/schema';
+export type * from './lib/query';
+export * from './lib/binary';
+export * from './lib/media';
+export { Blockchain, openChain } from './lib/chain';
+export type * from './lib/chain';
+export {
+  Checkpoints,
+  compareAnchor,
+  verifyProof,
+  verifyInclusion,
+  verifyCheckpoint,
+  verifyReceipt,
+} from './lib/checkpoints';
+export type * from './lib/checkpoints';
+export { SmartContract, DataReader } from './lib/contract';
+export type * from './lib/contract';
+export { KeyStore } from './lib/keys';
+export type * from './lib/keys';
+export {
+  generateKeys,
+  importKey,
+  exportKey,
+  sign,
+  verify,
+  sealBytes,
+  openBytes,
+  sealJson,
+  openJson,
+  sealEnvelope,
+  openEnvelope,
+  deriveSessionKeys,
+} from './lib/crypto';
+export type * from './lib/crypto';
+
+type Awaitable<T> = T | Promise<T>;
+export type StorageOwnerTarget = 'service-worker' | 'tab';
+export function installStorageOwner<T extends { close(): Awaitable<void> }>(
+  name: string,
+  openOwner: () => Awaitable<T>,
+  dispatch: (
+    owner: T,
+    command: string,
+    input: unknown,
+    context: { signal: AbortSignal; transfer: Transferable[] },
+  ) => Awaitable<unknown>,
+  options?: { target?: StorageOwnerTarget },
+): { close(): Promise<void> };
+export function connectStorageOwner(
+  name: string,
+  options?: { target?: StorageOwnerTarget; signal?: AbortSignal },
+): Promise<{
+  request(
+    command: string,
+    input?: unknown,
+    options?: {
+      signal?: AbortSignal;
+      transfer?: Transferable[];
+      timeout?: number;
+    },
+  ): Promise<unknown>;
+  close(): Promise<void>;
+}>;
 export type JSONSafe =
-  | string
-  | number
-  | boolean
-  | null
-  | { readonly [key: string]: JSONSafe }
-  | readonly JSONSafe[];
-
-export interface KeyPair {
-  readonly publicKey: string;
-  readonly privateKey: string;
-}
-
-export function generateKeys(): Promise<KeyPair>;
-export function encrypt(data: unknown, publicKey: string): string;
-export function decrypt(data: string, privateKey: string): unknown;
-export function loadKeys(basePath: string): Promise<KeyPair>;
-
-export interface KeyFiles {
-  read(dir: string, filename: string): Promise<string | null>;
-  write(dir: string, filename: string, content: string): Promise<void>;
-}
-
-export function memoizeLast<T>(fn: (pem: string) => T): (pem: string) => T;
-export function loadKeyPair(
-  files: KeyFiles,
-  generateKeys: () => Promise<KeyPair>,
-  basePath: string,
-): Promise<KeyPair>;
-
-export type CrdtDelta = Record<string, unknown>;
-
-export interface CrdtStamp {
-  readonly time: number;
-  readonly replica: string;
-}
-
-export interface LwwRegister {
-  readonly $lww: CrdtStamp & { readonly value: JSONSafe };
-}
-
-export type CrdtCounts = { readonly [replica: string]: number };
-
-export interface CrdtCounter {
-  readonly $counter: { readonly inc?: CrdtCounts; readonly dec?: CrdtCounts };
-}
-
-export type CrdtSetItem = string | number | boolean | null;
-
-export type CrdtValue =
-  LwwRegister | CrdtCounter | readonly CrdtSetItem[] | CrdtState;
-
-export interface CrdtState {
-  readonly [key: string]: CrdtValue;
-}
-
-export function diff(source: unknown, target: unknown): CrdtDelta;
-export function merge(source: unknown, delta: unknown): unknown;
-export function apply(source: unknown, deltas: readonly unknown[]): unknown;
-export function materialize(state: unknown): unknown;
-export function latestTime(state: unknown): number;
-export function assign(
-  fields: Record<string, unknown>,
-  stamp: CrdtStamp,
-): CrdtState;
-export function increment(
-  state: unknown,
-  path: readonly string[],
-  amount: number,
-  replica: string,
-): CrdtState;
-export function isDelta(delta: unknown): delta is CrdtState;
-export function emitError(emitter: Emitter, error: Error): void;
-
-export interface Delta {
-  readonly id: string;
-  readonly entity: string;
-  readonly target: string;
-  readonly data: CrdtState;
-}
-
-export interface LogEntries {
-  readonly deltas: readonly Delta[];
-  readonly position: number;
-}
-
-export interface LogEvent extends LogEntries {
-  readonly origin: string;
-}
-
-export interface Link {
-  source: string;
-  pulled: number;
-  pushed: number;
-}
-
-export interface ReplicaOptions {
-  path?: string;
-  validate?: (delta: Delta) => boolean;
-}
-
-export class Replica extends Emitter {
-  constructor(options?: ReplicaOptions);
-  readonly id: string;
-  readonly position: number;
-  readonly size: number;
-  readonly cleared: string[];
-
-  open(): Promise<Replica>;
-  get(target: string): Record<string, unknown> | null;
-  state(target: string): CrdtState | null;
-  keys(entity?: string): IterableIterator<string>;
-  since(position?: number, limit?: number): LogEntries;
-  origin(position: number): string;
-  assign(
-    entity: string,
-    target: string,
-    fields: Record<string, unknown>,
-  ): Delta | null;
-  increment(
-    entity: string,
-    target: string,
-    path: readonly string[],
-    amount?: number,
-  ): Delta | null;
-  merge(deltas: readonly unknown[], origin?: string): Delta[];
-  getLink(name: string): Link;
-  setLink(name: string, link: Link): void;
-  clear(): Promise<void>;
-  save(): Promise<void>;
-
-  on(event: 'log', listener: (event: LogEvent) => void): void;
-  on(event: 'clear', listener: () => void): void;
-  on(event: 'error', listener: (error: Error) => void): void;
-  on(event: string, listener: (...args: any[]) => void): void;
-}
-
-export interface Block<T = unknown> {
-  prev: string;
-  timestamp: number;
-  data: T;
-}
-
-export function calculateHash(data: JSONSafe): string;
-
-export interface Blockchain {
-  readonly path: string;
-  tailHash: string;
-
-  writeChain(): Promise<void>;
-  addBlock(data: unknown): Promise<string>;
-  writeBlock(block: Block): Promise<string>;
-  readBlock(hash: string): Promise<Block>;
-  validate(options?: { last?: number; from?: string }): Promise<boolean>;
-}
-
-export interface BlockchainConstructor {
-  readonly prototype: Blockchain;
-  new (basePath: string): Promise<Blockchain>;
-}
-
-export const Blockchain: BlockchainConstructor;
-
-export interface ContractContext {
-  storage: Storage;
-  chain?: Blockchain;
-}
-
-export type ContractExecuteArgs = { id: string } & Record<string, unknown>;
-
-export type ContractProcedure = (
-  reader: DataReader,
-  args: ContractExecuteArgs,
-) => unknown | Promise<unknown>;
-
-export class DataReader {
-  constructor(storage: Storage);
-  get(id: string): Promise<unknown>;
-}
-
-export class SmartContract {
-  constructor(name: string, proc: ContractProcedure, context: ContractContext);
-  readonly name: string;
-
-  execute(args: ContractExecuteArgs): Promise<unknown>;
-
-  static save(
+  null | boolean | number | string | JSONSafe[] | { [key: string]: JSONSafe };
+export interface FileSystem {
+  readonly root: string;
+  estimate?(): Promise<import('./lib/binary').BinaryStorageEstimate | null>;
+  readonly partSize: number;
+  readonly indexedDB?: boolean;
+  read(folder: string, name: string): Promise<string | undefined>;
+  write(
+    folder: string,
     name: string,
-    chain: Blockchain,
-    proc: ContractProcedure,
-  ): Promise<string>;
-  static load(hash: string, context: ContractContext): Promise<SmartContract>;
+    text: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
+  remove(folder: string, name: string): Promise<void>;
+  list(folder: string): Promise<string[]>;
+  readFolder?(folder: string): Promise<{
+    names: string[];
+    read(name: string): Promise<string | undefined>;
+  }>;
+  lock<T>(
+    key: string,
+    mode: 'exclusive' | 'shared',
+    fn: () => Awaitable<T>,
+    options?: { signal?: AbortSignal },
+  ): Promise<T>;
+  tryLock<T>(key: string, fn: (held: boolean) => Awaitable<T>): Promise<T>;
+  binary: {
+    read(
+      folder: string,
+      id: string,
+      offset: number,
+      length: number,
+    ): Promise<Uint8Array>;
+    write(
+      folder: string,
+      id: string,
+      offset: number,
+      bytes: Uint8Array,
+      options?: { signal?: AbortSignal; transfer?: boolean },
+    ): Promise<void>;
+    /**
+     * Exact blocks of blockSize, with a shorter final block when needed.
+     * Cancellation waits for any active read before releasing resources.
+     */
+    stream(
+      folder: string,
+      id: string,
+      offset: number,
+      length: number,
+      blockSize: number,
+    ): ReadableStream<Uint8Array>;
+    open?(
+      folder: string,
+      id: string,
+    ): {
+      read(offset: number, length: number): Promise<Uint8Array>;
+      /** Same block and cancellation contract as binary.stream. */
+      stream(
+        offset: number,
+        length: number,
+        blockSize: number,
+      ): ReadableStream<Uint8Array>;
+      blob?(size: number, type: string): Promise<Blob>;
+    };
+    size(folder: string, id: string): Promise<number>;
+    truncate(folder: string, id: string, size: number): Promise<void>;
+    remove(folder: string, id: string): Promise<void>;
+    bodies(folder: string): Promise<string[]>;
+  };
+  close(): Promise<void>;
 }
-
-export type SchemaEntity = { readonly [fieldName: string]: unknown };
-export type SchemaEntities =
-  { readonly [entityName: string]: SchemaEntity } | Map<string, SchemaEntity>;
-
-export interface Schema {
-  entities?: SchemaEntities;
-  readonly [key: string]: unknown;
-}
-
+export function createMemoryFiles(): FileSystem;
+export function openFiles(
+  path: string,
+  options?: StorageOptions,
+): Promise<FileSystem>;
 export interface StorageOptions {
   path?: string;
   name?: string;
+  memory?: boolean;
+  durable?: boolean;
+  files?: FileSystem;
   schema?: Schema;
-}
-
-export interface StorageDataOptions {
-  encrypted?: boolean;
-}
-
-export interface SyncEntries extends LogEntries {
-  readonly source: string;
-}
-
-export interface PullReply extends SyncEntries {
-  readonly more: boolean;
-  readonly cleared: readonly string[];
-}
-
-export interface PushReply {
-  readonly source: string;
-  readonly position: number;
-  readonly applied: number;
-}
-
-export interface SyncClient {
-  emit(name: string, data: unknown): unknown;
-  on(name: 'close', listener: () => void): void;
-}
-
-export interface SyncContext {
-  client?: SyncClient | null;
-}
-
-export interface SyncApi {
-  subscribe(args?: unknown, context?: SyncContext): Promise<boolean>;
-  pull(args: { source?: string; position?: number }): Promise<PullReply>;
-  push(args: { deltas: readonly unknown[] }): Promise<PushReply>;
-}
-
-export interface SyncServiceOptions {
-  unit?: string;
-  name?: string;
-}
-
-export class SyncService {
-  constructor(replica: Replica, options?: SyncServiceOptions);
-  readonly api: SyncApi;
-  close(): void;
-}
-
-export interface MetacomUnitLike {
-  on(name: string, listener: (data: never) => void): void;
-  off(name: string, listener?: (data: never) => void): void;
-  listeners(name: string): Function[];
-  readonly [method: string]: unknown;
-}
-
-export interface MetacomLike {
-  readonly active: boolean;
-  readonly api: { readonly [unit: string]: MetacomUnitLike };
-  load(...units: string[]): Promise<void>;
-  on(name: 'open', listener: () => void): void;
-  off(name: 'open', listener?: () => void): void;
-}
-
-export interface UplinkOptions {
-  unit?: string;
-  name?: string;
-  clear?: 'follow' | 'resend';
-}
-
-export class Uplink extends Emitter {
-  constructor(replica: Replica, metacom: MetacomLike, options?: UplinkOptions);
-  readonly link: Link;
-  start(): void;
-  stop(): void;
-  sync(): Promise<boolean>;
-  pull(): Promise<boolean>;
-  flush(): Promise<boolean>;
-  on(event: 'error', listener: (error: Error) => void): void;
-  on(event: string, listener: (...args: any[]) => void): void;
-}
-
-export interface Storage {
-  readonly schema: Schema | null;
-  readonly chain: Blockchain;
-
-  saveData(
+  /** Initialize the audit chain at open. Entity policies select audited writes. */
+  audit?: boolean;
+  unlockKey?: CryptoKey;
+  signer?: Signer & { epoch?: number; version?: number };
+  resolveSigner?: (
     id: string,
-    data: unknown,
-    options?: StorageDataOptions,
-  ): Promise<void>;
-  loadData(id: string): Promise<unknown | null>;
-  validate(options?: { last?: number; from?: string }): Promise<boolean>;
-  insert(data: unknown): Promise<string>;
-  has(id: string): Promise<boolean>;
-  get(id: string): Promise<unknown>;
-  set(id: string, data: unknown): Promise<void>;
-  delete(id: string): Promise<void>;
-  update(id: string, delta: unknown): Promise<void>;
-  swap(id: string, changes: unknown, prev: unknown): Promise<boolean>;
-  record(id: string): Promise<Storage.StorageRecord>;
-  hasRecord(id: string): boolean;
-  referenceFields(type: string): string[];
+    version: number,
+    meta: RecordMeta,
+    epoch: number,
+  ) => Awaitable<CryptoKey | null>;
+  checkpointSigner?: Signer;
+  checkpoints?: ConstructorParameters<typeof Checkpoints>[2];
+  retention?: unknown;
+  binary?: BinaryOptions;
+  cacheEntries?: number;
+  cacheBytes?: number;
+  journalEntries?: number;
+  journalAgeMs?: number;
+  journalBytes?: number;
+  validate?: (
+    entity: string,
+    data: RecordFields,
+    previous: RecordFields | null,
+  ) => Awaitable<boolean | void>;
 }
-
-export interface RecordUpdate {
-  data: unknown;
-  delta: Record<string, unknown>;
+export interface Snapshot<T extends RecordFields = RecordFields> {
+  id: string;
+  entity: string;
+  scope: string;
+  strategy: RecordStrategy;
+  schema: number;
+  revision: string;
+  heads: string[];
+  data: T;
 }
-
-export interface GsRecord {
-  readonly id: string;
-  on(event: 'update', listener: (event: RecordUpdate) => void): void;
-  data(): Promise<unknown>;
-  delta(): Record<string, unknown>;
-  save(): Promise<void>;
-  delete(): Promise<void>;
+export interface RecordMeta extends Omit<Snapshot, 'data'> {
+  seq: number;
+  sync: 'sync' | 'local';
+  deleted: boolean;
+  checksum: string;
+  audit: string | null;
+  encrypted: string | null;
+  proof?: {
+    keyId: string;
+    version: number;
+    epoch: number;
+    serial: number;
+    parent: string | null;
+    signature: string;
+  };
 }
-
-declare class GsCollection {
-  constructor(storage: Storage, name: string);
-  readonly name: string;
-  insert(data: unknown): Promise<GsRecord>;
-  get(id: string): Promise<unknown | null>;
-  delete(id: string): Promise<void>;
-  update(id: string, delta: unknown): Promise<void>;
-  record(id: string): Promise<GsRecord>;
+export interface MutationOptions {
+  id?: string;
+  entity?: string;
+  scope?: string;
+  revision?: string | null;
+  parents?: string[];
+  sync?: 'local' | 'sync';
+  sign?: boolean;
+  signal?: AbortSignal;
 }
-
-declare const GsRecordCtor: {
-  readonly prototype: GsRecord;
-  new (id: string, storage: Storage): Promise<GsRecord>;
-};
-
-export interface StorageConstructor {
-  readonly prototype: Storage;
-  new (options?: StorageOptions): Promise<Storage>;
-  Collection: typeof GsCollection;
-  Record: typeof GsRecordCtor;
+export interface StorageEvent {
+  id: string;
+  entity: string;
+  scope: string;
+  revision: string;
+  deleted: boolean;
+  sync: 'local' | 'sync';
+  origin: string;
+  delta: RecordFields | null;
 }
-
-export const Storage: StorageConstructor;
-
-export namespace Storage {
-  export type StorageRecord = GsRecord;
-  export type StorageCollection = GsCollection;
+export interface Mutation {
+  op: 'insert' | 'set' | 'update' | 'delete' | 'increment' | 'swap';
+  id?: string;
+  data?: unknown;
+  options?: MutationOptions;
 }
-
 export function open(options?: StorageOptions): Promise<Storage>;
+export class Storage {
+  static readonly Record: typeof import('./lib/views').Record;
+  static readonly Reference: typeof import('./lib/views').Reference;
+  static readonly Collection: typeof Collection;
+  referenceFields(name: string): string[];
+  constructor(files: FileSystem, options: StorageOptions);
+  open(): Promise<this>;
+  readonly replica: string;
+  readonly generation: number;
+  readonly schema: Schema | null;
+  readonly binary: BinaryStore;
+  readonly keys: KeyStore;
+  readonly chain: Pick<
+    Blockchain,
+    'id' | 'head' | 'readBlock' | 'validate'
+  > | null;
+  readonly checkpoints: Checkpoints | null;
+  readonly sync: Synchronization;
+  collection<T extends RecordFields = RecordFields>(
+    name: string,
+  ): Collection<T>;
+  entity(name: string): Entity;
+  readRecord<T extends RecordFields = RecordFields>(
+    id: string,
+    options?: { revision?: string },
+  ): Promise<Snapshot<T> | null>;
+  get<T extends RecordFields = RecordFields>(
+    id: string,
+    options?: { revision?: string },
+  ): Promise<T | null>;
+  has(id: string): Promise<boolean>;
+  metadata(id: string): Promise<RecordMeta | null>;
+  heads(id: string): Promise<string[]>;
+  insert(data: RecordFields, options?: MutationOptions): Promise<string>;
+  set(
+    id: string,
+    data: RecordFields,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  update(
+    id: string,
+    fields: RecordFields,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  delete(id: string, options?: MutationOptions): Promise<string | false>;
+  increment(
+    id: string,
+    field: string,
+    amount?: number,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  swap(
+    id: string,
+    changes: RecordFields,
+    expected?: RecordFields,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  mutate(
+    commands: readonly Mutation[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Array<{ id: string; revision: string | false }>>;
+  joinDelta(
+    id: string,
+    delta: CrdtState,
+    options: MutationOptions & { sync: 'local' },
+  ): Promise<string | false>;
+  setPolicy(
+    id: string,
+    policy: 'local' | 'sync',
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  evict(
+    id: string,
+    options?: MutationOptions & {
+      remoteAvailable?: (meta: RecordMeta) => Awaitable<boolean>;
+    },
+  ): Promise<boolean>;
+  on(name: 'change', listener: (event: StorageEvent) => void): this;
+  on(name: string, listener: (event: any) => void): this;
+  off(name: string, listener: (event: any) => void): this;
+  subscribe(id: string, listener: (event: StorageEvent) => void): () => void;
+  record<T extends RecordFields = RecordFields>(
+    id: string,
+  ): Promise<RecordView<T> | null>;
+  query<T extends RecordFields = RecordFields>(
+    query: Query,
+    options?: {
+      permit?: (
+        meta: Pick<
+          RecordMeta,
+          | 'id'
+          | 'entity'
+          | 'scope'
+          | 'strategy'
+          | 'schema'
+          | 'revision'
+          | 'deleted'
+        >,
+        data: T,
+      ) => Awaitable<boolean>;
+    },
+  ): Promise<QueryResult<T>>;
+  merge(
+    id: string,
+    left: string,
+    right: string,
+    options?: MutationOptions,
+  ): Promise<{ hash?: string | null; conflicts?: unknown[]; reason?: string }>;
+  compact(id: string, retain?: string[]): Promise<{ removed: number }>;
+  collectBinary(
+    namespace: string,
+    options?: BinaryCollectionOptions,
+  ): Promise<BinaryCollectionResult>;
+  describeHistory(id: string): Promise<{
+    heads: string[];
+    order: string[];
+    missing: string[];
+    incomplete: boolean;
+  }>;
+  upgrade(
+    entity: string,
+    options: {
+      from: number;
+      to: number;
+      transform(data: RecordFields): RecordFields;
+    },
+  ): Promise<number>;
+  audit(data: unknown): Promise<string>;
+  seal(now?: number): ReturnType<Checkpoints['seal']>;
+  validate(options?: ValidationOptions): Promise<boolean | ChainValidation>;
+  close(): Promise<void>;
+}
+
+export interface GrantRule {
+  scope?: string;
+  entity?: string;
+  namespace?: string;
+  /** For binaries, prefixes and IDs match the algorithm-qualified hash key. */
+  prefix?: string;
+  ids?: readonly string[];
+  fields?: Record<string, string | number | boolean | null>;
+  sync?: boolean;
+  read?: boolean;
+  write?: boolean;
+  delete?: boolean;
+}
+type Right = 'read' | 'write' | 'delete';
+type Resource =
+  { id: string; scope?: string; entity?: string } | BinaryReference;
+export interface GrantOptions {
+  signal?: AbortSignal;
+  client?: object;
+  cipher?: CryptoKey;
+  validate?(
+    meta: Resource,
+    data: unknown,
+    previous: unknown,
+  ): Awaitable<boolean>;
+  filter?(meta: Resource, data: unknown): Awaitable<boolean>;
+  resource?(right: Right, ref: BinaryReference): Awaitable<boolean>;
+  verifyBinary?(
+    ref: SealedBinaryReference,
+    read: import('./lib/binary').BinaryRead,
+  ): Awaitable<boolean>;
+  publishedBinary?(ref: SealedBinaryReference): Awaitable<void>;
+}
+export interface Access {
+  readonly token: string;
+  readonly signal: AbortSignal;
+  readonly needsData: boolean;
+  readonly cipher: CryptoKey | null;
+  permit(right: Right, resource: Resource, data?: unknown): boolean;
+  assert(right: Right, resource: Resource, data?: unknown): void;
+  canRead(meta: Resource, data?: unknown): Promise<boolean>;
+  validate(meta: Resource, data: unknown, previous: unknown): Promise<void>;
+  allowHistory(meta: Resource): boolean;
+  binary(right: Right, ref: BinaryReference): Promise<void>;
+}
+export class Permissions {
+  grant(rules: readonly GrantRule[], options?: GrantOptions): string;
+  revoke(token: string): boolean;
+  revokeClient(client: object): number;
+  use(token: string, context: { client?: object; peer?: object }): Access;
+  static local(rules: readonly GrantRule[], options?: GrantOptions): Access;
+}
+export interface Selection {
+  scope?: string;
+  entity?: string;
+  ids?: string[];
+  prefix?: string;
+}
+export interface RevisionOffer {
+  readonly id: string;
+  readonly revision: string;
+}
+export interface RevisionBatch {
+  readonly nodes: readonly {
+    readonly hash: string;
+    readonly node: unknown;
+    readonly cut: string | null;
+  }[];
+  readonly cursor: string | null;
+}
+export type FetchRevisionNodes = (
+  offer: RevisionOffer,
+  cursor: string | null,
+  known: readonly string[],
+  have: readonly string[],
+) => Promise<RevisionBatch>;
+export interface SyncPage {
+  records: unknown[];
+  cursor: object;
+  more: boolean;
+}
+/** Durable remote journal position returned by a successful import RPC. */
+export interface SyncWatermark {
+  epoch: string;
+  seq: number;
+}
+export interface SyncBoundary extends SyncWatermark {
+  replica: string;
+  anchor: Checkpoint | null;
+  evidence?: unknown[];
+}
+export interface SyncRecovery {
+  approve: true;
+  anchor?: Checkpoint;
+  replica?: string;
+}
+export interface SyncOptions {
+  anchorIssuer?: import('./lib/checkpoints').CheckpointIssuer;
+  access: Access;
+  token: string;
+  selection?: Selection;
+  peer?: string;
+  policyId?: string;
+  unit?: string;
+  key?: CryptoKey;
+  direction?: 'push' | 'pull' | 'both';
+  mode?: 'manual' | 'live';
+  interval?: number;
+  verify?(boundary: SyncBoundary): Awaitable<boolean>;
+  verifyAnchor?(anchor: unknown): Awaitable<boolean>;
+  compareAnchor?(
+    previous: unknown,
+    next: unknown,
+    evidence?: unknown[],
+  ): Awaitable<string>;
+  checkpointKey?: CryptoKey;
+  verifyRecovery?(
+    previous: Checkpoint | null,
+    next: SyncRecovery,
+  ): Awaitable<boolean>;
+  allowReset?: boolean;
+}
+export interface SyncState {
+  status: 'detached' | 'attaching' | 'active' | 'suspended' | 'closing';
+  reason: string;
+}
+export interface PeerSession extends SyncState {
+  readonly signal: AbortSignal;
+  run(): Promise<void>;
+  close(): Promise<void>;
+}
+type BinaryTransferConnection =
+  | { connection?: undefined }
+  | {
+      connection: object;
+      access: Access;
+      token: string;
+      unit?: string;
+      key?: CryptoKey;
+    };
+export class Synchronization {
+  constructor(storage: Storage);
+  anchor(): Promise<import('./lib/checkpoints').AnchorReceipt | null>;
+  invokeContract(
+    request: import('./lib/contract').InvokeContract,
+  ): Promise<import('./lib/contract').InvocationReference>;
+  contractEvidence(
+    request: import('./lib/contract').InvocationReference,
+  ): Promise<import('./lib/contract').EvidenceResponse>;
+  readonly state: SyncState;
+  attach(connection: object, options: SyncOptions): Promise<SyncState>;
+  switch(connection: object, options: SyncOptions): Promise<SyncState>;
+  detach(): Promise<void>;
+  sync(): Promise<void>;
+  recover(options: SyncRecovery): Promise<void>;
+  exchange(connection: object, options: SyncOptions): Promise<PeerSession>;
+  exportPage(
+    cursor: object | null,
+    options: {
+      access: Access;
+      selection?: Selection;
+      snapshots?: boolean;
+      limit?: number;
+    },
+  ): Promise<SyncPage>;
+  revisionNodes(
+    offer: RevisionOffer,
+    cursor: string | null,
+    options: {
+      access: Access;
+      known?: readonly string[];
+      have?: readonly string[];
+    },
+  ): Promise<RevisionBatch>;
+  importPage(
+    records: unknown[],
+    options: {
+      access: Access;
+      signal?: AbortSignal;
+      selection?: Selection;
+      revisionNodes?: FetchRevisionNodes;
+    },
+  ): Promise<boolean>;
+  confirmed(
+    record: Pick<RecordMeta, 'id' | 'entity' | 'scope' | 'revision'>,
+  ): Promise<boolean>;
+  download(
+    reference: BinaryReference,
+    options?: BinaryTransferConnection & {
+      destination?: BinaryReference;
+      /** Keep incomplete receipt ranges for a retry. Defaults to true. */
+      retainPartial?: boolean;
+      signal?: AbortSignal;
+      published?(ref: SealedBinaryReference): Awaitable<void>;
+    },
+  ): Promise<SealedBinaryReference>;
+  upload(
+    reference: BinaryReference,
+    options?: BinaryTransferConnection & {
+      source?: BinaryReference;
+      signal?: AbortSignal;
+    },
+  ): Promise<SealedBinaryReference>;
+}
+export function registerStorage(
+  host: { register(unit: string, api: object): unknown },
+  storage: Storage,
+  options: {
+    /** Register only grants and the shared binary manifest/range methods. */
+    binaryOnly?: boolean;
+    permissions: Permissions;
+    unit?: string;
+    authorizeContract?(
+      request: import('./lib/contract').ContractAuthorization,
+      context: object,
+      access: Access,
+    ): Awaitable<boolean>;
+    resolveCheckpointKey?(
+      commitment: object,
+      context: object,
+    ): Awaitable<import('./lib/checkpoints').CheckpointIssuer | null>;
+    publishBinary?(
+      ref: BinaryReference,
+      context: object,
+      read: (offset: number, length: number) => Promise<Uint8Array>,
+    ): Awaitable<boolean>;
+  },
+): { unit: string; close(): Promise<void> };
+export type CrdtState = Record<string, unknown>;
+export interface CrdtStamp {
+  time: number;
+  replica: string;
+}
+export const KINDS: CrdtKind[];
+export function diff(source: CrdtState, target: CrdtState): CrdtState;
+export function merge(source: CrdtState, delta: CrdtState): CrdtState;
+export function materialize(state: CrdtState): RecordFields;
+export function isDelta(value: unknown): value is CrdtState;
+export function assign(fields: RecordFields, stamp: CrdtStamp): CrdtState;
+export function latestTime(state: CrdtState): number;
+export function createUuid(): string;
+export function canonical(value: unknown): string;
+export function digest(domain: string, value: unknown): Promise<string>;
+export interface Hash {
+  update(chunk: string | Uint8Array): this;
+  digest(format: 'hex'): string;
+}
+export function createHash(algorithm: 'sha256'): Hash;
