@@ -50,3 +50,19 @@ test('JSON state files are missing or corrupt', async () => {
     code: 'ECORRUPT',
   });
 });
+
+test('open refuses a file system without a contract member', async () => {
+  const { open } = require('..');
+  const files = createMemoryFiles();
+  await assert.rejects(open({ files: { ...files, move: undefined } }), {
+    name: 'TypeError',
+    message: 'File system lacks move()',
+  });
+  const binary = { ...files.binary, bodies: undefined };
+  await assert.rejects(open({ files: { ...files, binary } }), {
+    name: 'TypeError',
+    message: 'File system lacks binary.bodies()',
+  });
+  const storage = await open({ files });
+  await storage.close();
+});

@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { open, createMemoryFiles } = require('..');
 const { IdbIndex } = require('../lib/index-idb.js');
 const { IndexSet, normalizeIndexes } = require('../lib/indexes.js');
 const { MemoryIndex, encodeKey } = require('../lib/indexes.js');
@@ -307,7 +308,106 @@ for (const medium of ['memory', 'indexeddb']) {
     assert.deepEqual(allowed, next);
     assert.equal(reads, 86);
   });
+
+  test(`ordered pages read only selected records (${medium})`, async (t) => {
+    if (medium === 'indexeddb') install(t);
+    const memory = createMemoryFiles();
+    let reads = 0;
+    const files = {
+      ...memory,
+      indexedDB: medium === 'indexeddb',
+      read(folder, ...args) {
+        if (folder.startsWith('records/')) reads++;
+        return memory.read(folder, ...args);
+      },
+    };
+    const entity = 'Item';
+    const fields = { kind: '?string', n: 'number' };
+    const indexes = ['kind', 'n'];
+    const schema = { entities: { Item: { fields, indexes } } };
+    const storage = await open({ files, cacheEntries: 0, schema });
+    t.after(() => storage.close());
+    const ids = [];
+    const values = ['a', 'a', 'a', 'a￿', 'b', null, undefined];
+    for (const n of [3, 6, 2, 1, 4, 0, 5]) {
+      const scope = n === 1 ? 'other' : 'main';
+      const id = compoundId('item', scope, String(n));
+      const data = n === 6 ? { n } : { kind: values[n], n };
+      ids[n] = await storage.insert(data, { entity, scope, id });
+    }
+    const base = { entity, sort: 'kind', scope: 'main' };
+    const query = (options, permit) =>
+      storage.query({ ...base, ...options }, { permit });
+    const check = async (options, expected, total = expected.length) => {
+      reads = 0;
+      const result = await query(options);
+      assert.deepEqual(
+        result.items.map((row) => row.id),
+        expected,
+      );
+      assert.equal(result.total, total);
+      assert.equal(result.truncated, false);
+      assert.equal(result.cursor, null);
+      assert.equal(reads, expected.length);
+    };
+    const scoped = [ids[0], ids[2]].sort();
+    const all = [...scoped, ids[1]].sort();
+    await query({ where: { kind: 'a' } });
+    assert.equal((await storage.usage()).areas.indexes.medium, medium);
+    await check({}, [ids[6], ids[5], ...scoped, ids[3], ids[4]]);
+    await check({ scope: null, where: { kind: 'a' } }, all);
+    const where = { kind: { gt: '', lt: 'b' } };
+    await check({ where, offset: 1, limit: 1 }, [scoped[1]], 3);
+    await check({ where, offset: 5 }, [], 3);
+    await check({ where, limit: 0 }, [], 3);
+    await check({ where: { kind: { prefix: 'a￿' } } }, [ids[3]]);
+    await check({ where: { kind: { prefix: 'a', gt: 'a' } } }, [ids[3]]);
+    await check({ where: { kind: { prefix: 'a', lte: 'a' } } }, scoped);
+    await check({ where: { kind: { prefix: 'a', gte: 'b' } } }, []);
+    await check({ where: { kind: { gte: 'b', lt: 'a' } } }, []);
+    await check(
+      { sort: 'n', where: { n: { gt: 2, lte: 4 } } },
+      ids.slice(3, 5),
+    );
+    const allowed = await query(
+      { where, limit: 1 },
+      (meta) => meta.id === ids[3],
+    );
+    assert.equal(allowed.total, 1);
+    assert.equal(allowed.items[0].id, ids[3]);
+    await storage.update(ids[3], { kind: 'a' });
+    await storage.delete(ids[0]);
+    await check({ where }, [ids[2], ids[3]].sort());
+    await check({ scope: null, where }, ids.slice(1, 4).sort());
+  });
 }
+
+test('older array values disable index counts across reopens', async (t) => {
+  install(t);
+  const files = {
+    ...createMemoryFiles(),
+    indexedDB: true,
+    close: async () => {},
+  };
+  const entity = 'Item';
+  const start = (version, kind) => {
+    const Item = { version, fields: { kind }, indexes: ['kind'] };
+    return open({ files, schema: { entities: { Item } } });
+  };
+  const source = await start(1, 'array');
+  const id = await source.insert({ kind: ['a', 'b'] }, { entity });
+  await source.close();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const storage = await start(2, 'string');
+    if (attempt === 0) await storage.insert({ kind: 'z' }, { entity });
+    const page = await storage.query({ entity, sort: 'kind' });
+    assert.equal(page.total, 2);
+    assert.equal(page.items.length, 2);
+    assert.equal(page.items[1].id, id);
+    assert.equal((await storage.usage()).areas.indexes.medium, 'indexeddb');
+    await storage.close();
+  }
+});
 
 test('a version 2 index is rebuilt for ordered pages', async (t) => {
   const fake = install(t);

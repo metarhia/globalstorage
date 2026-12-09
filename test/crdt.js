@@ -329,6 +329,17 @@ test('a field deletion in one part retires older content of another', () => {
   }
 });
 
+test('or-set is the only add-wins set kind', async () => {
+  assert.equal(KINDS.includes('aw-set'), false);
+  assert.throws(() => change({}, path, 'aw-set', ['x'], stamp(1)), TypeError);
+  assert.throws(() => setAdd({}, path, 'aw-set', ['x'], stamp(1)), TypeError);
+  const { open } = require('..');
+  const fields = { tags: { type: 'array', crdt: 'aw-set' } };
+  const schema = { entities: { Note: { fields } } };
+  const message = /Unknown CRDT of Note.tags/;
+  await assert.rejects(open({ memory: true, schema }), message);
+});
+
 test('a join drops the repeats of a set that is not valid', () => {
   const joined = merge(
     { tags: { $gset: ['a', 'a', 'c'] } },

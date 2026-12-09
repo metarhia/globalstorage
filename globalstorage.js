@@ -1,9 +1,11 @@
 'use strict';
 
+const { Storage, open } = require('./lib/storage.js');
 const { installStorageOwner } = require('./lib/root-owner.js');
 const { connectStorageOwner } = require('./lib/root-owner.js');
 const { attachStorageIo, serveStorageIo } = require('./lib/root-owner.js');
 const { Reference, Record, Collection } = require('./lib/views.js');
+const { SmartContract, DataReader } = require('./lib/contract.js');
 const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');
 const { BinaryStore } = require('./lib/binary.js');
 const { serveMedia } = require('./lib/media.js');
@@ -27,6 +29,8 @@ const { sealBytes, openBytes, sealJson, openJson } = crypto;
 const { sealEnvelope, openEnvelope, deriveSessionKeys } = crypto;
 
 module.exports = {
+  Storage,
+  open,
   installStorageOwner,
   connectStorageOwner,
   attachStorageIo,
@@ -34,6 +38,8 @@ module.exports = {
   Reference,
   Record,
   Collection,
+  SmartContract,
+  DataReader,
   KeyStore,
   verifyKeyHistory,
   BinaryStore,

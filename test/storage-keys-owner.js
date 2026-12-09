@@ -1,0 +1,81 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { performance } = require('node:perf_hooks');
+
+const { open } = require('..');
+const { installStorageBrowser, openOwner } = require('./utils/owner.js');
+const { takeOver, within, isPending, until } = require('./utils/owner.js');
+const { createUnlockKey } = require('./utils/keys.js');
+
+const LOCKED = { code: 'ELOCKED' };
+const NO_CLOSE = { close: false };
+const schema = {
+  entities: {
+    Log: { fields: { text: 'string' }, sign: 'required' },
+    Note: { text: 'string' },
+    Secret: { strategy: 'mutable', encrypt: 'data' },
+  },
+};
+
+// Every boundary is timed from its start to its end
+const timeBoundaries = (files) => {
+  const spans = [];
+  const protect = (task, options) =>
+    files.protect(async () => {
+      const start = performance.now();
+      try {
+        return await task();
+      } finally {
+        spans.push(performance.now() - start);
+      }
+    }, options);
+  return { files: { ...files, protect }, spans };
+};
+
+test('a locked key fails fast inside a browser boundary', async (t) => {
+  const browser = installStorageBrowser(t);
+  const path = `keys-${crypto.randomUUID()}`;
+  const files = await openOwner(t, browser.context('tab'), path, NO_CLOSE);
+  const timed = timeBoundaries(files);
+  const unlockKey = await createUnlockKey();
+  const signer = { keyId: 'chain' };
+  const options = { files: timed.files, schema, signer, unlockKey };
+  const storage = await open(options);
+  t.after(() => storage.close());
+  await storage.keys.loadOrCreate('chain', 'sign');
+  await storage.keys.loadOrCreate('data', 'data');
+  await storage.insert({ text: 'a' }, { entity: 'Log' });
+  await storage.keys.lock();
+  timed.spans.length = 0;
+  const logging = storage.insert({ text: 'b' }, { entity: 'Log' });
+  const hiding = storage.insert({ text: 'b' }, { entity: 'Secret' });
+  const note = await within(storage.insert({ text: 'n' }, { entity: 'Note' }));
+  assert.equal(await isPending(logging), true);
+  assert.equal(await isPending(hiding), true);
+  assert.ok(timed.spans.length > 0);
+  for (const span of timed.spans) assert.ok(span < 50, `${span} ms`);
+  await storage.keys.unlock(unlockKey);
+  await within(logging);
+  await within(hiding);
+  assert.deepEqual(await storage.get(note), { text: 'n' });
+  assert.equal((await storage.validate()).valid, true);
+});
+
+test('a replaced owner drops its keys at once', async (t) => {
+  const browser = installStorageBrowser(t);
+  const path = `keys-${crypto.randomUUID()}`;
+  const files = await openOwner(t, browser.context('tab'), path, NO_CLOSE);
+  const unlockKey = await createUnlockKey();
+  const storage = await open({ files, schema, unlockKey });
+  const named = await storage.keys.loadOrCreate('data', 'data');
+  const secret = await storage.insert({ text: 's' }, { entity: 'Secret' });
+  assert.ok(named.secretKey);
+  const next = await within(takeOver(t, browser, path, NO_CLOSE));
+  await until(() => files.owner.signal.aborted);
+  assert.throws(() => named.secretKey, LOCKED);
+  const reopened = await open({ files: next, schema, unlockKey });
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.get(secret), { text: 's' });
+});
