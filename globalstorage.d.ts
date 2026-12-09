@@ -1,11 +1,34 @@
-import type { BinaryReference, SealedBinaryReference } from './lib/binary';
-import type { RecordFields } from './lib/views';
-import type { CrdtKind } from './lib/schema';
+import type {
+  BinaryStore,
+  BinaryOptions,
+  BinaryReference,
+  SealedBinaryReference,
+} from './lib/binary';
+import type {
+  BinaryCollectionOptions,
+  BinaryCollectionResult,
+} from './lib/binary';
+import type { RecordView, RecordFields, Collection } from './lib/views';
+import type { Entity, Schema, RecordStrategy, CrdtKind } from './lib/schema';
+import type { SyncPolicy } from './lib/schema';
+import type { Query, QueryResult } from './lib/query';
+import type { KeyStore, Signer, KeySigner } from './lib/keys';
+import type { EntryLog, LogEntry } from './lib/entries';
+import type { EntryCopy } from './lib/entry-copies';
+import type {
+  PeriodChain,
+  PeriodClock,
+  PeriodOptions,
+  PeriodRecord,
+} from './lib/periods';
+
 export * from './lib/views';
 export type * from './lib/schema';
 export type * from './lib/query';
 export * from './lib/binary';
 export * from './lib/media';
+export { SmartContract, DataReader } from './lib/contract';
+export type * from './lib/contract';
 export { KeyStore, verifyKeyHistory } from './lib/keys';
 export type * from './lib/keys';
 export { verifyEntries, entryPath, skipOf } from './lib/entries';
@@ -115,6 +138,54 @@ export type JSONSafe =
 export type FileMeasure =
   | { name: string; kind: 'folder' }
   | { name: string; kind: 'file'; size: number; allocated: number | null };
+export type StorageUsageArea =
+  | 'records'
+  | 'revisions'
+  | 'entries'
+  | 'binaries'
+  | 'drafts'
+  | 'periods'
+  | 'indexes'
+  | 'keys'
+  | 'journals'
+  | 'metadata'
+  | 'temporary'
+  | 'unrecognized';
+export interface StorageUsageFigures {
+  /** Where the bytes live: files of the backend, process memory or IndexedDB. */
+  medium: 'files' | 'memory' | 'indexeddb';
+  /** Files counted, or 0 for indexes. */
+  files: number;
+  /**
+   * Index rows, only for the `indexes` area. A file index counts the rows
+   * of its page tree: key, record and order rows.
+   */
+  entries?: number;
+  /** Stored content bytes, `null` when unavailable. */
+  logical: number | null;
+  /** File sizes as the backend reports them, `null` when unavailable. */
+  observable: number | null;
+  /** Disk space allocated, `null` when the backend cannot tell. */
+  allocated: number | null;
+  /** True when any figure of the area is an estimate. */
+  estimated: boolean;
+}
+export interface StorageUsage {
+  root: string;
+  areas: Record<StorageUsageArea, StorageUsageFigures> & {
+    /** Top-level locations (up to three segments) that no area claims. */
+    unrecognized: StorageUsageFigures & { paths: string[] };
+  };
+  /** Sums of the known figures; `partial` when an area lacks some. */
+  total: {
+    files: number;
+    logical: number | null;
+    observable: number | null;
+    allocated: number | null;
+    estimated: boolean;
+    partial: boolean;
+  };
+}
 export interface FileSystem {
   readonly root: string;
   /** Capacity of the backend, or `null` when it has no capacity information. */
@@ -229,6 +300,430 @@ export interface StorageOptions {
   memory?: boolean;
   durable?: boolean;
   files?: FileSystem;
+  schema?: Schema;
+  unlockKey?: CryptoKey;
+  /**
+   * Runs before every protected key use; anything but `true` locks the key
+   * store and the use fails with `ELOCKED`.
+   */
+  validateUnlock?: () => boolean;
+  /**
+   * A signer with its own private key signs outside password protection.
+   * A key store signer names a `sign` key of `keys`; its version is
+   * resolved once per storage, and a locked store fails its signature with
+   * `ELOCKED`.
+   */
+  signer?: (Signer | KeySigner) & { epoch?: number; version?: number };
+  resolveSigner?: (
+    id: string,
+    version: number,
+    meta: RecordMeta,
+    epoch: number,
+  ) => Awaitable<CryptoKey | null>;
+  binary?: BinaryOptions;
+  cacheEntries?: number;
+  cacheBytes?: number;
+  journalEntries?: number;
+  journalAgeMs?: number;
+  journalBytes?: number;
+  /**
+   * Clock of entry periods in ms (default `Date.now`): an entry is
+   * accepted into the 5-minute UTC period of this time, or of the newest
+   * period accepted before when the clock went back or is held.
+   */
+  now?: () => number;
+  /**
+   * Clock of elapsed time in ms: `periods` hold when `now` runs ahead of
+   * it by more than a minute. Default: the system uptime in Node.js, which
+   * goes on in a suspend, `performance.now` in a browser.
+   */
+  elapsed?: () => number;
+  /**
+   * Signed hashes of periods over every entry log. A storage that has
+   * them opens only with this option; one with entries and without them
+   * cannot start them (`ECONFLICT`).
+   */
+  periods?: PeriodOptions;
+  /**
+   * How long a replica may go without acknowledging progress before it is
+   * absent (ms, default 30 days): retention stops keeping history for it.
+   */
+  absence?: number;
+  /**
+   * Pass `true` at the first open of a copy restored from a backup: it
+   * takes a new replica id, so its edits never reuse stamps, version dots
+   * or counters that the original issued after the backup. Its persisted
+   * indexes are rebuilt and its peers reconcile with a new replica.
+   */
+  restored?: boolean;
+  /**
+   * Local conflict resolvers that an entity names with
+   * `conflicts: { custom: name }`, or `resolve()` with `resolver`. Never
+   * code from a message; they should be deterministic.
+   */
+  resolvers?: Record<string, import('./lib/conflicts').ConflictResolver>;
+  /**
+   * A function of its arguments: it may run more than once for one write,
+   * and reads of other records inside it are not fenced.
+   */
+  validate?: (
+    entity: string,
+    data: RecordFields,
+    previous: RecordFields | null,
+  ) => Awaitable<boolean | void>;
+}
+export interface Snapshot<T extends RecordFields = RecordFields> {
+  id: string;
+  entity: string;
+  scope: string;
+  strategy: RecordStrategy;
+  schema: number;
+  revision: string;
+  heads: string[];
+  data: T;
+}
+export interface RecordMeta extends Omit<Snapshot, 'data'> {
+  seq: number;
+  /** `local`, or the policy of the record's collection. */
+  sync: SyncPolicy;
+  deleted: boolean;
+  checksum: string;
+  encrypted: string | null;
+  proof?: {
+    keyId: string;
+    version: number;
+    epoch: number;
+    serial: number;
+    parent: string | null;
+    signature: string;
+  };
+}
+export interface MutationOptions {
+  /**
+   * Globally unique object id across scopes and replicas. The generator
+   * chooses the format and is responsible for collision risk. Accepts any
+   * well-formed string of 1 to 1,024 UTF-8 bytes, compared exactly.
+   * Insert generates a UUID when absent. Invalid ids throw
+   * `TypeError('Invalid record id')`.
+   */
+  id?: string;
+  entity?: string;
+  scope?: string;
+  revision?: string | null;
+  parents?: string[];
+  /**
+   * This replica's edit session of the record (`session.session`): a
+   * versioned write takes the session's base as its parents, and a new
+   * record the session's entity and scope. Not with `parents`.
+   */
+  edit?: string;
+  /** `local`, or the collection's policy; anything else is `ESCHEMA`. */
+  sync?: SyncPolicy;
+  sign?: boolean;
+  signal?: AbortSignal;
+}
+export interface StorageEvent {
+  id: string;
+  entity: string;
+  scope: string;
+  revision: string;
+  deleted: boolean;
+  sync: SyncPolicy;
+  origin: string;
+  /**
+   * `null` for a deletion, a conflict, or a change of an encrypted entity
+   * that ended after its key session: such a change carries meta only.
+   */
+  delta: RecordFields | null;
+}
+export interface Mutation {
+  op: 'insert' | 'set' | 'update' | 'delete' | 'increment' | 'swap';
+  /** A record id: a well-formed string of 1 to 1,024 UTF-8 bytes. */
+  id?: string;
+  data?: unknown;
+  options?: MutationOptions;
+}
+export function open(options?: StorageOptions): Promise<Storage>;
+export class Storage {
+  referenceFields(name: string): string[];
+  constructor(files: FileSystem, options: StorageOptions);
+  open(): Promise<this>;
+  readonly replica: string;
+  readonly generation: number;
+  readonly schema: Schema | null;
+  readonly binary: BinaryStore;
+  readonly keys: KeyStore;
+  /** Null unless opened with `periods`. */
+  readonly periods: PeriodChain | null;
+  /** Refuses a `log` entity with `ESCHEMA`. */
+  collection<T extends RecordFields = RecordFields>(
+    name: string,
+  ): Collection<T>;
+  /**
+   * The entries of a `log` entity in a scope, by default the entity's. The
+   * node of `periods` orders the list, '' without them: the node, entity
+   * and scope name the list and its start.
+   */
+  entryLog(entity: string, scope?: string): EntryLog;
+  /**
+   * A copy of a list of a `log` entity that `node` (default '') orders,
+   * as it names itself in `periods`.
+   */
+  entryCopy(entity: string, scope?: string, node?: string): EntryCopy;
+  /**
+   * With period hashes, the writes of synchronized records in a scope:
+   * `{ id, revision }` under the operation `String(seq)` of each write,
+   * appended in its commit. Entity `changes`; read, find, prove and verify
+   * it as a list. `EINVALID` in a storage without period hashes.
+   */
+  changes(scope?: string): EntryLog;
+  entity(name: string): Entity;
+  /**
+   * Record ids are well-formed strings of 1 to 1,024 UTF-8 bytes, compared
+   * exactly. Reads of an invalid id return `null`, `false` or `[]`;
+   * mutations throw `TypeError('Invalid record id')`.
+   */
+  readRecord<T extends RecordFields = RecordFields>(
+    id: string,
+    options?: { revision?: string; signal?: AbortSignal },
+  ): Promise<Snapshot<T> | null>;
+  get<T extends RecordFields = RecordFields>(
+    id: string,
+    options?: { revision?: string; signal?: AbortSignal },
+  ): Promise<T | null>;
+  has(id: string, options?: { signal?: AbortSignal }): Promise<boolean>;
+  metadata(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<RecordMeta | null>;
+  heads(id: string, options?: { signal?: AbortSignal }): Promise<string[]>;
+  insert(data: RecordFields, options?: MutationOptions): Promise<string>;
+  set(
+    id: string,
+    data: RecordFields,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  update(
+    id: string,
+    fields: RecordFields,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  delete(id: string, options?: MutationOptions): Promise<string | false>;
+  increment(
+    id: string,
+    field: string,
+    amount?: number,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  swap(
+    id: string,
+    changes: RecordFields,
+    expected?: RecordFields,
+    options?: MutationOptions,
+  ): Promise<boolean>;
+  /**
+   * Runs the commands in order, not as a transaction. A failure carries
+   * `completed`: the commands committed before it.
+   */
+  mutate(
+    commands: readonly Mutation[],
+    options?: { signal?: AbortSignal },
+  ): Promise<Array<{ id: string; revision: string | false }>>;
+  joinDelta(
+    id: string,
+    delta: CrdtState,
+    options: MutationOptions & { sync: 'local' },
+  ): Promise<string | false>;
+  /**
+   * A record is `local` or follows its collection. Another name is a
+   * `TypeError`, another collection's policy `ESCHEMA`; a versioned record
+   * becoming `history` is `EPRIVATEHISTORY`.
+   */
+  setPolicy(
+    id: string,
+    policy: SyncPolicy,
+    options?: MutationOptions,
+  ): Promise<string | false>;
+  /**
+   * Drops a record from this replica. `EINVALID` for a record that a change
+   * list names: a storage with period hashes keeps those.
+   */
+  evict(
+    id: string,
+    options?: MutationOptions & {
+      remoteAvailable?: (meta: RecordMeta) => Awaitable<boolean>;
+    },
+  ): Promise<boolean>;
+  on(name: 'change', listener: (event: StorageEvent) => void): this;
+  on(name: 'editing', listener: (event: EditingEvent) => void): this;
+  on(name: 'conflict', listener: (event: ConflictEvent) => void): this;
+  /** Records made by a pass that closed periods. */
+  on(name: 'periods', listener: (records: PeriodRecord[]) => void): this;
+  /** The clock jumped ahead: periods wait for confirm. */
+  on(name: 'clock', listener: (state: PeriodClock) => void): this;
+  /**
+   * A signed record of this node is missing or differs at the same
+   * sequence number. Periods wait for an administrator's restart.
+   */
+  on(name: 'rollback', listener: (record: PeriodRecord) => void): this;
+  /**
+   * Another opening of the root, as another process, saved the period
+   * state: this storage closes no more periods.
+   */
+  on(name: 'superseded', listener: (event: { opening: string }) => void): this;
+  /** Also what listeners of the storage and of record views throw. */
+  on(name: 'error', listener: (error: Error | MergeRefusal) => void): this;
+  on(name: string, listener: (event: any) => void): this;
+  off(name: string, listener: (event: any) => void): this;
+  /** The returned function ends this subscription only, once. */
+  subscribe(id: string, listener: (event: StorageEvent) => void): () => void;
+  record<T extends RecordFields = RecordFields>(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<RecordView<T> | null>;
+  /**
+   * Without `sort` the order is unspecified: page with `cursor`. An unknown
+   * query option throws `TypeError('Unknown query option: <name>')`.
+   */
+  query<T extends RecordFields = RecordFields>(
+    query: Query,
+    options?: {
+      permit?: (
+        meta: Pick<
+          RecordMeta,
+          | 'id'
+          | 'entity'
+          | 'scope'
+          | 'strategy'
+          | 'schema'
+          | 'revision'
+          | 'deleted'
+        >,
+        data: T,
+      ) => Awaitable<boolean>;
+      signal?: AbortSignal;
+    },
+  ): Promise<QueryResult<T>>;
+  /**
+   * Without a merge, `reason` says why: `unrelated` (no common history),
+   * `limit` (search exhausted), `missing` (the base is not stored here),
+   * `ambiguous` (bases disagree), `conflict` (fields changed on both sides),
+   * `stale` (the target revision changed, or a head already covers it).
+   */
+  merge(
+    id: string,
+    left: string,
+    right: string,
+    options?: MutationOptions,
+  ): Promise<{ hash?: string | null; conflicts?: unknown[]; reason?: string }>;
+  /**
+   * Compacts one page of settled versioned records under their collection's
+   * retention policy. Encrypted history waits for unlock as `deferred`;
+   * call again with the returned cursor until it is null.
+   */
+  retain(options?: RetainOptions): Promise<RetainResult>;
+  /**
+   * Opens an edit session (D11.5): a durable local registration whose base
+   * retention keeps, sent to the uplink unless the record stays local. It
+   * never refuses or delays any write. A non-UI edit that reads, then
+   * writes later uses a session too.
+   */
+  edit(
+    id: string,
+    options?: import('./lib/editing').EditOptions & {
+      /** For a new record. */
+      entity?: string;
+      scope?: string;
+    },
+  ): Promise<import('./lib/editing').EditSession>;
+  /**
+   * The competing heads of a versioned record, null without a conflict.
+   * Waits for unlock to read protected values.
+   */
+  conflict(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<import('./lib/conflicts').ConflictDescriptor | null>;
+  /** Annotated conflicts; reads headers only, so no key is needed. */
+  conflicts(
+    query?: import('./lib/conflicts').ConflictQuery,
+  ): Promise<import('./lib/conflicts').ConflictPage>;
+  /**
+   * Writes a resolution on the competing heads through every write check;
+   * `key` must name the current conflict (else `ECONFLICT`). Resolves with
+   * the new head, or null when the heads stay (`keep-both`, or a resolver
+   * that keeps them). Mutable records have no conflicts: `EVERSIONED`.
+   */
+  resolve(
+    id: string,
+    options: import('./lib/conflicts').ResolveOptions,
+  ): Promise<string | null>;
+  /** Known unexpired registrations: reservations first, then by start. */
+  editing(id: string): import('./lib/editing').EditRegistration[];
+  /**
+   * Ignores the retention policy and the settled gate; keeps merge bases
+   * and the bases of unexpired edit sessions.
+   */
+  compact(
+    id: string,
+    retain?: string[],
+    options?: { signal?: AbortSignal },
+  ): Promise<{ removed: number }>;
+  /** Does not wait for unlock: fails with ELOCKED while locked. */
+  collectBinary(
+    namespace: string,
+    options?: BinaryCollectionOptions,
+  ): Promise<BinaryCollectionResult>;
+  describeHistory(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{
+    heads: string[];
+    order: string[];
+    missing: string[];
+    incomplete: boolean;
+  }>;
+  upgrade(
+    entity: string,
+    options: {
+      from: number;
+      to: number;
+      transform(data: RecordFields): RecordFields;
+    },
+  ): Promise<number>;
+  /**
+   * An application event: an entry of the list `audit` in `scope`
+   * (default `default`), under `operation` (default a new UUID); a retry
+   * with the same operation returns the stored entry. With period hashes
+   * a record covers it as any entry. JSON up to 512 KiB.
+   */
+  audit(
+    data: unknown,
+    options?: { scope?: string; operation?: string; signal?: AbortSignal },
+  ): Promise<LogEntry>;
+  /** The events of `audit()` in a scope, to read, find, prove and verify. */
+  auditLog(scope?: string): EntryLog;
+  /**
+   * The calls of a contract, scoped by its hash, under their invocation
+   * ids: `{ contract, version, invocation, target, observed, result,
+   * revision, status: 'ok' }` written after the target commits, or a
+   * failure with `status` `failed` or `conflict` and no result.
+   */
+  invocations(contract: string): EntryLog;
+  usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
+  /**
+   * Reads every stored revision node and reports the first that is
+   * damaged or a missing head. Encrypted nodes wait for unlock, cancelled
+   * by `signal`.
+   */
+  validate(options?: {
+    signal?: AbortSignal;
+  }): Promise<{ valid: boolean; reason?: string }>;
+  /**
+   * Also runs when `files.owner` ends: operations then reject with `ESTALE`
+   * after replacement and `ECLOSED` after close.
+   */
+  close(): Promise<void>;
 }
 export interface GrantRule {
   scope?: string;
@@ -305,6 +800,45 @@ export class Permissions {
   revokeClient(client: object): number;
   use(token: string, context: { client?: object; peer?: object }): Access;
   static local(rules: readonly GrantRule[], options?: GrantOptions): Access;
+}
+export interface ConflictEvent {
+  id: string;
+  entity: string;
+  scope: string;
+  key: string;
+  stale: boolean;
+}
+/**
+ * An `error` for an automatic merge that a resolver, the schema, a
+ * validator or a grant refused: the record keeps both heads.
+ */
+export interface MergeRefusal extends Error {
+  /** The refusal's code, such as `ESCHEMA` or `EACCESS`; none for a throw */
+  code: string | undefined;
+  id: string;
+  entity: string;
+  /** What the resolver threw or the check refused with */
+  cause: unknown;
+}
+export interface EditingEvent {
+  id: string;
+  entity: string;
+  scope: string;
+  registrations: import('./lib/editing').EditRegistration[];
+}
+export interface RetainOptions {
+  signal?: AbortSignal;
+  /** A cursor returned by the previous page, or null to start. */
+  cursor?: string | null;
+  /** Records scanned per page, 1 to 4096 (default 256). */
+  limit?: number;
+}
+export interface RetainResult {
+  cursor: string | null;
+  compacted: number;
+  removed: number;
+  /** Records not settled yet, or encrypted while keys are locked. */
+  deferred: number;
 }
 export type CrdtState = Record<string, unknown>;
 export interface CrdtStamp {

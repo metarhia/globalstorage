@@ -7,6 +7,7 @@
     "fsi-browser.js",
     "sha256-wasm.js",
     "sha256-browser.js",
+    "clock-browser.js",
     "crdt.js",
     "revisions.js",
     "retention.js",
@@ -17,6 +18,7 @@
     "indexes.js",
     "index-idb.js",
     "index-disk.js",
+    "usage.js",
     "query.js",
     "crypto.js",
     "keys.js",
@@ -28,11 +30,14 @@
     "media.js",
     "merkle.js",
     "periods.js",
+    "contract.js",
     "permissions.js",
     "editing.js",
     "conflicts.js",
     "record-auth.js",
+    "replicas.js",
     "publication.js",
+    "storage.js",
     "owner.js"
   ]
 }

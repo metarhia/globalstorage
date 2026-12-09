@@ -1,0 +1,89 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const { BinaryStore, createMemoryFiles, serveMedia } = require('..');
+
+const namespace = 'media';
+const bytes = Uint8Array.of(1, 2, 3);
+const rejection = new Error('Denied by the callback');
+const DENIALS = [
+  { name: 'false', verdict: () => false },
+  { name: 'undefined', verdict: () => undefined },
+  { name: 'a number', verdict: () => 1 },
+  { name: 'a string', verdict: () => 'true' },
+  { name: 'an object', verdict: () => ({ allowed: true }) },
+  { name: 'a rejection', verdict: () => Promise.reject(rejection) },
+];
+const allow = () => true;
+
+const settle = (promise) =>
+  promise.then(
+    (value) => ({ value, error: null }),
+    (error) => ({ value: null, error }),
+  );
+
+const sealedStore = async (t) => {
+  const binary = new BinaryStore(createMemoryFiles());
+  t.after(() => binary.close());
+  const draft = await binary.open({ namespace });
+  await draft.write(bytes, 0);
+  const ref = await draft.seal();
+  await draft.close();
+  return { binary, ref };
+};
+
+test('serveMedia serves only when authorize returns true', async (t) => {
+  const { binary, ref } = await sealedStore(t);
+  const serve = (options) =>
+    serveMedia(binary, new Request('http://localhost/'), ref, options);
+  for (const { name, verdict } of DENIALS) {
+    const denied = await settle(serve({ authorize: verdict }));
+    const isDenied = denied.error === rejection || denied.value?.status === 404;
+    assert.ok(isDenied, name);
+    const reader = await binary.openSealed(ref);
+    const owned = await settle(serve({ reader, authorize: verdict }));
+    assert.ok(owned.error === rejection || owned.value?.status === 404, name);
+    assert.deepEqual(await reader.read(0, bytes.length), bytes);
+    await reader.close();
+  }
+  const allowed = await serve({ authorize: allow });
+  assert.equal(allowed.status, 200);
+  assert.deepEqual(await allowed.bytes(), bytes);
+  const unchecked = await serve();
+  assert.deepEqual(await unchecked.bytes(), bytes);
+});
+
+test('draft.seal publishes only when authorize returns true', async (t) => {
+  const { ref: expected } = await sealedStore(t);
+  const binary = new BinaryStore(createMemoryFiles());
+  t.after(() => binary.close());
+  const published = [];
+  const onPublished = (ref) => void published.push(ref);
+  const sealWith = (draft, authorize) =>
+    settle(draft.seal({ authorize, published: onPublished }));
+  for (const { name, verdict } of DENIALS) {
+    const draft = await binary.open({ namespace });
+    await draft.write(bytes, 0);
+    const { error } = await sealWith(draft, verdict);
+    assert.ok(error, name);
+    assert.equal(await binary.has(expected), false, name);
+    await draft.close();
+  }
+  assert.deepEqual(published, []);
+
+  const draft = await binary.open({ namespace });
+  t.after(() => draft.close());
+  await draft.write(bytes, 0);
+  assert.deepEqual((await sealWith(draft, allow)).value, expected);
+  assert.deepEqual(published, [expected]);
+  // A sealed draft authorizes again through its reader
+  for (const { name, verdict } of DENIALS) {
+    const { error } = await sealWith(draft, verdict);
+    assert.ok(error, name);
+  }
+  assert.deepEqual(published, [expected]);
+  assert.deepEqual((await sealWith(draft, allow)).value, expected);
+  assert.deepEqual(published, [expected, expected]);
+});
