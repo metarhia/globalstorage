@@ -1,269 +1,227 @@
 'use strict';
 
 const test = require('node:test');
-const assert = require('node:assert');
-const fs = require('node:fs/promises');
-const path = require('node:path');
+const assert = require('node:assert/strict');
+const { open, Permissions, generateKeys } = require('..');
 
-const { Replica, emitError } = require('..');
-const { useTemp } = require('./utils/temp.js');
-const { message, values } = require('./utils/records.js');
-
-const like = (replica, id) => replica.increment('message', id, ['likes']);
-
-test('Replica: own changes are applied and logged', async () => {
-  const replica = new Replica();
-  const events = [];
-  replica.on('log', (event) => events.push(event));
-  const created = message(replica, 'm1', 'hello');
-  like(replica, 'm1');
-  like(replica, 'm1');
-  assert.deepStrictEqual(replica.get('m1'), {
-    content: 'hello',
-    username: 'ada',
-    likes: 2,
-  });
-  assert.strictEqual(replica.position, 3);
-  assert.strictEqual(replica.size, 1);
-  assert.strictEqual(events.length, 3);
-  assert.deepStrictEqual(events[0], {
-    deltas: [created],
-    position: 1,
-    origin: '',
-  });
-  assert.strictEqual(created.entity, 'message');
-  assert.strictEqual(created.target, 'm1');
-  assert.strictEqual(replica.get('m2'), null);
+const access = Permissions.local([
+  { read: true, write: true, delete: true, sync: true },
+]);
+const resolveFrom = (source) => ({
+  revisionNodes: (offer, cursor, request) =>
+    source.sync.revisionNodes(offer, cursor, { access, ...request }),
 });
-
-test('Replica: repeated and stale deltas are not logged', async () => {
-  const source = new Replica();
-  const target = new Replica();
-  message(source, 'm1', 'old');
-  message(source, 'm1', 'new');
-  like(source, 'm1');
-  const { deltas } = source.since(0);
-  assert.strictEqual(target.merge(deltas, 'peer').length, 3);
-  assert.deepStrictEqual(target.merge(deltas, 'peer'), []);
-  const replay = target.merge([deltas[0]], 'peer');
-  assert.deepStrictEqual(replay, []);
-  assert.strictEqual(target.position, 3);
-  assert.strictEqual(target.origin(0), 'peer');
-  assert.strictEqual(target.origin(9), '');
-  assert.deepStrictEqual(values(target), values(source));
-});
-
-test('Replica: replicas converge in any delivery order', async () => {
-  const a = new Replica();
-  const b = new Replica();
-  message(a, 'm1', 'from a');
-  like(a, 'm1');
-  message(b, 'm1', 'from b');
-  like(b, 'm1');
-  like(b, 'm1');
-  const fromA = a.since(0).deltas;
-  const fromB = b.since(0).deltas;
-  const forward = new Replica();
-  forward.merge(fromA.concat(fromB));
-  const backward = new Replica();
-  backward.merge(fromB.toReversed().concat(fromA.toReversed()));
-  a.merge(fromB);
-  b.merge(fromA);
-  const expected = values(forward);
-  assert.deepStrictEqual(values(backward), expected);
-  assert.deepStrictEqual(values(a), expected);
-  assert.deepStrictEqual(values(b), expected);
-  assert.strictEqual(expected.m1.likes, 3);
-});
-
-test('Replica: own write after a seen write wins', async () => {
-  const replica = new Replica();
-  const future = Date.now() + 60000;
-  const register = { value: 'remote', time: future, replica: 'other' };
-  const data = { content: { $lww: register } };
-  replica.merge([{ id: 'd1', entity: 'message', target: 'm1', data }]);
-  message(replica, 'm1', 'local');
-  assert.strictEqual(replica.get('m1').content, 'local');
-  const { time } = replica.state('m1').content.$lww;
-  assert.ok(time > future);
-});
-
-test('Replica: invalid deltas are rejected', async () => {
-  const validate = (delta) => delta.entity === 'message';
-  const replica = new Replica({ validate });
-  const data = { likes: { $counter: { inc: { a: 1 } } } };
-  const invalid = [
-    null,
-    { id: '', entity: 'message', target: 'm1', data },
-    { id: 'd1', entity: 'message', target: 'm1', data: { likes: 1 } },
-    { id: 'd2', entity: 'user', target: 'u1', data },
-    { id: 'd3', entity: 1, target: 'm1', data },
-  ];
-  assert.deepStrictEqual(replica.merge(invalid), []);
-  assert.deepStrictEqual(replica.merge('not array'), []);
-  assert.strictEqual(replica.assign('user', 'u1', { name: 'ada' }), null);
-  const delta = { id: 'd4', entity: 'message', target: 'm1', data, x: 1 };
-  const fresh = replica.merge([delta]);
-  assert.deepStrictEqual(fresh, [
-    { id: 'd4', entity: 'message', target: 'm1', data },
-  ]);
-});
-
-test('Replica: since returns log slices', async () => {
-  const replica = new Replica();
-  for (let i = 0; i < 5; i++) message(replica, `m${i}`, `text ${i}`);
-  const first = replica.since(0, 2);
-  assert.strictEqual(first.deltas.length, 2);
-  assert.strictEqual(first.position, 2);
-  const rest = replica.since(first.position);
-  assert.strictEqual(rest.deltas.length, 3);
-  assert.strictEqual(rest.position, 5);
-  assert.deepStrictEqual(replica.since(10), { deltas: [], position: 5 });
-  assert.strictEqual(replica.since(-1).position, 5);
-});
-
-test('Replica: links keep cursors', async () => {
-  const replica = new Replica();
-  assert.deepStrictEqual(replica.getLink('server'), {
-    source: '',
-    pulled: 0,
-    pushed: 0,
-  });
-  replica.setLink('server', { source: 's1', pulled: 4, pushed: -1 });
-  const link = replica.getLink('server');
-  assert.deepStrictEqual(link, { source: 's1', pulled: 4, pushed: 0 });
-  link.pulled = 10;
-  assert.strictEqual(replica.getLink('server').pulled, 4);
-});
-
-test('Replica: persistent replica restores log, state and links', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await new Replica({ path: dir }).open();
-  const count = 300;
-  for (let i = 0; i < count; i++) message(replica, `m${i}`, `text ${i}`);
-  like(replica, 'm1');
-  replica.setLink('server', { source: 's1', pulled: 7, pushed: 301 });
-  await replica.save();
-  const files = await fs.readdir(path.join(dir, 'log'));
-  assert.deepStrictEqual(files.toSorted(), ['0.json', '1.json']);
-
-  const restored = await new Replica({ path: dir }).open();
-  assert.strictEqual(restored.id, replica.id);
-  assert.strictEqual(restored.position, count + 1);
-  assert.deepStrictEqual(restored.get('m1'), replica.get('m1'));
-  assert.deepStrictEqual(restored.since(0), replica.since(0));
-  assert.deepStrictEqual(restored.getLink('server'), {
-    source: 's1',
-    pulled: 7,
-    pushed: 301,
-  });
-});
-
-test('Replica: changes before open are refused', async (t) => {
-  const dir = await useTemp(t);
-  const replica = new Replica({ path: dir });
-  assert.throws(() => message(replica, 'm1', 'hi'), /not open/);
-  assert.strictEqual(await replica.open(), replica);
-  assert.strictEqual(replica.open(), replica.open());
-  message(replica, 'm1', 'hi');
-  assert.strictEqual(replica.position, 1);
-});
-
-test('Replica: lost log tail gives a new identity', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await new Replica({ path: dir }).open();
-  for (let i = 0; i < 260; i++) message(replica, `m${i}`, 'x');
-  replica.setLink('server', { source: 's1', pulled: 3, pushed: 3 });
-  await replica.save();
-  await fs.rm(path.join(dir, 'log', '1.json'));
-  const restored = await new Replica({ path: dir }).open();
-  assert.notStrictEqual(restored.id, replica.id);
-  assert.strictEqual(restored.position, 256);
-  assert.deepStrictEqual(restored.getLink('server').source, '');
-});
-
-test('Replica: clear removes data and changes identity', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await new Replica({ path: dir }).open();
-  message(replica, 'm1', 'hello');
-  await replica.save();
-  const { id } = replica;
-  let cleared = 0;
-  replica.on('clear', () => cleared++);
-  const clearing = replica.clear();
-  message(replica, 'm2', 'during clear');
-  await clearing;
-  assert.strictEqual(cleared, 1);
-  assert.notStrictEqual(replica.id, id);
-  assert.strictEqual(replica.get('m1'), null);
-  const restored = await new Replica({ path: dir }).open();
-  assert.strictEqual(restored.id, replica.id);
-  assert.strictEqual(restored.position, 1);
-  assert.strictEqual(restored.get('m2').content, 'during clear');
-});
-
-test('Replica: cursor changes are saved lazily', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await new Replica({ path: dir }).open();
-  await replica.save();
-  const readLinks = async () => {
-    const raw = await fs.readFile(path.join(dir, 'meta.json'), 'utf8');
-    return JSON.parse(raw).links;
-  };
-  replica.setLink('server', { source: 's1', pulled: 2, pushed: 0 });
-  await new Promise((resolve) => {
-    setImmediate(resolve);
-  });
-  assert.deepStrictEqual(await readLinks(), {});
-  await replica.save();
-  const link = { source: 's1', pulled: 2, pushed: 0 };
-  assert.deepStrictEqual(await readLinks(), { server: link });
-});
-
-test('emitError: reports only to listeners', () => {
-  const replica = new Replica();
-  const error = new Error('boom');
-  assert.doesNotThrow(() => emitError(replica, error));
-  const errors = [];
-  replica.on('error', (reported) => errors.push(reported));
-  emitError(replica, error);
-  assert.deepStrictEqual(errors, [error]);
-});
-
-test('Replica: clear remembers ids of cleared logs', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await new Replica({ path: dir }).open();
-  const rounds = 18;
-  const ids = new Array(rounds).fill('');
-  for (let i = 0; i < rounds; i++) {
-    ids[i] = replica.id;
-    await replica.clear();
+const move = async (from, to, cursor = null) => {
+  for (;;) {
+    const page = await from.sync.exportPage(cursor, { access, limit: 4 });
+    await to.sync.importPage(page.records, {
+      access,
+      ...resolveFrom(from),
+    });
+    cursor = page.cursor;
+    if (!page.more) return cursor;
   }
-  assert.deepStrictEqual(replica.cleared, ids.slice(-16));
-  const restored = await new Replica({ path: dir }).open();
-  assert.deepStrictEqual(restored.cleared, replica.cleared);
+};
+
+test('concurrent fields converge on repeated pages', async (t) => {
+  const a = await open({ memory: true });
+  const b = await open({ memory: true });
+  t.after(async () => {
+    await a.close();
+    await b.close();
+  });
+  const id = await a.insert({ text: 'initial' });
+  const cursor = await move(a, b);
+  await Promise.all([
+    a.update(id, { title: 'offline' }),
+    b.update(id, { count: 3 }),
+  ]);
+  await move(a, b, cursor);
+  await move(b, a);
+  assert.deepEqual(await a.get(id), {
+    text: 'initial',
+    title: 'offline',
+    count: 3,
+  });
+  assert.deepEqual(
+    (await a.metadata(id)).revision,
+    (await b.metadata(id)).revision,
+  );
+  const seq = b.generation;
+  await move(a, b);
+  assert.equal(b.generation, seq);
 });
 
-test('Replica: keys of one entity', async (t) => {
-  const dir = await useTemp(t);
-  const replica = await new Replica({ path: dir }).open();
-  replica.assign('chat', 'c1', { name: 'general' });
-  message(replica, 'm1', 'hello');
-  message(replica, 'm2', 'again');
-  replica.assign('message', 'c1', { content: 'other entity' });
-  const chatKeys = Array.from(replica.keys('chat'));
-  const messageKeys = Array.from(replica.keys('message'));
-  const userKeys = Array.from(replica.keys('user'));
-  const allKeys = Array.from(replica.keys());
-  assert.deepStrictEqual(chatKeys, ['c1']);
-  assert.deepStrictEqual(messageKeys, ['m1', 'm2']);
-  assert.deepStrictEqual(userKeys, []);
-  assert.deepStrictEqual(allKeys, ['c1', 'm1', 'm2']);
-  await replica.save();
-  const restored = await new Replica({ path: dir }).open();
-  const restoredChat = Array.from(restored.keys('chat'));
-  assert.deepStrictEqual(restoredChat, ['c1']);
-  await restored.clear();
-  const restoredMessages = Array.from(restored.keys('message'));
-  assert.deepStrictEqual(restoredMessages, []);
+test('paged revisions publish complete, concurrent heads', async (t) => {
+  const options = {
+    memory: true,
+    schema: { entities: { draft: { strategy: 'versioned' } } },
+  };
+  const a = await open(options);
+  const b = await open(options);
+  t.after(async () => {
+    await a.close();
+    await b.close();
+  });
+  const id = await a.insert({ n: 0 }, { entity: 'draft' });
+  for (let n = 1; n < 70; n++) await a.update(id, { n });
+  const page = await a.sync.exportPage(null, { access });
+  let requests = 0;
+  await assert.rejects(
+    b.sync.importPage(page.records, {
+      access,
+      ...resolveFrom(a),
+      async revisionNodes(offer, cursor, request) {
+        assert.equal(await b.has(id), false);
+        if (++requests > 1) throw new Error('interrupted transfer');
+        return resolveFrom(a).revisionNodes(offer, cursor, request);
+      },
+    }),
+    /interrupted transfer/,
+  );
+  assert.equal(await b.has(id), false);
+  let bodies = 0;
+  const source = resolveFrom(a);
+  await b.sync.importPage(page.records, {
+    access,
+    ...source,
+    async revisionNodes(offer, cursor, request) {
+      const batch = await source.revisionNodes(offer, cursor, request);
+      bodies += batch.nodes.filter(({ node }) => node !== null).length;
+      return batch;
+    },
+  });
+  assert.equal(bodies, 6);
+  assert.deepEqual(await b.get(id), { n: 69 });
+  await a.update(id, { left: 'one' });
+  await b.update(id, { right: 'two' });
+  await move(a, b);
+  await move(b, a);
+  assert.deepEqual(await b.get(id), { n: 69, left: 'one', right: 'two' });
+  assert.deepEqual(await a.heads(id), await b.heads(id));
+});
+
+test('a private version publishes as an independent snapshot', async (t) => {
+  const schema = { entities: { draft: { strategy: 'versioned' } } };
+  const source = await open({ memory: true, schema });
+  const peer = await open({ memory: true, schema });
+  t.after(() => Promise.all([source.close(), peer.close()]));
+  const entity = 'draft';
+  const id = await source.insert(
+    { text: 'private' },
+    { entity, sync: 'local' },
+  );
+  const privateHeads = await source.heads(id);
+  await source.update(id, { text: 'published' });
+  await assert.rejects(source.setPolicy(id, 'sync'), {
+    code: 'EPRIVATEHISTORY',
+  });
+  const shared = await source.insert(await source.get(id), { entity });
+  const page = await source.sync.exportPage(null, { access });
+  const wire = JSON.stringify(page);
+  assert.equal(wire.includes(id), false);
+  assert.equal(wire.includes(privateHeads[0]), false);
+  assert.equal(wire.includes('private'), false);
+  await peer.sync.importPage(page.records, {
+    access,
+    ...resolveFrom(source),
+  });
+  assert.deepEqual(await peer.get(shared), { text: 'published' });
+  assert.equal((await peer.describeHistory(shared)).order.length, 1);
+});
+
+test('a record cannot publish a device-local collection', async (t) => {
+  const schema = { entities: { Secret: { fields: {}, sync: 'local' } } };
+  const db = await open({ memory: true, schema });
+  t.after(() => db.close());
+  await assert.rejects(
+    db.insert({ key: 1 }, { entity: 'Secret', sync: 'sync' }),
+    {
+      code: 'ESCHEMA',
+    },
+  );
+  const id = await db.insert({ key: 1 }, { entity: 'Secret' });
+  await assert.rejects(db.setPolicy(id, 'sync'), { code: 'ESCHEMA' });
+  assert.equal((await db.sync.exportPage(null, { access })).records.length, 0);
+});
+
+test('optional record signatures propagate on unchanged values', async (t) => {
+  const keys = await generateKeys('sign');
+  const signer = { keyId: 'alice', ...keys };
+  const schema = {
+    entities: {
+      Note: { sign: 'optional' },
+      Entry: { strategy: 'immutable', sign: 'optional' },
+    },
+  };
+  const a = await open({ memory: true, schema, signer });
+  const b = await open({
+    memory: true,
+    schema,
+    resolveSigner: () => signer.publicKey,
+  });
+  t.after(() => Promise.all([a.close(), b.close()]));
+  for (const entity of ['Note', 'Entry']) {
+    const data = { amount: 1 };
+    const id = await a.insert(data, { entity });
+    const cursor = await move(a, b);
+    assert.equal((await b.metadata(id)).proof, undefined);
+    await a.set(id, data, { sign: true });
+    await move(a, b, cursor);
+    const meta = await b.metadata(id);
+    assert.equal(meta.proof.keyId, 'alice');
+    assert.equal(meta.proof.serial, 1);
+  }
+});
+
+test('declared authority fences stale signed state', async (t) => {
+  const keys = await generateKeys('sign');
+  const signer = { keyId: 'operator', ...keys };
+  const schema = { entities: { Claim: { authority: 'operator' } } };
+  const a = await open({ memory: true, schema, signer });
+  const b = await open({
+    memory: true,
+    schema,
+    resolveSigner: () => signer.publicKey,
+  });
+  t.after(() => Promise.all([a.close(), b.close()]));
+  const id = await a.insert({ owner: 'first' }, { entity: 'Claim' });
+  const page = await a.sync.exportPage(null, { access });
+  await b.sync.importPage(page.records, { access });
+  await assert.rejects(b.update(id, { owner: 'other' }), { code: 'EACCESS' });
+  await a.update(id, { owner: 'second' });
+  await move(a, b);
+  const seq = b.generation;
+  await assert.rejects(b.sync.importPage(page.records, { access }), {
+    code: 'EACCESS',
+  });
+  assert.equal(b.generation, seq);
+  assert.deepEqual(await b.get(id), { owner: 'second' });
+});
+
+test('export cursors resume in a new grant session', async (t) => {
+  const a = await open({ memory: true });
+  t.after(() => a.close());
+  for (let i = 0; i < 6; i++) await a.insert({ i });
+  const rules = [{ read: true, sync: true }];
+  const exportFrom = (cursor, options = {}) =>
+    a.sync.exportPage(cursor, {
+      access: Permissions.local(rules),
+      limit: 2,
+      ...options,
+    });
+  const idsOf = (page) => page.records.map((record) => record.id);
+  const first = await exportFrom(null);
+  assert.equal(first.more, true);
+  assert.equal(typeof first.cursor.continuation, 'string');
+  const seen = idsOf(first);
+  const second = await exportFrom(first.cursor);
+  assert.equal(second.records.length, 2);
+  assert.ok(idsOf(second).every((id) => !seen.includes(id)));
+  const unknown = { continuation: crypto.randomUUID() };
+  assert.deepEqual(idsOf(await exportFrom(unknown)), seen);
+  const rebound = await exportFrom(first.cursor, {
+    selection: { prefix: '' },
+  });
+  assert.deepEqual(idsOf(rebound), seen);
 });
