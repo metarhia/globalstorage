@@ -137,6 +137,12 @@ test('overlapping first writes of one file all succeed', async (t) => {
   assert.equal(await files.read('keys', 'one'), 'd', 'the last one stays');
   const entries = await files.measure('keys');
   assert.equal(entries.length, 1);
+  const { KeyStore } = require('../lib/keys.js');
+  const keys = new KeyStore(files);
+  const ids = ['first', 'second', 'third', 'fourth'];
+  await Promise.all(ids.map((id) => keys.loadOrCreate(id, 'data')));
+  const reopened = new KeyStore(files);
+  for (const id of ids) assert.equal((await reopened.load(id)).version, 1);
 });
 
 test('browser part snapshots are reused and stay current', async (t) => {
