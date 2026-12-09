@@ -1,0 +1,216 @@
+import type { FileSystem } from '../globalstorage.js';
+
+export type BinaryHash = 'sha256' | 'tree';
+
+/**
+ * A binary is named by namespace, hash scheme and digest: equal digests under
+ * different schemes are different binaries.
+ */
+export interface BinaryReference {
+  readonly namespace: string;
+  readonly hash: BinaryHash;
+  readonly digest: string;
+  readonly size?: number;
+}
+
+export interface SealedBinaryReference extends BinaryReference {
+  readonly size: number;
+}
+
+export interface BinaryDraftReference {
+  readonly namespace: string;
+  readonly id: string;
+}
+
+export interface BinaryPreviewReference extends BinaryDraftReference {
+  readonly size: number;
+}
+
+/**
+ * 'sha256' digests the object and each chunk with SHA-256. 'tree' is the
+ * RFC 9162 Merkle tree hash over 64 KiB leaves (0x00 leaf and 0x01 node
+ * prefixes, SHA-256 of nothing when empty) with power-of-two chunks from
+ * 64 KiB to 16 MiB; its chunk digests are subtree roots that combine into
+ * the root, which is not the SHA-256 of the object.
+ */
+export interface BinaryManifest {
+  readonly hash: BinaryHash;
+  readonly size: number;
+  readonly chunkSize: number;
+  readonly digest: string;
+  readonly chunks: readonly string[];
+}
+
+export type BinaryRange = readonly [start: number, end: number];
+
+export interface BinaryProgress {
+  readonly size: number | null;
+  readonly length: number;
+  readonly confirmed: number;
+  readonly ranges: readonly BinaryRange[];
+}
+
+export interface BinaryRecovery {
+  readonly checked: number;
+  readonly confirmed: number;
+  readonly bytes: number;
+}
+
+export type BinaryEncryption =
+  | Readonly<Record<string, string>>
+  | ((namespace: string) => string | null | undefined);
+
+export interface BinaryOptions {
+  chunkSize?: number;
+  maxInflightBytes?: number;
+  encryption?: BinaryEncryption;
+}
+
+export interface BinaryStorageEstimate {
+  readonly usage: number;
+  readonly quota: number;
+  readonly available: number;
+}
+
+export interface BinaryOpenOptions {
+  namespace: string;
+  id?: string;
+  size?: number;
+  manifest?: BinaryManifest;
+  hash?: BinaryHash;
+  existing?: boolean;
+  recover?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface BinaryStreamOptions {
+  blockSize?: number;
+  signal?: AbortSignal;
+}
+
+export interface BinaryWriteOptions {
+  overwrite?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface BinaryWriterOptions {
+  offset?: number;
+  signal?: AbortSignal;
+}
+
+export type BinaryRead = (
+  offset: number,
+  length: number,
+) => Promise<Uint8Array>;
+
+export interface BinarySealOptions {
+  signal?: AbortSignal;
+  authorize?: (
+    reference: SealedBinaryReference,
+    read: BinaryRead,
+  ) => boolean | void | Promise<boolean | void>;
+  published?: (reference: SealedBinaryReference) => unknown;
+}
+
+export interface BinaryReadHandle {
+  readonly namespace: string;
+  readonly size: number;
+  read: BinaryRead;
+  stream(
+    offset?: number,
+    length?: number,
+    options?: BinaryStreamOptions,
+  ): ReadableStream<Uint8Array>;
+  close(): Promise<void>;
+}
+
+export interface BinaryBlobOptions {
+  type?: string;
+}
+
+export interface BinaryBlobHandle extends BinaryReadHandle {
+  /** Plain OPFS returns a lazy blob whose data is protected while open. */
+  blob(options?: BinaryBlobOptions): Promise<Blob>;
+}
+
+export interface BinaryReader
+  extends BinaryBlobHandle, Readonly<SealedBinaryReference> {
+  readonly manifest: BinaryManifest;
+}
+
+export interface BinaryPreview
+  extends BinaryBlobHandle, Readonly<BinaryPreviewReference> {}
+
+export interface BinaryDraft extends BinaryDraftReference {
+  readonly manifest: BinaryManifest | null;
+  readonly recovery: BinaryRecovery;
+  read: BinaryRead;
+  stream(
+    offset?: number,
+    length?: number,
+    options?: BinaryStreamOptions,
+  ): ReadableStream<Uint8Array>;
+  write(
+    bytes: Uint8Array,
+    offset?: number,
+    options?: BinaryWriteOptions,
+  ): Promise<BinaryProgress>;
+  writer(options?: BinaryWriterOptions): WritableStream<Uint8Array>;
+  truncate(size: number): Promise<BinaryProgress>;
+  progress(): Promise<BinaryProgress>;
+  seal(options?: BinarySealOptions): Promise<SealedBinaryReference>;
+  close(): Promise<void>;
+}
+
+export interface BinaryEviction {
+  remoteAvailable(reference: SealedBinaryReference): boolean | Promise<boolean>;
+}
+
+export interface BinaryCollectionResult {
+  readonly removed: readonly SealedBinaryReference[];
+  readonly orphans: readonly string[];
+  readonly busy: readonly SealedBinaryReference[];
+  readonly invalid: readonly string[];
+}
+
+/** Identity keys `${hash}-${digest}` of the referenced binaries. */
+export type BinaryMark = (
+  namespace: string,
+) => Iterable<string> | Promise<Iterable<string>>;
+
+export interface BinaryCollectionOptions {
+  /** Collect only these binaries of the namespace. */
+  references?: Iterable<BinaryReference>;
+  signal?: AbortSignal;
+}
+
+export class BinaryStore {
+  constructor(files: FileSystem, options?: BinaryOptions);
+  estimate(): Promise<BinaryStorageEstimate | null>;
+  validateManifest(
+    reference: BinaryReference,
+    manifest: BinaryManifest,
+  ): Promise<BinaryManifest>;
+  open(options: BinaryOpenOptions): Promise<BinaryDraft>;
+  openSealed(reference: BinaryReference): Promise<BinaryReader>;
+  openPreview(reference: BinaryPreviewReference): Promise<BinaryPreview>;
+  manifest(reference: BinaryReference): Promise<BinaryManifest>;
+  has(reference: BinaryReference): Promise<boolean>;
+  receive(
+    draft: BinaryDraft,
+    offset: number,
+    bytes: Uint8Array,
+    options?: { signal?: AbortSignal },
+  ): Promise<BinaryProgress>;
+  pin(reference: BinaryReference, pinned?: boolean): Promise<boolean>;
+  pins(namespace: string): Promise<BinaryReference[]>;
+  evict(reference: BinaryReference, options: BinaryEviction): Promise<boolean>;
+  remove(reference: BinaryReference): Promise<boolean>;
+  discard(reference: BinaryDraftReference): Promise<boolean>;
+  gc(
+    namespace: string,
+    mark: BinaryMark,
+    options?: BinaryCollectionOptions,
+  ): Promise<BinaryCollectionResult>;
+  close(): Promise<void>;
+}
