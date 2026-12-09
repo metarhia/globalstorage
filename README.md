@@ -6,7 +6,8 @@
 
 Globalstorage is a local-first database for Node.js and browsers. Open one
 Storage for a database root. Records, collections, revision history, binaries
-and keys use that instance.
+and keys use that instance. Applications can attach synchronization to a
+selected Metacom connection.
 
 ## Open a database
 
@@ -1112,7 +1113,7 @@ and the previous head, then writes the growing block once. Full blocks
 never change. A path reads each block once. In a verification problem
 about a period record, `seq` names the record.
 
-## Binaries and integrity
+## Binaries, integrity and synchronization
 
 Open a named binary draft with `storage.binary.open`. Write bytes with
 `draft.write(bytes, offset)` or pipe a stream into `draft.writer()`. Sealing
@@ -1411,6 +1412,594 @@ const receivedKey = await subtle.unwrapKey(
 
 See the [Web Crypto examples for wrapping and unwrapping keys](https://nodejs.org/api/webcrypto.html#wrapping-and-unwrapping-keys).
 
+Servers expose `registerStorage` on a Metacom host and issue revocable grants
+from `Permissions` after authenticating the connection. Clients use
+`storage.sync.attach` with a token, local policy and peer identity. `detach`
+retires the current session. Explicit peer exchanges use the same grant and
+record formats. Local-only records remain on their installation. The remote
+journal position is saved with the local outbound cursor in `sync/<key>.json`,
+one file for each uplink, before anything is written that says what the uplink
+holds: the acknowledged position, or the end of a refusal. Its optional field
+`offered` lists up to 1,024 records, each with up to 16 heads that the uplink
+has had: `[[id, [hash, ...]], ...]`. They are the heads it gave of records whose
+state it has not acknowledged yet, and those of records with competing heads. A
+complete push takes the other records out of the list, but for those that the
+uplink refused. A pull-only session keeps this bounded list to recognize
+versions the uplink has already supplied. Before asking for another page,
+a pull saves the cursor and the entire list together and flushes any
+acknowledgement that took the place of a list entry. This rewrites even
+an unchanged list with each advancing cursor. In the four-record test in
+`test/past-versions.js`, one record per page, the four scan cursors and
+the final journal position cost five writes with lists, about 3.4 KB in
+all. The next idle cycle writes nothing. When only the last sync time
+changes, the session saves it once a minute, at most `absence` apart, and
+at detach. A crash can leave that time up to a minute behind.
+A reset, a recovery and another node in the place of the uplink
+clear it. A list of another shape counts as none. An authenticated restore that
+moves backward reconciles the eligible inventory in both directions. A changed
+identity suspends synchronization for manual recovery.
+
+For a Metacom host, use a build with the route removal and cancellation
+support in [Metacom #573](https://github.com/metarhia/metacom/pull/573).
+The [WebSocket integration check](bench/README.md#metacom-websocket) exercises
+the host, client, binary transfer and service shutdown together.
+
+`registerStorage(host, storage, { permissions, methods })` exposes only the
+routes that `methods` lists, each with the access value that the host receives
+as `options.access`. The routes are `release`, `manifest`, `prepare`,
+`readRanges`, `writeRanges` and `finish` for binaries; `boundary`, `confirmed`,
+`exportPage`, `revisionNodes`, `importPage` and `editing` for records; and
+`invokeContract` and `contractEvidence` with `authorizeContract`. A route that
+is not listed is never registered, and an unknown name throws `TypeError`. The
+host's `register` must return a function that removes the registration. Each
+call carries the caller's `context.signal`, so a cancelled range transfer stops.
+A remote that `sync.attach` calls must honor `options.signal` and
+`options.timeout`.
+`service.close({ grace })` refuses new calls with status 503, waits up to `grace`
+milliseconds (default 0) for active work and still serves `release` meanwhile,
+then cancels the rest, waits until every call has settled and removes the
+routes. The same storage can register again at once. Close the storage after
+`close()` resolves.
+If the host interrupts an active call with its shutdown signal and a 503
+reason, the service returns a fixed 503 response once the handler settles.
+The status alone cannot tell the caller whether a write committed.
+
+One server thread owns a database root. The deployment must run exactly one
+server worker that opens a given root and registers its storage service; other
+workers do not open it. Duplicate-open protection covers one isolate only, not
+other processes or programs on the same directory, and there is no lock file
+or cross-process coordination.
+
+Versioned inventory entries of a `history` collection advertise their heads.
+The receiver requests missing ancestors in bounded batches, using an opaque
+continuation for each subsequent batch. It stops at revisions already in its
+published history. A receiver with `retention: 'full'` and a cut in that
+history makes an exception when offered the same heads. It asks for one
+paged walk from those heads to recover missing ancestors. This transfers
+the shared part again, even from another compacted copy. The receiver
+stages only the missing part. A walk that adds nothing leaves the record
+and its journal position alone. Once the cuts are filled the same offer
+needs no bodies. A direct `importPage` needs a `revisionNodes` callback
+to fill cuts.
+A keyframe whose sender compacted its parent away keeps
+that cut only on a receiver without the parent in its own history: what a
+replica stores leaves by its own retention alone. When the parent arrives
+later, it is stored below the keyframe with what came with it and the cut ends,
+also when no head changes: the record is then committed again with the same
+heads and revision. A `compact` or `bounded` replica does not take what its
+retention would cut again at once. A record whose heads would all stay on an
+earlier schema version refuses the import with `ESCHEMA`; after `upgrade`, a
+later session asks for it again. The depth of a keyframe without its parent is
+a claim of its sender. When a replica holds both and the depths do not follow
+one another, the keyframe is not linked to that parent on any replica: it
+stands for a history of its own, and the two stay competing heads.
+
+A keyframe can also name a revision that this replica would make only later:
+another device made the same change and went on, or a writer foresaw it. That
+write or merge is refused with `ECONFLICT` ('A received revision follows this
+change'), whatever depth the keyframe claims, since its author has not seen what
+already follows it. Nothing is written or signed. The record then has competing
+heads: read them, and write the change with all of them as `parents` (16 in one
+write, more in steps), or save it in an edit session opened now. The refused
+call gives the same answer each time; a refused `merge()` is replaced by such a
+write.
+
+A replica that takes a compacted record can hold an older head it cannot place
+below the new one: a tablet that was off for longer than `absence`, say, while
+the others changed the record more often than `bounded` or `compact` keeps. In a
+session with its uplink the replica drops such a head for the ones the uplink
+offers, when two things show that the uplink has it below: it has acknowledged
+this very state of the record, or gave this head itself, and what it offers was
+cut above the head. A conflict that it has seen resolved goes in the same way.
+An unsent edit stays, and the version that the uplink gave beside it still goes,
+also when the edit follows one head of a conflict that both sides had, and when
+the connection broke or the process stopped between the pull and the push. When
+one head that the uplink has had must stay, as the cases below say, the others
+that it has had stay with it. The dropped versions leave the disk with the next
+retention of the record; `full` keeps them, though nothing leads to them. An
+edit session opened on one keeps it, and its save conflicts with the new
+version.
+
+Both stay heads in the other cases:
+
+- the head is a change that the uplink has not acknowledged, was refused, or was
+  never offered, as in a session that only pulls, or one whose access may not
+  read the record. This is a real edit made apart. A session remembers only the
+  newest change that it passed over unread, and what the uplink acknowledged
+  before that shows nothing;
+- the uplink took the edit, but the connection broke before its answer came. The
+  replica cannot tell this from an edit that never arrived. When the uplink then
+  cuts its history above the edit before the next push, the old version returns
+  as a conflict, on some replicas only, and one resolution may not end it on the
+  others;
+- the uplink gave the head, but the replica does not remember it: after 1,024
+  newer records in the list, for a record with more than 16 such heads, or
+  when a process stops before saving the page it is applying. The next pull
+  resumes from the saved cursor and may receive that page again;
+- the uplink offers a history that is whole, or cut only below the older head.
+  It lost the edit, as a node restored from a backup does, or one that evicted
+  the record, and gets it back;
+- another node has taken the place of the one that acknowledged;
+- the older head is signed: only a signature that follows it can replace it,
+  and what the uplink says is none;
+- the other side is no uplink: a peer of `sync.exchange()`, or pages that two
+  storages exchange directly.
+
+One loss stays unseen. A node that went back to a backup and has since passed
+the position that the device knows, or one that evicted the record, answers as
+one that has the edit below when its history is cut above the lost edit. The
+device drops it then, also from beside an unsent edit of the record, whether the
+node had acknowledged the lost edit or given it. After a pull that broke off,
+the position it knows is the one at the start of that session's cycle, so a
+version that the node made during the pull is covered from there only. Open a
+restored copy with `{ restored: true }`: its new replica id tells the devices
+that it is not the node that acknowledged, and they keep and send what it lacks.
+Evict a record on a node only when its uplink holds it.
+
+All of this trusts the uplink about its own past. A node that names a version as
+given and then sends a history cut above it makes a device give that version up,
+if it is not signed. It gains nothing by it: a version sent as the child of the
+other has the same effect.
+
+The conflict then reaches the uplink and every replica without the whole
+history. The import does not ask a peer for the history between the two, as one
+small change could then cost the whole history each time. For such heads
+`merge()` answers `missing`, however often it is asked: a person decides with
+`resolve`, or a write with all heads as `parents` joins them on every replica.
+
+Received bodies are staged in `staging/` for the import alone: no other reader,
+export or retention plan sees them. Only the storage quota bounds a history that
+is pulled, and `stagedBytes` below one that is pushed, while each batch (64
+nodes, 1 MiB) and the set of requested parents stay bounded. Every rebuilt state
+is validated outside the storage's exclusive lock. One commit then moves the
+validated bodies into `revisions/`, 256 per file system call, and the
+collection's retention runs afterwards in a write of its own; a crash before it
+leaves the full history to the next write of the record or the next `retain()`.
+A write of the same record during the transfer does not restart it: within one
+`importPage` call, or one pushed import, the import goes on where it was, or
+asks again from the top after a compaction or a new cut, and validates from
+scratch. After 8 such changes the record fails with `ECONFLICT`, and its page
+with it. The staging goes when the call ends, whatever the outcome, and the next
+open removes staging that a crash left. A failed transfer, a quota error while
+staging included, thus leaves nothing behind and starts over in a later call. An
+offer whose record changed after its export is stale: `revisionNodes` answers
+`ECONFLICT` 'Revision offer is stale', not `EACCESS`, and an uplink pushing it
+leaves the record to its next cycle, which runs in the same `sync()`. A cycle
+that fails while further changes wait is reported as an `'error'` event and the
+next cycle runs, up to 8 failures in a row: `sync()` resolves once a cycle
+succeeds and rejects after the eighth failure. When the uplink answers a call
+with a conflict, the cycle runs again without a change too, after 0.1 seconds
+and then after twice as long each time. After the eighth failure a `live`
+session emits `'error'` and tries again in a minute, also when that was its
+first run: `attach` does not reject then.
+
+A conflict over one pushed history, such as one that finds no room beside other
+imports, holds up nothing else: the other records go on, and the history goes
+once more after them. When that fails too, it is in `sync.refused()` with the
+code `ECONFLICT`, and the uplink does not count as having it. The session sends
+it again after a minute, then after twice as long each time, up to an hour; a
+session that is not `live` does so in the first `sync()` after that time. A
+change of the record, `sync.retry()` or a new session sends it at once, and the
+times start anew. A push that fails for another reason and starts again passes
+over a history that waits. A dismissed one waits for a change of the record.
+
+Limits that remain: a storage service holds at most `maxImports` (64 by default)
+pending pushed imports, one per grant and `clientImports` (2 by default) per
+client, each until it publishes, fails, is replaced by a new offer of its grant,
+waits longer than `importIdle` milliseconds (300,000 by default) until its next
+page has arrived whole, or the grant ends. The timeout of the pusher's calls
+bounds a page as well, so clients on slow links need a longer one there too. An
+offer over a limit takes the place of the import that waited longest, whose
+pusher starts that record again in its next cycle. The bodies that all open
+imports of one client have staged take at most `stagedBytes` (256 MiB by
+default) of the disk. Each body is a file of its own and counts as whole blocks
+of 4 KiB, however short it is. So the default admits a history of up to 65,536
+revisions when each takes up to 4 KiB, and 256 MiB of longer ones; the same
+number bounds the hashes an import holds in memory. A history above it is
+refused with `ELIMIT`, its staging is removed at once, and the pusher lists the
+record as refused. One that would fit alone and only finds the room taken by
+other imports is answered with a conflict and sent again as above; the sessions
+of one connection push their histories one after another, so they do not meet
+there. The pusher of a refused history does not upload the same history again in
+later sessions: the record goes again once it has changed there, after
+`sync.retry()`, or when the uplink was reset. After raising the limit of a node,
+call `sync.retry()` on its clients. A client is one connection, so a user with
+many connections has that much on each, and a service can hold up to
+`maxImports` times `stagedBytes` of unfinished histories. A pull has no such
+limit: the client trusts its uplink. A network session performs this exchange
+automatically. When copying a page directly between stores, use the exporting
+grant for the revision resolver.
+
+```js
+const page = await source.sync.exportPage(cursor, { access: sourceAccess });
+await target.sync.importPage(page.records, {
+  access: targetAccess,
+  revisionNodes: (offer, cursor, request) =>
+    source.sync.revisionNodes(offer, cursor, {
+      access: sourceAccess,
+      ...request,
+    }),
+});
+```
+
+See [public declarations](./globalstorage.d.ts) for operation arguments,
+grants, key management, period proofs and binary streams.
+
+A peer that serves only byte ranges can register the unit with
+`registerStorage(host, storage, { permissions, unit, binaryOnly: true, methods })`,
+where `methods` lists only binary routes, for example `manifest`, `readRanges`
+and `release`.
+One grant holds at most `maxTransfers` binary handles at once (16 by default)
+across `prepare`, `readRanges`, `writeRanges` and `finish`, and a range
+transfer ends when it waits for its peer for `transferIdle` milliseconds
+(30,000 by default) and receives less than 64 KiB in them. Both are options of
+`registerStorage`, and both answer status 413. Transfers of all services leave
+`binary.reservedHandles` of the 256 handles of a storage (32 by default) to its
+local callers.
+The application grants access to each permitted binary reference and manages
+its connection lifetime. Await `close({ grace })` to drain inbound work.
+The worker uses the same manifest and range methods as the selected uplink.
+Each transfer carries its authorized byte ranges on one Metacom stream.
+An upload can send disjoint ranges that cross hash-chunk boundaries. The
+receiver tracks incomplete fragments separately until it verifies a whole chunk.
+One transfer has at most 64 parts more than the manifest has chunks
+(`EPROTOCOL`), and a draft keeps at most 256 disjoint fragments and, with
+chunks below 64 KiB, 1,024 disjoint ranges (`ELIMIT`). Ordinary downloads retain confirmed ranges for
+resumption. Use `retainPartial: false` when a transient peer transfer must
+discard its incomplete local draft on failure.
+
+Uploads of one binary with one manifest share a draft whatever grant sends
+them, so a transfer resumes under a new grant. `writeRanges` and `finish` name
+the manifest by the digest in `prepared`. Another manifest of the same binary
+has a draft of its own, so a wrong one does not stop the right one, and a
+draft whose chunks match a manifest with the wrong digest is removed by its
+seal. Also `prepare` answers no missing
+ranges and `finish` publishes at once when the binary is already present.
+So whoever knows a digest can publish it under a write grant without its
+bytes. `permissions.grant(rules, { requireUpload: true })` closes that:
+`prepare` opens a draft of this grant alone and answers the ranges it
+misses, `writeRanges` writes into it and `finish` seals only it, checking
+the received bytes against the reference. When the binary is present by
+then, the seal keeps the published body and removes the draft with its
+bytes (`draft.seal({ reuse: true })`), so the disk holds one copy, and
+`verifyBinary` and `publishedBinary` run as for a new body. Nothing in the
+answers shows whether the binary was there: `finish` without such a draft
+fails with `ENOTFOUND`, and with a draft missing bytes with `ECONFLICT`, in
+both cases. The drafts live with the grant: a new grant uploads again, and
+`collectBinary(namespace, { draftsBefore })` removes those left behind.
+
+`permissions.grant(rules, { cipher })` with the same key as `key` in
+`sync.attach` seals an exchange end to end over a peer that forwards it:
+records, revisions, edit registrations, contract calls and the bytes of
+binaries. The forwarding peer still sees the token, the arguments of pulls
+and binary calls, and manifests. A sealed reply belongs to one request, and a
+sealed request is served once: a repeated one is refused with `EPROTOCOL`, as
+is one without a `nonce`. A request may arrive after up to 1,024 later ones;
+one that is overtaken by more may be refused the same way.
+
+### Synchronization policies
+
+A collection's `sync` option names what leaves the installation. Grants
+decide who may exchange it: each rule names its `read`, `write` and `delete`
+rights, and a network operation needs only its own right. A rule with any
+other key, such as a `sync` right, or with a key whose value is `undefined`
+is refused with `TypeError`.
+
+Record ids are one namespace for the whole storage: `scope` and `entity` in a
+rule do not divide it. A grant with `write` on one scope can create a record
+under any id that is still free, also one that another scope would derive
+later, and the id then belongs to the first scope for good. Where ids can be
+derived or guessed, name them in the rule by `prefix` or `ids`, or bind the
+id to the scope in the grant's `validate`.
+
+`permissions.grant(rules, { client })` revokes the grant when the client
+closes. A client that has closed before the call, as its `closed` property
+says, is refused with `EACCESS`, also when it uses a grant without a client
+for the first time. Metacom's clients have the property. For another client
+object without it a grant after an `await` can outlive the connection: pass a
+`signal` that aborts with the connection as well.
+
+| Policy     | Default for        | Mutable and immutable records                | Versioned records                |
+| ---------- | ------------------ | -------------------------------------------- | -------------------------------- |
+| `local`    | none               | never synchronized                           | never synchronized               |
+| `snapshot` | mutable, immutable | delta-state exchange, full states to recover | head versions with causal clocks |
+| `history`  | versioned          | not allowed (`ESCHEMA`)                      | the retained revision graph      |
+
+An application may pass an access object of its own instead of one made by
+`Permissions`. It says with booleans whether its `canRead` filters by more
+than rules (`hasReadFilter`) and whether its `validate` can refuse
+(`hasValidator`). Without either field the first operation that gets the
+object throws a `TypeError` that names it, before anything is read. An entry
+list has no record to filter or validate, so it refuses an object where
+either is true, as it refuses a grant with `filter` or `validate`.
+
+Any other name, including the former `'sync'`, is `ESCHEMA`. A record is
+`local` or follows its collection: `sync: 'local'` on a write or
+`setPolicy(id, 'local')` keeps one record private. `setPolicy` with a name
+outside the three is a `TypeError`, with another collection's policy
+`ESCHEMA`. A private versioned record of a `snapshot` collection can be
+published with `setPolicy(id, 'snapshot')`: only its head versions leave,
+though their clocks show how many edits preceded them. In a `history`
+collection the same change is `EPRIVATEHISTORY`, because it would publish
+the private graph. To publish such a value, read it with `get` and `insert` it
+as a new record. Changing a versioned collection between `snapshot` and
+`history` on an existing root is unsupported: its stored nodes then fail
+verification with `ECORRUPT`.
+
+In a versioned `snapshot` collection each version carries a clock: the
+edits it has seen, by replica. Its id hashes the record identity, schema,
+clock and state, not the parents, so the same version has the same id and
+record revision on every replica. Each replica keeps its own local history
+of the versions it stored. An export sends the current heads with their
+states and clocks; `revisionNodes` answers `EACCESS` for these records. The
+receiver drops versions that its heads have seen, adopts successors and keeps
+concurrent versions as competing heads; `get` then answers `ECONFLICT`.
+
+The heads of a record have to fit in one page together: 1 MiB as UTF-16, about
+524,000 characters. A version of more never leaves its replica, and of a record
+above about 262,000 characters a node cannot hold two versions, however small
+the edits. It keeps the one that came first and refuses the other with
+`ELIMIT`. When the heads together exceed the page budget, a push lists the
+refusal locally without sending the oversized message.
+The replica whose edit was refused takes the version of its uplink
+beside its own all the same: its person sees the conflict, and the resolution,
+one version again, goes to the node and to everyone. Until then the others see
+the first version alone, and the refused one is in `sync.refused()` there. A
+pull from the uplink can leave on a record the versions this replica made and
+one page of versions of others; one beyond that is refused. Versions of this
+replica that come back from the uplink after an eviction count with the others,
+and so does everything a peer of `sync.exchange()` sends. Keep long documents
+and images in binaries.
+
+Two competing heads reconcile automatically only when their states are equal,
+or when this replica holds every common version both clocks witnessed and
+those agree, and the three-way merge has no field conflict (the collection's
+`conflicts` policy, below, can keep them instead). Nothing is decided by
+time or replica. Otherwise resolve them with `resolve`, a write that names
+the heads as `parents`, or `merge`, whose `reason` says what was missing.
+A deletion is a version without a state: versions it has seen cannot bring
+the record back, while a concurrent edit stays as a second head.
+
+Records of an encrypted entity synchronize only between replicas that hold
+its data key: an export reads them in a key session, and a page waits for
+the unlock. So concurrent versions are merged by a replica that reads
+them. A node without the key has no versions to compare: it could keep only
+one sealed state of a record two devices changed apart, so the other
+change would be lost without a word, and a sealed state it stored before
+could be served again as the newest. Do not give a node an encrypted
+collection whose records several devices change without its key; an entry
+list, which never merges, can be stored by such a node.
+
+The revisions of an encrypted entity are HMACs under a key derived from the
+first version of its data key. So a reader of the files cannot check a guess
+of a record against its revision, and every replica with the key names the
+same content alike, also after a rotation. A record whose revision was made
+with another key, or by a replica that keeps the entity unencrypted, is
+refused with `EPROTOCOL`. Give a replica the key before its first record,
+every version from the first in order: `keys.export(id, 'raw', { private:
+true, version })` on one side, `importKey(bytes, 'data', 'secret', {
+extractable: true })` and `keys.import(id, 'data', { secretKey })` on the
+other.
+
+A clock lists, by replica, the edit counters it has seen as closed intervals
+`[[start, end], ...]`: ascending, neither overlapping nor adjacent, so a gap
+costs one interval. It holds at most 256 replicas and 64 intervals per
+replica; a local edit beyond that is `ELIMIT`, and a received one
+`EPROTOCOL`. A resolution whose `parents` cover all heads keeps clocks
+compact. The heads witness every edit this replica committed; an eviction
+keeps the highest edit counter they show beside the record's nodes. So the
+replica never reuses a counter, and an evicted record comes back from any
+copy, older or newer; a lineage started on the id after eviction continues
+past the kept counter. A copy that claims edits of this replica it never
+issued is `EPROTOCOL`. A copy restored from a backup has not seen what the
+original issued after the backup: open it once with `{ restored: true }`,
+which gives it a new replica id. Its edits then never reuse a stamp, a
+version dot or a counter, its persisted indexes are rebuilt, and its peers
+reconcile with a new replica.
+The clock of a received version is a claim: nothing signs it, and versions it
+has seen are dropped, so its writers have to be trusted with it. A grant whose
+`replica` is the id of the client's storage (`storage.replica`, a UUID) is held
+to its own edits: its versions may name edits of other replicas only when the
+receiver's heads have seen them, and are `EPROTOCOL` otherwise, whatever else
+the message carries. The price is that such a client cannot bring what another
+replica wrote, or its own edits on top of it, before that replica did; the
+session lists them as refused and offers them again. After the receiver lost
+records (an older backup, an eviction) they have to come back under a grant
+with `trustClocks: true`. Under any other label, or none, a grant brings no
+versions of these collections: each is refused with `EACCESS` ('Versions need
+a grant with a storage id'), and the session lists it as refused. Records of
+other kinds, and the revision graphs of `history` collections, need no id.
+
+`permissions.grant(rules, { trustClocks: true })` takes versions without this
+check, for a peer that brings the edits of others or restores lost ones. It
+gives up what the check is for: such a peer can claim to have seen any edit of
+a colleague, and its version then replaces that edit without a conflict and
+without a trace. Give it to a node you trust as your own, never to a user. An
+access object of the application's own needs `trustClocks: true` or a storage
+id as `replica` too. The clocks a client pulls are not checked: it trusts its
+uplink, and `Permissions.local(rules)` without a `replica` trusts them unless
+told `trustClocks: false`. No version is signed by the replica that made it.
+
+So a device trusts its own node, for `snapshot` and for `history` alike. A
+compromised node can say that a version has seen an edit of the device, also one
+of a `snapshot` collection that the device has not sent yet, since those are
+numbered in a row. The device then replaces that edit without a conflict, and
+the application gets an ordinary `change` from outside. The replaced version
+stays in the local history under `retention: 'full'`. An honest node cannot do
+this by mistake, and neither can another client through an honest node. A node
+can also withhold edits or offer old ones, which no check on a device finds. For
+an application whose node is not trusted, sign the records (`sign: 'required'`
+or an `authority`): a node cannot make a signed version, nor put an unsigned one
+in its place.
+
+A received version that reuses the edit of a different version is
+`EPROTOCOL` too. Each version is always checked against the current heads
+and the other versions of its message; older stored versions are checked
+only as far as the bounded search of one message reaches.
+
+With an `authority`, only that key writes, and its signed heads replace the
+receiver's when their clocks have seen every local head; a concurrent or
+stale authority state is `EACCESS` and changes nothing. In other signed records
+concurrent versions compete (see
+[Conflicts and signatures](#conflicts-and-signatures)).
+
+Each signature of an authority has a higher `serial` than the one before. Who
+holds its key can name the highest there is, 9007199254740991: every replica
+takes that state as the last, and each later write is refused with `ELIMIT`
+where it is made. The key can also delete or change any record of the
+collection, so guard it as the collection itself.
+
+A `resolveSigner` callback answers with the public key of a signer it accepts,
+or with null for one it does not know. It receives the record metadata and must
+not derive a public key from it: that would let a message claim the authority. A
+signed write asks it for its own signature too and is `EACCESS` when that one is
+not accepted. An open does not ask it, so a storage opens whatever happened to a
+key: each read of a record checks its signatures, and `validate()` those of the
+whole storage. A version that only a refused key has signed cannot be read
+(`EACCESS`), and a query or an export that meets it fails. Nor does it take a
+successor: a pull refuses the next version with `EACCESS` and lists it, also one
+signed by an accepted key. The way out is `storage.evict` with a
+`remoteAvailable`, which does not check the signature: the next session, or
+`sync.retry()`, then takes a version that was refused as a new device does.
+`sync.confirmed` answers false while the uplink has a newer version than this
+one, so here the application decides by itself. When a member leaves, better go
+on accepting his key for what he signed before, and take away his right to write
+instead.
+
+Content grants, with field rules or a read filter, never receive versioned
+records; an export page skips them and sends the rest.
+
+A deleted record has no data. A grant whose read rule has field conditions
+never exports a deletion, and a read filter sees one with `data` null: a
+peer that reads by content keeps its copy unless the filter lets the
+deletion through. A received deletion of a record the receiver holds is
+judged by the `delete` rule against the data it replaces; one of a record
+the receiver no longer holds needs only a `delete` rule that could match.
+
+An export page sends each record once: the join of its deltas in that page,
+or its full state when an entry carries none. A session keeps its pull
+cursor per peer, `selection` and `policyId`. Change `policyId` whenever the
+grant's read rules change: a delta already sent under the old rules is not
+sent again.
+
+An export page reads at most 256 record headers past its cursor. An id of
+`selection.ids` counts whether or not it has a record, so a page does not
+tell. A header that no read rule of the grant could match is skipped before its record is
+read, so a page never decrypts a record outside the grant. A page can thus
+come back empty with `more: true`: ask again with its cursor. Under a read
+filter, a write during the page makes the exporter read the page again, up
+to 8 times before `ECONFLICT` 'Permissions require a fresh export'.
+
+The path of a record through synchronization:
+
+| Step      | Where                                  | Decides                                  |
+| --------- | -------------------------------------- | ---------------------------------------- |
+| grant     | `Permissions#grant(rules, options)`    | rights by entity, scope, ids and fields  |
+| access    | `Permissions#use(token, context)`      | the grant's checks for one connection    |
+| selection | `attach` or `exportPage` option        | the entities, scopes and ids to exchange |
+| cursor    | `exportPage` result, kept per session  | where the next page starts               |
+| export    | `exportPage` on the sending side       | the records the access may read          |
+| import    | `importPage` on the receiving side     | the records the access may write         |
+| refused   | `sync.refused()` on the receiving side | the records a pull did not apply         |
+
+### Refused records
+
+A pull or a push goes on past a record refused for what it carries: a
+grant that does not cover it (`EACCESS`), a malformed or forged message
+(`EPROTOCOL`), the schema or a validator (`ESCHEMA`), a changed immutable
+record (`EIMMUTABLE`), a unique key held by another record (`EUNIQUE`), an
+entity or scope that differs from the stored record (`EENTITY`, `ESCOPE`),
+a limit such as the index keys of one record (`ELIMIT`), or a time more
+than one day ahead of the receiver's clock (`ECLOCK`). The receiver keeps
+its state of the record, or stays without it. Any other failure, such as a
+lock, a revoked grant, a closing store, a race with a local write or a
+file error, still stops the page, and it is sent again later. A storage
+service applies the rest of a pushed page, revision offers included, and
+names each refused record in its answer by id, code and the fixed public
+message of the code.
+
+A received state of a mutable or immutable record is refused with `ELIMIT`
+when it takes more than `maxStateBytes` in memory, two bytes for a character
+(8 MiB by default, an option of `open`), and so is a change that would make
+the stored state larger than that. The default admits everything one text
+message of Metacom holds with its default limit of 4 MiB. Local writes are not
+limited, so an application keeps the records it synchronizes below the limits
+of its connection; large content belongs in a binary. A record that several
+write fills up for all of them: one writer can bring its state close to the
+limit, and then every received change that makes it larger is refused. Clearing
+a large value passes, but removing many small fields is refused as well, since
+a mutable state remembers each removed field. A deletion of the record always
+passes and gives the room back. Two replicas that each add a large value to
+one record can both stay below the limit while the joined state is above it.
+Each then refuses the change of the other with `ELIMIT`, and they differ until
+one of them clears its value or deletes the record.
+
+A session lists a refused record without its content, one entry per record id,
+direction and session, `{ id, entity, scope, revision, code, message, peer,
+source, direction, time }`, and emits `refused` with it on the storage.
+`direction` is `pull` for a record this replica refused and `push` for one the
+other side refused; `peer` names the other side and `source` is the session key,
+as `sync.replicas()` lists it. What one session gets through says nothing of
+another: a record that a peer of `sync.exchange()` takes is still refused by the
+uplink. `sync.refused({ entity, scope, source, direction, cursor, limit })`
+pages through the entries. An entry goes when its record passes later: a pull
+applies it, or a push of its next change is accepted. A change of a listed
+record is pulled or pushed with its whole state, since the other side does not
+hold the state a delta would follow. Every new session, and `sync.retry()` on
+the active one, first asks the uplink again for the records it refused and
+offers it again the records it refused, by id, from their current state: an
+entry stays while its record is refused again, and goes when the record passes.
+It also goes when the uplink no longer offers the record, or this replica no
+longer has it to push; one that the grant of the session may not read stays
+listed. One session reads up to 1,024 entries of each direction from one listing
+of the folder and saves where it stopped; the next goes on there and starts
+again after the last, so every entry is asked for again in turn. Fixing the
+cause, such as a grant, the schema or a device clock, therefore needs no other
+step, except for a history that the uplink refused for its size (`ELIMIT`): only
+`sync.retry()` or a change of the record sends it again. `sync.dismiss(id,
+direction)` drops the entries of all sessions, keeping the record as this
+replica has it; that the uplink lacks this state stays known, so its next
+version conflicts with it. When the uplink refuses the same version again with
+the same code, it stays dismissed. A store keeps every entry until it goes.
+There is no limit on their number for records this replica holds; of others a
+session adds 10,000 at most and then its pull stops with `ELIMIT`, since the
+uplink alone decides how many it sends. An entry keeps 1,024 characters of
+`entity`, `scope` and `message` each. A record outside the selection of the
+session is not listed: it stops the pull with `EPROTOCOL`. Entries of an earlier
+session with another selection or `policyId`, or of a peer that does not come
+back, stay until dismissed, also when the record has passed since in another
+session. A damaged file of entries is not listed; it goes when the record passes
+in any session, and `dismiss` replaces a damaged one of a push.
+
+The uplink's acknowledged position passes a record it refused, so retention also
+asks the list: a record with a `push` entry is not settled, and keeps its
+history until the record passes, the entry is dismissed or no session has met
+the refusal again for `absence` (30 days by default), as for a replica that
+stays away. The entry itself stays in the list. An entry whose file is damaged
+holds no history. Eviction asks the application's `remoteAvailable`;
+`sync.confirmed(meta)` answers false for a revision the uplink refused, since it
+does not hold it.
+
 ### Retention
 
 A collection's `retention` option says how much editing history its
@@ -1469,6 +2058,37 @@ keeps merge bases and edit session bases. With `full`, a later exchange
 with a peer holding the same heads can bring back the history removed by
 that explicit compaction. `retain` also drops expired
 registrations.
+
+A grant can attest the replica that holds it:
+`permissions.grant(rules, { replica: 'phone-1' })`, at most 256 bytes. When
+such a client presents a journal cursor to `exportPage`, the server records
+it as that replica's progress for that selection. A replica keeps at most 16
+selections, and its new ones never displace another replica's entries. An
+uplink session records how far the remote acknowledged its pushes. Of 4,096
+entries in all, a full table drops the client entry acknowledged longest ago,
+never an uplink's. A replica is live while it acknowledged
+within `open({ absence })` (default 30 days) and at or past where this
+storage was `absence` ago. A replica that stops, or keeps acknowledging an
+old position, stops holding history back. Absence revokes nothing. An ack
+is recorded for any grant that attests a replica, whatever its rights, and
+grants with the same `replica` label and selection share one entry, so one
+of them can advance it for another. That only costs the label's own merges:
+attest a distinct label for each replica.
+`sync.replicas()` lists the entries and `sync.forget(key)` drops one. A
+damaged progress file never fails `open()` and is reported as an `error`
+event once `open()` has resolved. A damaged client entry is dropped, which
+costs only compaction; a damaged uplink entry is kept at position 0, so
+changes not yet pushed stay unsettled until the uplink acknowledges them.
+
+An uplink session that starts more than `absence` after its last completed
+cycle, or whose pull position the remote journal no longer holds, emits
+`stale` with `{ replica, since, reason, unsent }`; `reason` is `absence` or
+`horizon` and `unsent` says the uplink lacks local changes. The session then
+recovers by its normal cycle, pull before push, and emits `recovered` with
+`{ replica, conflicts }`: the versioned records it changed that were left
+with competing heads. When the remote compacted the common base, `merge`
+answers `missing` and both heads stay until resolved. Conflicts that a
+stale recovery leaves are marked `stale: true`.
 
 ### Edit sessions
 
