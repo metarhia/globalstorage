@@ -1,0 +1,255 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Globalstorage browser index concurrency</title>
+<pre id="result">Running</pre>
+<script type="module">
+  import {
+    connectStorageOwner,
+    installStorageOwner,
+    open,
+    openFiles,
+  } from '../globalstorage.mjs';
+
+  const schema = {
+    entities: {
+      Note: { indexes: [{ fields: ['kind'] }] },
+      Tag: { indexes: [{ fields: ['label'], unique: true }] },
+    },
+  };
+  const note = { entity: 'Note' };
+  const tag = { entity: 'Tag' };
+  const id = (n) =>
+    `${n.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`;
+  const listed = { ...note, where: { kind: 'listed' }, limit: 96 };
+  const expect = (value, label) => {
+    if (!value) throw new Error(label);
+  };
+  const request = (operation) =>
+    new Promise((resolve, reject) => {
+      operation.onsuccess = () => resolve(operation.result);
+      operation.onerror = () => reject(operation.error);
+    });
+
+  async function blobTail(storage, bytes) {
+    const draft = await storage.binary.open({
+      namespace: 'media',
+      hash: 'tree',
+    });
+    await draft.write(bytes);
+    const ref = await draft.seal();
+    await draft.close();
+    const reader = await storage.binary.openSealed(ref);
+    try {
+      return (await reader.blob()).slice(-3);
+    } finally {
+      await reader.close();
+    }
+  }
+
+  window.openDatabase = (name) => open({ name, schema });
+  window.serveDatabase = (name, storage) =>
+    installStorageOwner(
+      name,
+      () => storage,
+      (owner, cmd, args) => {
+        if (cmd === 'get') return owner.get(args);
+        if (cmd === 'blobTail') return blobTail(owner, args);
+        if (cmd === 'query') return owner.query(args);
+        throw new Error('Unknown test command');
+      },
+      { target: 'tab' },
+    );
+
+  async function ownerFrame() {
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.src = '?owner';
+    const loaded = new Promise((resolve) => {
+      frame.onload = resolve;
+    });
+    document.body.append(frame);
+    await loaded;
+    return frame;
+  }
+
+  async function updateMetadata(name, change) {
+    const db = await request(indexedDB.open(name));
+    try {
+      const tx = db.transaction(['meta', 'entries'], 'readwrite');
+      const done = new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+      const meta = tx.objectStore('meta');
+      const state = await request(meta.get('state'));
+      const wrong = change(state);
+      meta.put(wrong);
+      tx.objectStore('entries').clear();
+      await done;
+    } finally {
+      db.close();
+    }
+  }
+
+  async function run() {
+    const name = 'probe-' + crypto.randomUUID();
+    const frame = await ownerFrame();
+    const acquire = () => frame.contentWindow.openDatabase(name);
+    let storage = await acquire();
+    const first = id(1);
+    const second = id(2);
+    const checkRows = async () => {
+      const result = await storage.query(listed);
+      expect(!result.truncated && result.total === 1, 'wrong indexed count');
+      expect(result.items[0].id === second, 'unexpected indexed record');
+    };
+    try {
+      await Promise.all([
+        storage.insert(
+          { kind: 'listed', guard: 'body-only' },
+          { ...note, id: first },
+        ),
+        storage.insert(
+          { kind: 'listed', guard: 'body-only' },
+          { ...note, id: second },
+        ),
+      ]);
+      await storage.update(first, { kind: 'removed' });
+      await checkRows();
+      const writes = await Promise.allSettled([
+        storage.insert({ label: 'claimed' }, tag),
+        storage.insert({ label: 'claimed' }, tag),
+      ]);
+      expect(
+        writes.filter((r) => r.status === 'fulfilled').length === 1,
+        'concurrent unique writes must publish exactly once',
+      );
+      expect(
+        writes.some((r) => r.reason?.code === 'EUNIQUE'),
+        'missing unique conflict',
+      );
+      const host = await frame.contentWindow.serveDatabase(name, storage);
+      const client = await connectStorageOwner(name, {
+        target: 'tab',
+        signal: AbortSignal.timeout(8000),
+      });
+      try {
+        expect(
+          (await client.request('get', second)).guard === 'body-only',
+          'remote read',
+        );
+        expect(
+          (await client.request('query', listed)).items[0].id === second,
+          'remote query',
+        );
+        const bytes = new Uint8Array(65539).fill(17);
+        const blob = await client.request('blobTail', bytes);
+        expect(
+          new Uint8Array(await blob.arrayBuffer()).join() === '17,17,17',
+          'wrong OPFS blob slice',
+        );
+        let code;
+        try {
+          const duplicate = await open({ name, schema });
+          await duplicate.close();
+        } catch (e) {
+          code = e.code;
+        }
+        expect(code === 'EBUSY', 'concurrent open acquired the same root');
+      } finally {
+        await client.close();
+        await host.close();
+      }
+      const dbName = 'globalstorage-index-globalstorage-' + name;
+      await storage.close();
+      for (const corrupt of [
+        (state) => ({ ...state, generation: state.generation + 100 }),
+        (state) => ({ ...state, format: -1 }),
+        (state) => ({ ...state, generation: -1 }),
+      ]) {
+        await updateMetadata(dbName, corrupt);
+        storage = await acquire();
+        await checkRows();
+        expect(
+          (await storage.get(second)).guard === 'body-only',
+          'lost record body',
+        );
+        await storage.close();
+      }
+      const db = await request(indexedDB.open(dbName));
+      try {
+        expect(
+          [...db.objectStoreNames].sort().join() === 'entries,meta',
+          'unexpected stores',
+        );
+        const rows = await request(
+          db.transaction('entries').objectStore('entries').getAll(),
+        );
+        expect(
+          rows.length > 0 &&
+            rows.every(
+              (row) => Object.keys(row).sort().join() === 'id,index,key',
+            ),
+          'unexpected index data',
+        );
+        expect(
+          !JSON.stringify(rows).includes('body-only'),
+          'record payload in index',
+        );
+      } finally {
+        db.close();
+      }
+      return { recovery: true, unique: true };
+    } finally {
+      await storage.close();
+      frame.remove();
+    }
+  }
+
+  async function checkListedFiles() {
+    const files = await openFiles('listed-files-' + crypto.randomUUID());
+    const root = await navigator.storage.getDirectory();
+    try {
+      await files.write('scan', 'replacement', 'old');
+      await files.write('scan', 'deleted', 'old');
+      const db = await root.getDirectoryHandle(files.root);
+      const folder = await db.getDirectoryHandle('scan');
+      await folder.getFileHandle('external file', { create: true });
+      const listing = await files.readFolder('scan');
+      await files.remove('scan', 'replacement');
+      await files.remove('scan', 'deleted');
+      await files.write('scan', 'replacement', 'new');
+      expect((await listing.read('replacement')) === 'new', 'stale file');
+      expect((await listing.read('deleted')) === undefined, 'deleted file');
+      let invalid = false;
+      try {
+        await listing.read('external file');
+      } catch (error) {
+        invalid = error instanceof TypeError;
+      }
+      expect(invalid, 'invalid external filename read through retained handle');
+    } finally {
+      await files.close();
+      await root.removeEntry(files.root, { recursive: true });
+    }
+  }
+  if (!location.search.includes('owner')) {
+    try {
+      await checkListedFiles();
+      document.getElementById('result').textContent = JSON.stringify(
+        await run(),
+      );
+    } catch (error) {
+      document.getElementById('result').textContent = JSON.stringify({
+        error: String(error),
+        stack: error.stack,
+      });
+    }
+    if (location.search.includes('report')) {
+      await fetch('/result', {
+        method: 'POST',
+        body: document.getElementById('result').textContent,
+      });
+    }
+  }
+</script>
