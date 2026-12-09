@@ -1,14 +1,12 @@
 {
   "order": [
-    "utils.js",
-    "crdt.js",
-    "contract.js",
+    "sha256-wasm.js",
+    "sha256-browser.js",
+    "format.js",
+    "fsi-common.js",
+    "fsi-memory.js",
+    "root-ownership.js",
     "fsi-browser.js",
-    "keys.js",
-    "crypto-browser.js",
-    "replica.js",
-    "sync.js",
-    "chain.js",
-    "storage.js"
+    "root-owner.js"
   ]
 }
