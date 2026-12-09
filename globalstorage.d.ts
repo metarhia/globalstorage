@@ -1,3 +1,5 @@
+export * from './lib/binary';
+export * from './lib/media';
 export { KeyStore, verifyKeyHistory } from './lib/keys';
 export type * from './lib/keys';
 export {

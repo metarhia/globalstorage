@@ -15,6 +15,37 @@ installed Metautil package. When serving files directly, put
 name `metautil.js`. Service Workers and Dedicated Workers that import it
 must be module workers.
 
+## Binaries and integrity
+
+Sealed references and input manifests require an explicit hash algorithm.
+Use the entire sealed reference for publication, downloads, pins and garbage
+collection. To grant access to one object, set the rule's `namespace` to
+`ref.namespace` and its `ids` to `[ref.hash + '-' + ref.digest]`.
+Drafts without a manifest or hash option use `sha256`, which can be checked
+against external tools.
+Pass `hash: 'tree'` to hash 64 KiB leaves with an RFC 6962 Merkle tree.
+Tree chunks are power-of-two multiples of 64 KiB up to 16 MiB. A receiver
+verifies their combined root against the requested identity before transfer.
+With ordinary SHA-256, the receiver checks incoming chunks against the manifest
+and verifies the complete stored bytes against the requested digest at publication.
+Resealing an existing identity preserves its published chunk size. If the draft
+uses a different chunk size, sealing hashes the new body at the published size
+before replacing it.
+A draft with a manifest counts bytes its receipt leaves out only when they
+make a manifest chunk hash, and a hole of a sparse body never does. Writes
+keep the receipt, so only a crash leaves such bytes: a draft is checked for
+them after the storage opens, at most 64 MiB in one `open`, and the next
+`open` goes on where the last stopped until the body's end. `recovery`
+counts the chunks one `open` checked.
+
+An encrypted namespace seals bytes and chunks, not names: a sealed binary
+and its manifest are named by the SHA-256 of the plaintext, and the
+manifest keeps its chunk digests readable. Whoever has the files can tell
+whether they hold a binary he knows. Leave out of encrypted namespaces the
+binaries whose bare existence must stay hidden. It is written in sectors of
+64 KiB: a draft bound to a manifest with several chunks below that size is
+refused with `ELIMIT`, and local callers should write whole sectors.
+
 Without `unlockKey`, the KeyStore keeps key material unsealed beside the data
 it encrypts. That does not protect against extraction of the whole root. This
 is the accepted default; pass `unlockKey` to seal key material at rest.

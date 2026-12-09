@@ -4,6 +4,8 @@ const { installStorageOwner } = require('./lib/root-owner.js');
 const { connectStorageOwner } = require('./lib/root-owner.js');
 const { attachStorageIo, serveStorageIo } = require('./lib/root-owner.js');
 const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');
+const { BinaryStore } = require('./lib/binary.js');
+const { serveMedia } = require('./lib/media.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { compoundId } = require('./lib/format.js');
 const { createMemoryFiles } = require('./lib/fsi-memory.js');
@@ -21,6 +23,8 @@ module.exports = {
   serveStorageIo,
   KeyStore,
   verifyKeyHistory,
+  BinaryStore,
+  serveMedia,
   canonical,
   compoundId,
   digest,

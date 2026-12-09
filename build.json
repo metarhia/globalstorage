@@ -9,6 +9,10 @@
     "fsi-browser.js",
     "crypto.js",
     "keys.js",
+    "binary-encryption.js",
+    "binary.js",
+    "media.js",
+    "merkle.js",
     "root-owner.js"
   ]
 }
