@@ -3,6 +3,7 @@ import type { RecordFields } from './lib/views';
 import type { CrdtKind } from './lib/schema';
 export * from './lib/views';
 export type * from './lib/schema';
+export type * from './lib/query';
 export * from './lib/binary';
 export * from './lib/media';
 export { KeyStore, verifyKeyHistory } from './lib/keys';

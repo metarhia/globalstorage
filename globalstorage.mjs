@@ -7461,6 +7461,3030 @@ class Collection {
   }
 }
 
+// indexes.js
+
+// Key encoding: a tuple is the concatenation of its element encodings.
+// Element = tag + body. Tags order the types:
+//   0 missing (field absent) < 1 null < 2 false < 3 true < 4 number
+//   < 5 string
+// number: 16 hex digits of the IEEE-754 bits with the sign handled so hex
+//   order is numeric order (-0 is encoded as 0)
+// string: body with U+0000 escaped as U+0000 U+0001, closed by the
+//   terminator U+0000 U+0000, so a prefix sorts before its extensions
+// Comparing encoded strings by UTF-16 code units (IndexedDB string order)
+// gives the typed order; a shorter tuple sorts before its extensions.
+const TAG_MISSING = '0';
+const TAG_NULL = '1';
+const TAG_FALSE = '2';
+const TAG_TRUE = '3';
+const TAG_NUMBER = '4';
+const TAG_STRING = '5';
+const TAG_END = '6';
+const TERMINATOR = '\u0000\u0000';
+const KEY_MAX = '￿';
+const MAX_KEYS_PER_RECORD = 1000;
+const MAX_FIELDS = 8;
+const MAX_TOKEN_LENGTH = 64;
+const MAX_TOKENS = 1000;
+const CATCH_UP_BATCH = 64;
+const SEPARATOR = /[^\p{L}\p{N}]+/u;
+const CLASS_BOUNDS = {
+  null: [TAG_NULL, TAG_FALSE],
+  boolean: [TAG_FALSE, TAG_NUMBER],
+  number: [TAG_NUMBER, TAG_STRING],
+  string: [TAG_STRING, TAG_END],
+};
+const NUMBER_VIEW = new DataView(new ArrayBuffer(8));
+
+const encodeNumber = (value) => {
+  NUMBER_VIEW.setFloat64(0, value === 0 ? 0 : value);
+  let high = NUMBER_VIEW.getUint32(0);
+  let low = NUMBER_VIEW.getUint32(4);
+  if (high >= 0x80000000) {
+    high = ~high >>> 0;
+    low = ~low >>> 0;
+  } else {
+    high += 0x80000000;
+  }
+  return high.toString(16).padStart(8, '0') + low.toString(16).padStart(8, '0');
+};
+
+const escapeString = (value) => value.replaceAll('\u0000', '\u0000\u0001');
+
+const encodeElement = (value) => {
+  if (value === undefined) return TAG_MISSING;
+  if (value === null) return TAG_NULL;
+  if (value === false) return TAG_FALSE;
+  if (value === true) return TAG_TRUE;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return TAG_NUMBER + encodeNumber(value);
+  }
+  if (typeof value === 'string') {
+    return TAG_STRING + escapeString(value) + TERMINATOR;
+  }
+  throw new TypeError('Value cannot be an index key');
+};
+
+const encodeKey = (tuple) => {
+  let key = '';
+  for (let i = 0; i < tuple.length; i++) key += encodeElement(tuple[i]);
+  return key;
+};
+
+const isScalar = (value) => {
+  const type = typeof value;
+  if (value === null || type === 'boolean' || type === 'string') return true;
+  return type === 'number' && Number.isFinite(value);
+};
+
+const classOf = (value) => (value === null ? 'null' : typeof value);
+
+const afterKeyPrefix = (prefix) => {
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0xffff) {
+      return prefix.slice(0, i) + String.fromCharCode(code + 1);
+    }
+  }
+  return TAG_END;
+};
+
+// Bounds of a key range: tuple prefix, optional range on the next element,
+// optional string prefix on the next element. Strings compared as keys:
+// lower <= key (or <), key <= upper (or <)
+const keyBounds = (prefix, range = null, startsWith = null) => {
+  const head = encodeKey(prefix);
+  let lower = head;
+  let upper = head + KEY_MAX;
+  let isLowerOpen = false;
+  let isUpperOpen = false;
+  if (range) {
+    const { gt, gte, lt, lte } = range;
+    const from = gte !== undefined ? gte : gt;
+    const to = lte !== undefined ? lte : lt;
+    if (from !== undefined) {
+      const element = encodeElement(from);
+      isLowerOpen = gte === undefined;
+      lower = head + element + (isLowerOpen ? KEY_MAX : '');
+    } else if (to !== undefined) {
+      lower = head + CLASS_BOUNDS[classOf(to)][0];
+    }
+    if (to !== undefined) {
+      const element = encodeElement(to);
+      isUpperOpen = lte === undefined;
+      upper = head + element + (isUpperOpen ? '' : KEY_MAX);
+    } else if (from !== undefined) {
+      upper = head + CLASS_BOUNDS[classOf(from)][1];
+      isUpperOpen = true;
+    }
+  }
+  // A continuation can narrow a string prefix from either side.
+  if (startsWith !== null) {
+    const start = head + TAG_STRING + escapeString(startsWith);
+    const end = afterKeyPrefix(start);
+    if (start > lower) {
+      lower = start;
+      isLowerOpen = false;
+    }
+    if (end <= upper) {
+      upper = end;
+      isUpperOpen = true;
+    }
+  }
+  return { lower, upper, isLowerOpen, isUpperOpen };
+};
+
+const inBounds = (key, bounds) => {
+  if (bounds.isLowerOpen ? key <= bounds.lower : key < bounds.lower) {
+    return false;
+  }
+  return bounds.isUpperOpen ? key < bounds.upper : key <= bounds.upper;
+};
+
+const tokenClip = (part, maxLength) => {
+  if (part.length <= maxLength) return part;
+  const clipped = part.slice(0, maxLength);
+  const last = clipped.charCodeAt(maxLength - 1);
+  const isHigh = last >= 0xd800 && last <= 0xdbff;
+  return isHigh ? clipped.slice(0, maxLength - 1) : clipped;
+};
+
+const tokenize = (text, limits = {}) => {
+  const maxLength = limits.maxLength ?? MAX_TOKEN_LENGTH;
+  const maxTokens = limits.maxTokens ?? MAX_TOKENS;
+  const parts = text.normalize('NFKC').toLowerCase().split(SEPARATOR);
+  const seen = new Set();
+  const tokens = [];
+  for (let i = 0; i < parts.length && tokens.length < maxTokens; i++) {
+    if (parts[i] === '') continue;
+    const token = tokenClip(parts[i], maxLength);
+    if (token === '' || seen.has(token)) continue;
+    seen.add(token);
+    tokens.push(token);
+  }
+  return tokens;
+};
+
+const elementKeys = (value, isUnique) => {
+  const items = Array.isArray(value) ? value : [value];
+  const keys = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item !== undefined && !isScalar(item)) continue;
+    keys.add(encodeElement(item));
+    if (keys.size > MAX_KEYS_PER_RECORD) {
+      throw codedError('ELIMIT', 'Too many index keys for one record');
+    }
+  }
+  if (keys.size === 0) keys.add(TAG_MISSING);
+  if (isUnique) {
+    keys.delete(TAG_MISSING);
+    keys.delete(TAG_NULL);
+  }
+  return [...keys];
+};
+
+const expandKeys = (definition, data, isUnique) => {
+  let keys = [''];
+  for (let i = 0; i < definition.fields.length; i++) {
+    const value = readField(data, definition.fields[i]);
+    const parts = elementKeys(value, isUnique);
+    if (keys.length * parts.length > MAX_KEYS_PER_RECORD) {
+      throw codedError('ELIMIT', 'Too many index keys for one record');
+    }
+    const next = [];
+    for (let j = 0; j < keys.length; j++) {
+      for (let k = 0; k < parts.length; k++) next.push(keys[j] + parts[k]);
+    }
+    keys = next;
+  }
+  return keys;
+};
+
+const valueKeys = (definition, data) => expandKeys(definition, data, false);
+
+const referenceKeys = (definition, data) => {
+  const value = readField(data, definition.fields[0]);
+  const items = Array.isArray(value) ? value : [value];
+  const ids = new Set();
+  for (let i = 0; i < items.length; i++) {
+    if (typeof items[i] === 'string') ids.add(items[i]);
+    if (ids.size > MAX_KEYS_PER_RECORD) {
+      throw codedError('ELIMIT', 'Too many reference keys for one record');
+    }
+  }
+  return [...ids].map((id) => encodeKey([id]));
+};
+
+const textOf = (value, parts) => {
+  if (typeof value === 'string') parts.push(value);
+  if (!Array.isArray(value)) return;
+  for (let i = 0; i < value.length; i++) {
+    if (typeof value[i] === 'string') parts.push(value[i]);
+  }
+};
+
+const textTokens = (definition, data, limits) => {
+  const parts = [];
+  for (let i = 0; i < definition.fields.length; i++) {
+    textOf(readField(data, definition.fields[i]), parts);
+  }
+  return tokenize(parts.join('\n'), limits);
+};
+
+const textKeys = (definition, data) => {
+  const tokens = textTokens(definition, data);
+  return tokens.map((token) => encodeKey([token]));
+};
+
+const ENTRY_BUILDERS = {
+  value: valueKeys,
+  reference: referenceKeys,
+  text: textKeys,
+};
+
+const indexEntries = (definition, data) =>
+  ENTRY_BUILDERS[definition.kind](definition, data);
+
+// Keys taking part in the uniqueness rule: tuples with a null or missing
+// component never conflict (SQL-like), the rest are exact tuples
+const uniqueEntries = (definition, data) => {
+  if (!definition.unique) return [];
+  return expandKeys(definition, data, true);
+};
+
+const isFieldName = (name) => {
+  if (typeof name !== 'string' || name === '') return false;
+  const path = name.split('.');
+  for (let i = 0; i < path.length; i++) {
+    if (path[i] === '' || RESERVED_KEYS.includes(path[i])) return false;
+  }
+  return true;
+};
+
+const parseDeclaration = (raw) => {
+  if (typeof raw === 'string') return { fields: [raw] };
+  const isObject = typeof raw === 'object' && raw !== null;
+  if (!isObject || !Array.isArray(raw.fields)) {
+    throw new TypeError('Invalid index declaration');
+  }
+  return raw;
+};
+
+const createDefinition = (entity, kind, paths, flags) => {
+  const names = paths.map((path) => path.join('.'));
+  const name = flags.name ?? `${entity}.${names.join('.')}`;
+  return { name, entity, fields: paths, unique: flags.unique === true, kind };
+};
+
+const declaredDefinition = (entity, raw) => {
+  const declaration = parseDeclaration(raw);
+  const { fields } = declaration;
+  const isValid = fields.length > 0 && fields.length <= MAX_FIELDS;
+  if (!isValid || !fields.every(isFieldName)) {
+    throw new TypeError(`Invalid index fields in ${entity}`);
+  }
+  const hasName = declaration.name !== undefined;
+  if (hasName && !isFieldName(declaration.name)) {
+    throw new TypeError(`Invalid index name in ${entity}`);
+  }
+  const paths = fields.map((field) => field.split('.'));
+  const kind = declaration.text === true ? 'text' : 'value';
+  if (kind === 'text' && declaration.unique) {
+    throw new TypeError('Text index cannot be unique');
+  }
+  return createDefinition(entity, kind, paths, declaration);
+};
+
+// Declared indexes, a reference index per reference field and one text
+// index over every text path of a normalized entity
+const entityDefinitions = (entity) => {
+  const { name } = entity;
+  const definitions = [];
+  const texts = new Map();
+  for (const raw of entity.indexes) {
+    const definition = declaredDefinition(name, raw);
+    if (definition.kind === 'text') {
+      for (const path of definition.fields) texts.set(path.join('.'), path);
+      continue;
+    }
+    // A declared scalar contributes exactly one key, even for null or a
+    // missing optional field. Only these indexes can count and page rows.
+    const [path] = definition.fields;
+    const field = entity.fields.get(path[0]);
+    if (definition.fields.length === 1 && path.length === 1 && field) {
+      definition.ordered =
+        !field.many && ['string', 'number', 'boolean'].includes(field.type);
+    }
+    definitions.push(definition);
+  }
+  for (const field of entity.fields.values()) {
+    if (field.isText) texts.set(field.name, [field.name]);
+    if (!field.reference) continue;
+    const paths = [[field.name]];
+    const definition = createDefinition(name, 'reference', paths, {});
+    const isCovered = definitions.some((item) => item.name === definition.name);
+    if (!isCovered) definitions.push(definition);
+  }
+  if (texts.size > 0) {
+    const flags = { name: `${name}.$text` };
+    const paths = [...texts.values()];
+    definitions.push(createDefinition(name, 'text', paths, flags));
+  }
+  return definitions;
+};
+
+const normalizeIndexes = (entities) => {
+  const definitions = [];
+  const names = new Set();
+  for (const entity of entities.values()) {
+    const items = entityDefinitions(entity);
+    for (let i = 0; i < items.length; i++) {
+      if (names.has(items[i].name)) {
+        throw new TypeError(`Duplicate index ${items[i].name}`);
+      }
+      names.add(items[i].name);
+      definitions.push(items[i]);
+    }
+  }
+  return definitions;
+};
+
+const keyIndex = (sorted, key) => partitionPoint(sorted, (item) => item < key);
+
+// Keep the same order as the browser indexes. Scope precedes the value for
+// a scoped search, and the public id breaks ties in both orders.
+const compareIndexRows = (a, b, scoped) => {
+  if (scoped && a.scope !== b.scope) return a.scope < b.scope ? -1 : 1;
+  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
+};
+
+class MemoryTable {
+  constructor() {
+    this.entries = new Map();
+    this.sorted = null;
+    this.orders = null;
+  }
+
+  // Only an order that has served a page needs maintaining.
+  changeOrder(key, id, scope, insert) {
+    if (!this.orders) return;
+    const row = { key, id, scope };
+    for (const [scoped, rows] of this.orders) {
+      const at = partitionPoint(
+        rows,
+        (item) => compareIndexRows(item, row, scoped) < 0,
+      );
+      if (insert) rows.splice(at, 0, row);
+      else rows.splice(at, 1);
+    }
+  }
+
+  add(key, id, scope) {
+    this.changeOrder(key, id, scope, true);
+    const ids = this.entries.get(key);
+    if (ids) return void ids.add(id);
+    this.entries.set(key, new Set([id]));
+    if (!this.sorted) return;
+    this.sorted.splice(keyIndex(this.sorted, key), 0, key);
+  }
+
+  remove(key, id, scope) {
+    this.changeOrder(key, id, scope, false);
+    const ids = this.entries.get(key);
+    if (!ids) return;
+    ids.delete(id);
+    if (ids.size > 0) return;
+    this.entries.delete(key);
+    if (!this.sorted) return;
+    this.sorted.splice(keyIndex(this.sorted, key), 1);
+  }
+
+  keys() {
+    if (!this.sorted) this.sorted = [...this.entries.keys()].sort();
+    return this.sorted;
+  }
+
+  // The two orders can share their row objects.
+  orderedRows(scoped, owned) {
+    this.orders ??= new Map();
+    if (this.orders.has(scoped)) return this.orders.get(scoped);
+    const other = this.orders.get(!scoped);
+    const rows = other ? other.slice() : [];
+    if (!other) {
+      for (const [key, ids] of this.entries) {
+        for (const id of ids) {
+          rows.push({ key, id, scope: owned.get(id).scope });
+        }
+      }
+    }
+    rows.sort((a, b) => compareIndexRows(a, b, scoped));
+    this.orders.set(scoped, rows);
+    return rows;
+  }
+
+  page({ bounds, scope, offset, limit }, owned) {
+    const scoped = scope !== null;
+    const rows = this.orderedRows(scoped, owned);
+    const boundary = (value, inclusive) =>
+      partitionPoint(rows, (item) => {
+        if (scoped && item.scope !== scope) return item.scope < scope;
+        return inclusive ? item.key <= value : item.key < value;
+      });
+    const first = boundary(bounds.lower, bounds.isLowerOpen);
+    const end = boundary(bounds.upper, !bounds.isUpperOpen);
+    const start = first + offset;
+    const ids = rows
+      .slice(start, Math.min(start + limit, end))
+      .map((row) => row.id);
+    return { ids, total: Math.max(0, end - first) };
+  }
+}
+
+// Hydration checks the full text predicate, including intersections.
+const indexKeyFilter = (query) => {
+  if (query.tokens) {
+    const tokens = new Set(query.tokens.map((token) => encodeKey([token])));
+    return (key) => tokens.has(key);
+  }
+  if (query.eq) {
+    const value = encodeKey(query.eq);
+    return (key) => key === value;
+  }
+  const bounds = keyBounds(query.prefix ?? [], query.range, query.startsWith);
+  return (key) => inBounds(key, bounds);
+};
+
+function* rangeSets(table, bounds) {
+  const sorted = table.keys();
+  const { lower } = bounds;
+  let i = bounds.isLowerOpen
+    ? partitionPoint(sorted, (item) => item <= lower)
+    : keyIndex(sorted, lower);
+  for (; i < sorted.length && inBounds(sorted[i], bounds); i++) {
+    yield table.entries.get(sorted[i]);
+  }
+}
+
+// Id sets of the keys a lookup matches; text AND keeps ids found in all sets
+const matchedSets = (table, query) => {
+  const idsOf = (key) => table.entries.get(key) ?? new Set();
+  if (query.tokens) {
+    const sets = query.tokens.map((token) => idsOf(encodeKey([token])));
+    if (query.mode === 'or') return sets;
+    const [smallest, ...rest] = sets.toSorted((a, b) => a.size - b.size);
+    if (!smallest) return [];
+    return [smallest.values().filter((id) => rest.every((set) => set.has(id)))];
+  }
+  if (query.eq) return [idsOf(encodeKey(query.eq))];
+  return rangeSets(
+    table,
+    keyBounds(query.prefix ?? [], query.range, query.startsWith),
+  );
+};
+
+// Distinct ids whose slot is after `after`, in set order, up to limit + 1
+const collectIds = (sets, after, limit, slots) => {
+  const found = new Set();
+  for (const ids of sets) {
+    for (const id of ids) {
+      if (after !== undefined && slots.get(id) <= after) continue;
+      found.add(id);
+      if (found.size > limit) return [...found];
+    }
+  }
+  return [...found];
+};
+
+// Keys per record and index. Never persisted: the generation stays -1, so
+// every IndexSet open builds it.
+class MemoryIndex {
+  generation = -1;
+  tables = new Map();
+  owned = new Map();
+  slots = new Map();
+  unordered = new Set();
+  sortedIds = null;
+
+  // Nothing is persisted, so an opened index is always unbuilt
+  open() {
+    this.generation = -1;
+    return Promise.resolve();
+  }
+
+  clear() {
+    this.tables.clear();
+    this.owned.clear();
+    this.slots.clear();
+    this.unordered.clear();
+    this.sortedIds = null;
+  }
+
+  async build(records) {
+    this.clear();
+    try {
+      for await (const [id, keys, scope] of records) {
+        this.apply(id, keys, undefined, scope);
+      }
+    } catch (error) {
+      this.clear();
+      throw error;
+    }
+  }
+
+  // Touches only the keys that changed: sorted key lists splice per change
+  apply(id, keys, generation, scope) {
+    const old = this.owned.get(id);
+    for (const [name, list] of old?.keys ?? []) {
+      const kept = new Set(keys.get(name));
+      const table = this.tables.get(name);
+      for (const key of list) {
+        if (!kept.has(key)) table.remove(key, id, old.scope);
+      }
+    }
+    for (const [name, list] of keys) {
+      let table = this.tables.get(name);
+      if (!table) {
+        table = new MemoryTable();
+        this.tables.set(name, table);
+      }
+      const had = new Set(old?.keys.get(name));
+      for (const key of list) if (!had.has(key)) table.add(key, id, scope);
+    }
+    if (!!old !== keys.size > 0) this.sortedIds = null;
+    if (keys.size > 0) {
+      this.owned.set(id, { keys, scope });
+      if (!old) this.slots.set(id, recordSlot(id));
+    } else {
+      this.owned.delete(id);
+      this.slots.delete(id);
+    }
+  }
+
+  lookup(name, query) {
+    const table = this.tables.get(name) ?? new MemoryTable();
+    if (query.bounds) return table.page(query, this.owned);
+    const { limit = Infinity, after } = query;
+    const { slots } = this;
+    const ids = collectIds(matchedSets(table, query), after, limit, slots);
+    const truncated = ids.length > limit;
+    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+  }
+
+  // One candidate per record even when several of its keys match.
+  async *scanIds(name, query) {
+    const matches = indexKeyFilter(query);
+    const { slots } = this;
+    this.sortedIds ??= [...this.owned.keys()].sort(
+      (a, b) =>
+        Number(slots.get(a) > slots.get(b)) -
+        Number(slots.get(a) < slots.get(b)),
+    );
+    const ids = this.sortedIds;
+    const start = query.after
+      ? partitionPoint(ids, (id) => slots.get(id) <= query.after)
+      : 0;
+    for (let i = start; i < ids.length; i++) {
+      const id = ids[i];
+      if (this.owned.get(id)?.keys.get(name)?.some(matches)) yield id;
+    }
+  }
+
+  conflicts(name, key, id) {
+    const ids = this.tables.get(name)?.entries.get(key) ?? [];
+    return [...ids].filter((item) => item !== id);
+  }
+
+  // Keys live in memory only: no disk, and the logical size is the text
+  // length of keys and ids, not the engine's real footprint
+  usage() {
+    let entries = 0;
+    let logical = 0;
+    for (const table of this.tables.values()) {
+      for (const [key, ids] of table.entries) {
+        for (const id of ids) {
+          entries++;
+          logical += key.length + id.length;
+        }
+      }
+    }
+    return { medium: 'memory', entries, logical, observable: 0, allocated: 0 };
+  }
+
+  close() {
+    this.clear();
+  }
+}
+
+// Definitions and record keys over a backend: a memory index, or a persisted
+// IndexedDB or file index that falls back to memory. Records come from
+// `source`, and the commits a file index missed come from its journal
+class IndexSet {
+  constructor(definitions, backend, source) {
+    this.backend = backend;
+    this.source = source;
+    this.byEntity = Map.groupBy(definitions, (item) => item.entity);
+    this.ready = null;
+  }
+
+  definitionsOf(entity) {
+    return this.byEntity.get(entity) ?? [];
+  }
+
+  // Index keys of a record by index name; none when data is null
+  keysOf(entity, data) {
+    const keys = new Map();
+    if (data === null) return keys;
+    for (const definition of this.definitionsOf(entity)) {
+      // Before an explicit schema upgrade an older row may still contain
+      // an array or object. Its keys cannot count or order records.
+      if (definition.ordered) {
+        const value = data[definition.fields[0][0]];
+        if (value !== undefined && !isScalar(value)) {
+          this.backend.unordered.add(definition.name);
+        }
+      }
+      keys.set(definition.name, indexEntries(definition, data));
+    }
+    return keys;
+  }
+
+  async *records() {
+    const filter = { entities: this.byEntity };
+    for await (const { meta, data } of this.source.scan(filter)) {
+      yield [meta.id, this.keysOf(meta.entity, data), meta.scope];
+    }
+  }
+
+  invalidate() {
+    this.ready = null;
+    this.backend.generation = -1;
+  }
+
+  // A persisted index matching the storage sequence, or catching up with
+  // it, follows commits from open; any other one is rebuilt on first use.
+  // A store without commits is built at once, from records that are
+  // normally absent, and then follows every write: no first query has to
+  // read what was written before it. One ahead of the files, which lost a
+  // commit it kept, forgets its generation: commits before that use would
+  // otherwise reach it again. The backend learns the generation it opens
+  // against: a file index behind it removes what a crash left
+  async adopt() {
+    const adopt = async () => {
+      const target = this.source.generation();
+      await this.backend.open(target);
+      if (await this.#catchUp()) return true;
+      if (target !== 0) return false;
+      await this.backend.build(this.records(), target);
+      return true;
+    };
+    const isCurrent = await adopt().catch(() => false);
+    if (isCurrent) this.ready ??= Promise.resolve();
+    else this.backend.generation = -1;
+  }
+
+  // The current value of each record changed after the saved generation,
+  // in the order of their last change: a crash after any of them leaves a
+  // generation the journal can catch up from again. True when current
+  async #catchUp() {
+    const { backend, source } = this;
+    const target = source.generation();
+    const { generation } = backend;
+    if (generation === target) return true;
+    const isBehind = generation >= 0 && generation < target;
+    if (!isBehind || !backend.epoch) return false;
+    const entries = await source.since(backend.epoch, generation);
+    if (entries === null) return false;
+    const latest = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!this.byEntity.has(entry.entity)) continue;
+      latest.delete(entry.id);
+      latest.set(entry.id, entry);
+    }
+    const changes = [...latest.values()];
+    for (let i = 0; i < changes.length; i += CATCH_UP_BATCH) {
+      const batch = changes.slice(i, i + CATCH_UP_BATCH);
+      const items = await source.getMany(batch.map((entry) => entry.id));
+      for (let j = 0; j < batch.length; j++) {
+        const entry = batch[j];
+        const item = items[j];
+        const data = item ? item.data : null;
+        const scope = item ? item.meta.scope : entry.scope;
+        const keys = this.keysOf(entry.entity, data);
+        await backend.apply(entry.id, keys, entry.seq, scope);
+      }
+    }
+    backend.generation = target;
+    return true;
+  }
+
+  // All callers hold the owner's record lock. Concurrent readers share an
+  // initialization, while publication and recovery exclude readers.
+  ensure() {
+    this.ready ??= this.open().catch((error) => {
+      this.ready = null;
+      throw error;
+    });
+    return this.ready;
+  }
+
+  async open() {
+    const target = this.source.generation();
+    try {
+      await this.backend.open(target);
+      const isCurrent = await this.#catchUp().catch(() => false);
+      if (!isCurrent) await this.backend.build(this.records(), target);
+    } catch (error) {
+      if (this.backend instanceof MemoryIndex) throw error;
+      this.backend.close();
+      this.backend = new MemoryIndex();
+      await this.backend.build(this.records());
+    }
+  }
+
+  // A damaged persisted index is never trusted: it is rebuilt and read
+  // again once
+  async read(read) {
+    const ready = this.ensure();
+    await ready;
+    try {
+      const result = await read();
+      if (this.ready === ready) return result;
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      if (this.ready === ready) this.invalidate();
+    }
+    await this.ensure();
+    return read();
+  }
+
+  lookup(name, query) {
+    return this.read(() => {
+      if (query.bounds && this.backend.unordered.has(name)) return null;
+      return this.backend.lookup(name, query);
+    });
+  }
+
+  async apply({ id, entity, after, generation, scope }) {
+    if (!this.ready) return;
+    try {
+      await this.backend.apply(
+        id,
+        this.keysOf(entity, after),
+        generation,
+        scope,
+      );
+    } catch {
+      this.invalidate();
+    }
+  }
+
+  // Other records holding a unique key of data, as [index, id] pairs. The
+  // index is current, so the caller only has to compare scopes. A record
+  // with more keys than an index takes is refused here, before its commit:
+  // after it, the failure would disable the index for every collection
+  async conflicts(entity, data, id) {
+    const definitions = this.definitionsOf(entity);
+    for (const definition of definitions) {
+      if (definition.kind !== 'text') indexEntries(definition, data);
+    }
+    const unique = definitions.filter((item) => item.unique);
+    if (unique.length === 0) return [];
+    return this.read(async () => {
+      const found = [];
+      for (const definition of unique) {
+        const { name } = definition;
+        for (const key of uniqueEntries(definition, data)) {
+          const ids = await this.backend.conflicts(name, key, id);
+          for (const other of ids) found.push([name, other]);
+        }
+      }
+      return found;
+    });
+  }
+
+  usage() {
+    return this.backend.usage();
+  }
+
+  close() {
+    return this.backend.close();
+  }
+}
+
+// index-idb.js
+
+// A new domain when the entry layout or the rows change: old databases
+// rebuild
+const IDB_DOMAIN = 'gs:index:6';
+const IDB_VERSION = 3;
+const IDB_BATCH = 200;
+// Rows of all indexes one scan page reads in one transaction
+const IDB_ROWS = 4096;
+// IndexedDB orders every array after every string, so an empty array is
+// above any slot or id; a string sentinel would be below some strings
+const IDB_ABOVE = [];
+
+const idbRequest = (operation) =>
+  new Promise((resolve, reject) => {
+    operation.onsuccess = () => resolve(operation.result);
+    operation.onerror = () => reject(operation.error);
+  });
+
+// Entries are derived data: an older layout is dropped, not migrated
+const idbSchema = (database) => {
+  for (const name of [...database.objectStoreNames]) {
+    database.deleteObjectStore(name);
+  }
+  const options = { keyPath: ['index', 'key', 'slot', 'id'] };
+  const entries = database.createObjectStore('entries', options);
+  entries.createIndex('slot', 'slot');
+  // Only scalar rows have a scope, so text and multivalued keys do not
+  // populate either order. Each order breaks ties by public id.
+  entries.createIndex('ordered', ['index', 'key', 'id', 'scope']);
+  entries.createIndex('scoped', ['index', 'scope', 'key', 'id']);
+  database.createObjectStore('meta', { keyPath: 'name' });
+};
+
+const idbOpen = (name) =>
+  new Promise((resolve, reject) => {
+    const opening = indexedDB.open(name, IDB_VERSION);
+    let blocked = false;
+    opening.onupgradeneeded = () => idbSchema(opening.result);
+    opening.onblocked = () => {
+      blocked = true;
+      reject(codedError('EBUSY', 'IndexedDB upgrade blocked'));
+    };
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const database = opening.result;
+      if (blocked) {
+        database.close();
+        return;
+      }
+      database.onversionchange = () => database.close();
+      resolve(database);
+    };
+  });
+
+const idbDelete = (name) =>
+  new Promise((resolve, reject) => {
+    const deleting = indexedDB.deleteDatabase(name);
+    deleting.onsuccess = () => resolve();
+    deleting.onerror = () => reject(deleting.error);
+    deleting.onblocked = () => {
+      reject(codedError('EBUSY', 'IndexedDB delete blocked'));
+    };
+  });
+
+// Only IDB requests may be awaited inside operate: no network, no crypto
+const idbTransaction = async (database, mode, operate) => {
+  const stores = ['entries', 'meta'];
+  const transaction = database.transaction(stores, mode);
+  const completion = new Promise((resolve, reject) => {
+    transaction.oncomplete = resolve;
+    transaction.onabort = () => {
+      const reason = codedError(
+        'EUNAVAILABLE',
+        'IndexedDB transaction aborted',
+      );
+      reject(transaction.error ?? reason);
+    };
+  });
+  completion.catch(() => {});
+  try {
+    const result = await operate(transaction);
+    await completion;
+    return result;
+  } catch (error) {
+    try {
+      transaction.abort();
+    } catch {
+      // already finished
+    }
+    await completion.catch(() => {});
+    throw error;
+  }
+};
+
+const idbRange = (prefix, bounds) => {
+  const empty =
+    bounds.lower > bounds.upper ||
+    (bounds.lower === bounds.upper &&
+      (bounds.isLowerOpen || bounds.isUpperOpen));
+  if (empty) return null;
+  // Every suffix of a key lies between the key alone and key + IDB_ABOVE
+  const lower = [...prefix, bounds.lower];
+  const upper = [...prefix, bounds.upper];
+  if (bounds.isLowerOpen) lower.push(IDB_ABOVE);
+  if (!bounds.isUpperOpen) upper.push(IDB_ABOVE);
+  return IDBKeyRange.bound(
+    lower,
+    upper,
+    bounds.isLowerOpen,
+    bounds.isUpperOpen,
+  );
+};
+
+// Rows of one key whose slot is after `after`, or all of them
+const idbExact = (name, key, after) =>
+  IDBKeyRange.bound(
+    after === undefined ? [name, key] : [name, key, after, IDB_ABOVE],
+    [name, key, IDB_ABOVE],
+    after !== undefined,
+  );
+
+const idbEntryKey = (name, key) => `${name}\u0000${key}`;
+
+// Walk a cursor while visit returns true
+const idbWalk = (request, visit) =>
+  new Promise((resolve, reject) => {
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (cursor && visit(cursor)) cursor.continue();
+      else resolve();
+    };
+  });
+
+// Id to slot, read from the row key, so no reader hashes an id again
+const distinctIdbIds = async (request, limit, after) => {
+  const slots = new Map();
+  await idbWalk(request, (cursor) => {
+    const [, , slot, id] = cursor.key;
+    if (after === undefined || slot > after) slots.set(id, slot);
+    return slots.size <= limit;
+  });
+  return slots;
+};
+
+const rowsOf = (id, keys, scope, ordered) => {
+  const rows = [];
+  const slot = recordSlot(id);
+  for (const [index, list] of keys) {
+    for (const key of list) {
+      const row = { index, key, slot, id };
+      if (ordered.has(index)) row.scope = scope;
+      rows.push(row);
+    }
+  }
+  return rows;
+};
+
+// Up to IDB_BATCH distinct ids in slot order after `after`, from about
+// IDB_ROWS rows of any index at most: a page ends between slots, at
+// `last`, and `more` tells whether rows follow
+const idbSlotPage = async (store, name, matches, after) => {
+  const hasAfter = after !== undefined;
+  const range = hasAfter ? IDBKeyRange.lowerBound(after, true) : undefined;
+  const ids = [];
+  let last = after;
+  let rows = 0;
+  let more = false;
+  await idbWalk(store.index('slot').openKeyCursor(range), (cursor) => {
+    const [index, key, slot, id] = cursor.primaryKey;
+    const isFull = ids.length >= IDB_BATCH || rows >= IDB_ROWS;
+    more = isFull && slot !== last;
+    if (more) return false;
+    rows++;
+    last = slot;
+    if (index === name && matches(key) && id !== ids.at(-1)) ids.push(id);
+    return true;
+  });
+  return { ids, last, more };
+};
+
+const idbTextLookup = async (store, name, query, limit) => {
+  const ranges = query.tokens.map((token) =>
+    idbExact(name, encodeKey([token]), query.after),
+  );
+  if (query.mode === 'or') {
+    const found = new Map();
+    for (let i = 0; i < ranges.length && found.size <= limit; i++) {
+      const cursor = store.openKeyCursor(ranges[i]);
+      const slots = await distinctIdbIds(cursor, limit);
+      for (const id of slots.keys()) found.set(id, slots.get(id));
+    }
+    const ids = [...found.keys()];
+    return { ids, truncated: found.size > limit, slots: found };
+  }
+  if (ranges.length === 0) return { ids: [], truncated: false, slots: null };
+  const counts = await Promise.all(
+    ranges.map((range) => idbRequest(store.count(range))),
+  );
+  const smallest = counts.indexOf(Math.min(...counts));
+  const slots = await distinctIdbIds(
+    store.openKeyCursor(ranges[smallest]),
+    limit,
+  );
+  const sample = [...slots.keys()];
+  const ids = [];
+  for (let i = 0; i < sample.length && i < limit; i++) {
+    const id = sample[i];
+    const slot = slots.get(id);
+    const checks = query.tokens.map((token) =>
+      idbRequest(store.getKey([name, encodeKey([token]), slot, id])),
+    );
+    const present = await Promise.all(checks);
+    if (present.every(Boolean)) ids.push(id);
+  }
+  return { ids, truncated: sample.length > limit, slots };
+};
+
+const idbRangeFor = (name, query) => {
+  if (query.eq) return idbExact(name, encodeKey(query.eq), query.after);
+  const { prefix = [], range, startsWith } = query;
+  const bounds = keyBounds(prefix, range, startsWith);
+  return idbRange([name], bounds);
+};
+
+const idbOrderedPage = async (
+  store,
+  name,
+  { scope, bounds, offset, limit },
+) => {
+  const scoped = scope !== null;
+  const range = idbRange(scoped ? [name, scope] : [name], bounds);
+  if (!range) return { ids: [], total: 0 };
+  const index = store.index(scoped ? 'scoped' : 'ordered');
+  const [total, keys] = await Promise.all([
+    idbRequest(index.count(range)),
+    limit === 0 ? [] : idbRequest(index.getAllKeys(range, offset + limit)),
+  ]);
+  // getAllKeys returns primary keys in secondary index order
+  return { ids: keys.slice(offset).map((key) => key[3]), total };
+};
+
+const idbRowBytes = async (store) => {
+  let total = 0;
+  await idbWalk(store.openCursor(), (cursor) => {
+    total += JSON.stringify(cursor.value).length;
+    return true;
+  });
+  return total;
+};
+
+// The storage owner is the only writer, so the persisted generation is read
+// once at open and written with each change. Every write transaction runs in
+// a protected boundary: a replaced owner's write is refused
+class IdbIndex {
+  constructor(definitions, root, protect = (task) => task()) {
+    this.definitions = definitions;
+    this.ordered = new Set(
+      definitions.filter((d) => d.ordered).map((d) => d.name),
+    );
+    this.unordered = new Set();
+    this.databaseName = `globalstorage-index-${root}`;
+    this.replica = null;
+    this.generation = -1;
+    this.database = null;
+    this.hash = '';
+    this.protect = protect;
+  }
+
+  write(operate) {
+    return this.protect(() =>
+      idbTransaction(this.database, 'readwrite', operate),
+    );
+  }
+
+  // IndexSet serializes opening
+  async open() {
+    if (this.database) return;
+    this.hash = await digest(IDB_DOMAIN, [this.replica, this.definitions]);
+    try {
+      this.database = await idbOpen(this.databaseName);
+      const state = await idbTransaction(
+        this.database,
+        'readonly',
+        (transaction) =>
+          idbRequest(transaction.objectStore('meta').get('state')),
+      );
+      const isValid =
+        state?.hash === this.hash && Number.isSafeInteger(state.generation);
+      this.generation = isValid ? state.generation : -1;
+      if (isValid) this.unordered = new Set(state.unordered);
+    } catch {
+      // corruption or blocked upgrade: derived data is disposable
+      this.close();
+      await idbDelete(this.databaseName);
+      this.database = await idbOpen(this.databaseName);
+    }
+  }
+
+  state(generation) {
+    const state = { name: 'state', generation, hash: this.hash };
+    if (this.unordered.size) state.unordered = [...this.unordered];
+    return state;
+  }
+
+  read(operate) {
+    const read = (transaction) => operate(transaction.objectStore('entries'));
+    return idbTransaction(this.database, 'readonly', read);
+  }
+
+  // Entries, and the generation they complete when one is given
+  put(rows, generation) {
+    const write = (transaction) => {
+      const store = transaction.objectStore('entries');
+      for (let i = 0; i < rows.length; i++) store.put(rows[i]);
+      if (generation !== undefined) {
+        transaction.objectStore('meta').put(this.state(generation));
+      }
+    };
+    return this.write(write);
+  }
+
+  async build(records, generation) {
+    this.generation = -1;
+    this.unordered.clear();
+    const reset = (transaction) => {
+      transaction.objectStore('entries').clear();
+      transaction.objectStore('meta').put(this.state(-1));
+    };
+    await this.write(reset);
+    let batch = [];
+    for await (const [id, keys, scope] of records) {
+      for (const row of rowsOf(id, keys, scope, this.ordered)) batch.push(row);
+      if (batch.length < IDB_BATCH) continue;
+      await this.put(batch);
+      batch = [];
+    }
+    await this.put(batch, generation);
+    this.generation = generation;
+  }
+
+  async apply(id, keys, generation, scope) {
+    const wanted = new Map();
+    for (const row of rowsOf(id, keys, scope, this.ordered)) {
+      wanted.set(idbEntryKey(row.index, row.key), row);
+    }
+    const write = async (transaction) => {
+      const store = transaction.objectStore('entries');
+      const old = await idbRequest(
+        store.index('slot').getAllKeys(IDBKeyRange.only(recordSlot(id))),
+      );
+      for (const key of old) {
+        // Another id can share a slot only through a hash collision
+        if (key[3] !== id) continue;
+        if (!wanted.delete(idbEntryKey(key[0], key[1]))) store.delete(key);
+      }
+      for (const row of wanted.values()) store.put(row);
+      transaction.objectStore('meta').put(this.state(generation));
+    };
+    await this.write(write);
+    this.generation = generation;
+  }
+
+  async *scanIds(name, query, observe = (read) => read()) {
+    const matches = indexKeyFilter(query);
+    let after = query.after;
+    for (;;) {
+      const from = after;
+      const scan = (store) => idbSlotPage(store, name, matches, from);
+      const page = await observe(() => this.read(scan));
+      yield* page.ids;
+      if (!page.more) return;
+      after = page.last;
+    }
+  }
+
+  async lookup(name, query) {
+    if (query.bounds) {
+      return this.read((store) => idbOrderedPage(store, name, query));
+    }
+    const limit = query.limit ?? Infinity;
+    const result = await this.read(async (store) => {
+      if (query.tokens) return idbTextLookup(store, name, query, limit);
+      const range = idbRangeFor(name, query);
+      if (!range) return { ids: [], truncated: false, slots: null };
+      const cursor = store.openKeyCursor(range);
+      const slots = await distinctIdbIds(cursor, limit, query.after);
+      const ids = [...slots.keys()];
+      return { ids, truncated: ids.length > limit, slots };
+    });
+    const { ids, truncated, slots } = result;
+    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+  }
+
+  async conflicts(name, key, id) {
+    const read = (store) =>
+      distinctIdbIds(store.openKeyCursor(idbExact(name, key)), Infinity);
+    const slots = await this.read(read);
+    return [...slots.keys()].filter((item) => item !== id);
+  }
+
+  // IndexedDB exposes no physical size: only rows and an estimated logical
+  // size (the serialized length of every row) are known
+  async usage() {
+    const none = { medium: 'indexeddb', entries: 0, logical: null };
+    if (!this.database) return { ...none, observable: null, allocated: null };
+    const count = (store) => idbRequest(store.count());
+    const entries = await this.read(count);
+    const logical = await this.read((store) => idbRowBytes(store));
+    return { ...none, entries, logical, observable: null, allocated: null };
+  }
+
+  close() {
+    this.database?.close();
+    this.database = null;
+    this.generation = -1;
+  }
+}
+
+// index-disk.js
+
+const DISK_INDEX_FOLDER = 'indexes';
+const DISK_INDEX_STATE = 'state.json';
+// Sorted runs of an unfinished build; the shards of pages are hexadecimal
+const DISK_INDEX_RUNS = 'indexes/runs';
+// A new domain when the page layout or the rows change: an older index is
+// rebuilt
+const DISK_INDEX_DOMAIN = 'gs:index:disk:2';
+// Memory holds at most the changed and the cached pages, whatever the
+// number of records: about 64 rows a page
+const PAGE_ENTRIES = 64;
+const PAGE_FOLDERS = 256;
+// Page folders listed at once when an open looks for pages no state names
+const PAGE_LISTS = 32;
+const CACHED_PAGES = 256;
+// Changed pages stay in memory until one of these limits is reached, the
+// storage closes or a build saves its progress. A checkpoint writes every
+// changed page once, so with keys spread over the tree it writes about one
+// page per changed row, unless it waits: up to 1,024 pages (about 7 MB),
+// 2,048 commits (catching up at open applies them again, about 0.2 ms
+// each), half of the journal (a gap it no longer holds means a rebuild)
+// or a minute
+const DIRTY_PAGES = 1024;
+const CHECKPOINT_GAP = 2048;
+const CHECKPOINT_MS = 60000;
+// A build sorts every row before it writes a page, each once: up to
+// BUILD_ROWS rows in memory, more in sorted runs of files, merged
+// BUILD_FAN_IN at a time and read RUN_CHUNK rows at once
+const BUILD_ROWS = 32768;
+const RUN_CHUNK = 2048;
+const BUILD_FAN_IN = 16;
+// Built pages are 7/8 full, so the first inserts into one do not split it
+const BUILD_FILL = 56;
+// A crash can leave pages of an unfinished checkpoint at ids from the saved
+// `next` on. A session starts above them, so one id never names two
+// contents, even when a power cut keeps some of them and loses others
+const PAGE_ID_RESERVE = 2 ** 24;
+const SCAN_BATCH = 200;
+// Rows of all indexes one scan page reads under one lock
+const SCAN_ROWS = 4096;
+// Above every string in a tuple: bounds all extensions of a prefix. Only
+// searches use it; it is never stored
+const TUPLE_TOP = Symbol('top');
+const STATE_FIELDS = [
+  'hash',
+  'generation',
+  'epoch',
+  'root',
+  'next',
+  'pages',
+  'obsolete',
+  'unordered',
+];
+const PAGE_FIELDS = ['id', 'leaf', 'keys', 'values', 'children', 'counts'];
+
+const compareParts = (a, b) => {
+  if (a === b) return 0;
+  if (a === TUPLE_TOP) return 1;
+  if (b === TUPLE_TOP) return -1;
+  return a < b ? -1 : 1;
+};
+
+// Element by element; a tuple sorts before its extensions
+const compareTuples = (a, b) => {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    const order = compareParts(a[i], b[i]);
+    if (order !== 0) return order;
+  }
+  return a.length - b.length;
+};
+
+const firstAtOrAfter = (keys, key) =>
+  partitionPoint(keys, (item) => compareTuples(item, key) < 0);
+
+// An inner page keeps one separator between each two children
+const childIndex = (page, key) =>
+  partitionPoint(page.keys, (item) => compareTuples(item, key) <= 0);
+
+const pageWidth = (page) =>
+  page.leaf ? page.keys.length : page.children.length;
+
+const countOf = (page) => {
+  if (page.leaf) return page.keys.length;
+  let count = 0;
+  for (let i = 0; i < page.counts.length; i++) count += page.counts[i];
+  return count;
+};
+
+const pageFolder = (id) => {
+  const shard = (id % PAGE_FOLDERS).toString(16).padStart(2, '0');
+  return `${DISK_INDEX_FOLDER}/${shard}`;
+};
+
+const pageName = (id) => `${id}.json`;
+
+const isPageId = (value) => isNatural(value) && value > 0;
+
+const isTuple = (value) =>
+  Array.isArray(value) && value.every((part) => typeof part === 'string');
+
+const isLeafValue = (value) => value === null || typeof value === 'string';
+
+const isPage = (page, id) => {
+  if (!hasExactKeys(page, PAGE_FIELDS) || page.id !== id) return false;
+  const { keys, values, children, counts } = page;
+  const isLists = [keys, values, children, counts].every(Array.isArray);
+  if (!isLists || !keys.every(isTuple)) return false;
+  if (page.leaf === true) {
+    const isEntries = keys.length > 0 && values.length === keys.length;
+    return isEntries && values.every(isLeafValue) && children.length === 0;
+  }
+  if (page.leaf !== false || values.length > 0) return false;
+  const width = children.length;
+  const isShape = width > 0 && counts.length === width;
+  if (!isShape || keys.length !== width - 1) return false;
+  return children.every(isPageId) && counts.every(isPageId);
+};
+
+const isDiskState = (state) =>
+  hasExactKeys(state, STATE_FIELDS) &&
+  typeof state.hash === 'string' &&
+  Number.isSafeInteger(state.generation) &&
+  state.generation >= -1 &&
+  typeof state.epoch === 'string' &&
+  isNatural(state.root) &&
+  isPageId(state.next) &&
+  state.next > state.root &&
+  isNatural(state.pages) &&
+  Array.isArray(state.obsolete) &&
+  state.obsolete.every(isPageId) &&
+  Array.isArray(state.unordered) &&
+  state.unordered.every((name) => typeof name === 'string');
+
+const damagedIndex = (what) =>
+  codedError('ECORRUPT', `Index ${what} is damaged`);
+
+const removeChild = (parent, index) => {
+  parent.children.splice(index, 1);
+  parent.counts.splice(index, 1);
+  parent.keys.splice(index > 0 ? index - 1 : 0, 1);
+};
+
+const insertChild = (parent, index, split) => {
+  parent.children.splice(index, 0, split.page.id);
+  parent.counts.splice(index, 0, countOf(split.page));
+  parent.keys.splice(index - 1, 0, split.key);
+};
+
+// Tuples of one index row of a record, with the value each one keeps:
+//   k: index, key, slot, id - lookups by key and slot
+//   r: slot, id, index, key - the rows of a record, in slot order
+//   o: index, key, id and s: index, scope, key, id - ordered pages
+const indexRows = (row, isOrdered) => {
+  const { name, key, slot, id, scope } = row;
+  const rows = [
+    { tuple: ['k', name, key, slot, id], value: null },
+    { tuple: ['r', slot, id, name, key], value: scope },
+  ];
+  if (!isOrdered) return rows;
+  rows.push({ tuple: ['o', name, key, id], value: null });
+  rows.push({ tuple: ['s', name, scope, key, id], value: null });
+  return rows;
+};
+
+const rowKey = (name, key) => `${name}\u0000${key}`;
+
+const sortRows = (rows) => rows.sort((a, b) => compareTuples(a.tuple, b.tuple));
+
+const runName = (run, chunk) => `${run}-${chunk}.json`;
+
+const isRunChunk = (chunk) =>
+  chunk !== null &&
+  typeof chunk === 'object' &&
+  Array.isArray(chunk.keys) &&
+  Array.isArray(chunk.values) &&
+  chunk.keys.length === chunk.values.length &&
+  chunk.keys.length > 0;
+
+const removeRuns = async (files) => {
+  const names = await files.list(DISK_INDEX_RUNS);
+  const options = { durable: false };
+  for (let i = 0; i < names.length; i++) {
+    await files.remove(DISK_INDEX_RUNS, names[i], options);
+  }
+};
+
+// The next row of a run, read a chunk at a time
+class RunCursor {
+  #files = null;
+  #run = null;
+  #chunk = 0;
+  #keys = [];
+  #values = [];
+  #at = 0;
+
+  constructor(files, run) {
+    this.#files = files;
+    this.#run = run;
+  }
+
+  get tuple() {
+    return this.#keys[this.#at];
+  }
+
+  get value() {
+    return this.#values[this.#at];
+  }
+
+  // False after the last row
+  async next() {
+    this.#at++;
+    if (this.#at < this.#keys.length) return true;
+    if (this.#chunk === this.#run.chunks) return false;
+    const name = runName(this.#run.id, this.#chunk++);
+    const chunk = await readJsonState(this.#files, DISK_INDEX_RUNS, name);
+    if (!isRunChunk(chunk)) throw damagedIndex(`run ${name}`);
+    this.#keys = chunk.keys;
+    this.#values = chunk.values;
+    this.#at = 0;
+    return true;
+  }
+}
+
+// Rows in key order: sorted in memory up to `rows` of them, otherwise in
+// sorted runs of chunk files merged `fanIn` at a time. Every row comes out
+// once; equal rows come out side by side
+class RowSorter {
+  #files = null;
+  #protect = null;
+  #limits = null;
+  #rows = [];
+  #runs = [];
+  #next = 0;
+
+  constructor(files, protect, limits) {
+    this.#files = files;
+    this.#protect = protect;
+    this.#limits = limits;
+  }
+
+  async add(tuple, value) {
+    this.#rows.push({ tuple, value });
+    if (this.#rows.length >= this.#limits.rows) await this.#spill();
+  }
+
+  async #spill() {
+    const rows = sortRows(this.#rows);
+    this.#rows = [];
+    const writer = this.#writer();
+    for (let i = 0; i < rows.length; i++) {
+      await writer.add(rows[i].tuple, rows[i].value);
+    }
+    this.#runs.push(await writer.end());
+  }
+
+  #writer() {
+    const files = this.#files;
+    const protect = this.#protect;
+    const size = this.#limits.chunk;
+    const run = { id: this.#next++, chunks: 0 };
+    let keys = [];
+    let values = [];
+    const flush = async () => {
+      if (keys.length === 0) return;
+      const chunk = { keys, values };
+      const name = runName(run.id, run.chunks++);
+      const options = { durable: false };
+      const folder = DISK_INDEX_RUNS;
+      await protect(() => writeJsonState(files, folder, name, chunk, options));
+      keys = [];
+      values = [];
+    };
+    const add = async (tuple, value) => {
+      keys.push(tuple);
+      values.push(value);
+      if (keys.length >= size) await flush();
+    };
+    const end = async () => {
+      await flush();
+      return run;
+    };
+    return { add, end };
+  }
+
+  async #merge(runs, emit) {
+    const cursors = [];
+    for (let i = 0; i < runs.length; i++) {
+      const cursor = new RunCursor(this.#files, runs[i]);
+      if (await cursor.next()) cursors.push(cursor);
+    }
+    while (cursors.length > 0) {
+      let least = 0;
+      for (let i = 1; i < cursors.length; i++) {
+        const order = compareTuples(cursors[i].tuple, cursors[least].tuple);
+        if (order < 0) least = i;
+      }
+      const cursor = cursors[least];
+      await emit(cursor.tuple, cursor.value);
+      const isLeft = await cursor.next();
+      if (!isLeft) cursors.splice(least, 1);
+    }
+  }
+
+  async #remove(runs) {
+    const files = this.#files;
+    const options = { durable: false };
+    for (let i = 0; i < runs.length; i++) {
+      const { id, chunks } = runs[i];
+      for (let chunk = 0; chunk < chunks; chunk++) {
+        const name = runName(id, chunk);
+        await this.#protect(() => files.remove(DISK_INDEX_RUNS, name, options));
+      }
+    }
+  }
+
+  // Every row to `emit(tuple, value)` in key order
+  async drain(emit) {
+    if (this.#runs.length === 0) {
+      const rows = sortRows(this.#rows);
+      this.#rows = [];
+      for (let i = 0; i < rows.length; i++) {
+        await emit(rows[i].tuple, rows[i].value);
+      }
+      return;
+    }
+    if (this.#rows.length > 0) await this.#spill();
+    const { fanIn } = this.#limits;
+    while (this.#runs.length > fanIn) {
+      const runs = this.#runs.splice(0, fanIn);
+      const writer = this.#writer();
+      await this.#merge(runs, writer.add);
+      this.#runs.push(await writer.end());
+      await this.#remove(runs);
+    }
+    const runs = this.#runs;
+    this.#runs = [];
+    await this.#merge(runs, emit);
+    await this.#remove(runs);
+  }
+}
+
+// A counted B+ tree of JSON pages, one file each. A saved page never
+// changes: a change copies it to a new id up to the root, and the old one
+// is removed once a checkpoint saves the state that no longer names it.
+// `pages` counts the pages the tree names
+class PageTree {
+  #files = null;
+  #cache = new Map();
+  #dirty = new Map();
+  obsolete = [];
+  root = 0;
+  next = 1;
+  pages = 0;
+
+  constructor(files, root, next, pages = 0) {
+    this.#files = files;
+    this.root = root;
+    this.next = next;
+    this.pages = pages;
+  }
+
+  get dirtyCount() {
+    return this.#dirty.size;
+  }
+
+  async page(id) {
+    const dirty = this.#dirty.get(id);
+    if (dirty) return dirty;
+    const cached = this.#cache.get(id);
+    if (cached) {
+      this.#cache.delete(id);
+      this.#cache.set(id, cached);
+      return cached;
+    }
+    const files = this.#files;
+    const page = await readJsonState(files, pageFolder(id), pageName(id));
+    if (!isPage(page, id)) throw damagedIndex(`page ${id}`);
+    this.#remember(page);
+    return page;
+  }
+
+  #remember(page) {
+    this.#cache.set(page.id, page);
+    if (this.#cache.size <= CACHED_PAGES) return;
+    this.#cache.delete(this.#cache.keys().next().value);
+  }
+
+  create(leaf) {
+    const id = this.next++;
+    const page = { id, leaf, keys: [], values: [], children: [], counts: [] };
+    this.#dirty.set(id, page);
+    this.pages++;
+    return page;
+  }
+
+  #touch(page) {
+    if (this.#dirty.get(page.id) === page) return page;
+    this.#cache.delete(page.id);
+    this.obsolete.push(page.id);
+    this.pages--;
+    const copy = this.create(page.leaf);
+    copy.keys = page.keys.slice();
+    copy.values = page.values.slice();
+    copy.children = page.children.slice();
+    copy.counts = page.counts.slice();
+    return copy;
+  }
+
+  #drop(page) {
+    this.#dirty.delete(page.id);
+    this.pages--;
+  }
+
+  async #descend(key) {
+    const path = [];
+    let page = await this.page(this.root);
+    while (!page.leaf) {
+      const index = childIndex(page, key);
+      path.push({ page, index });
+      page = await this.page(page.children[index]);
+    }
+    return { path, leaf: page };
+  }
+
+  async has(key) {
+    if (this.root === 0) return false;
+    const { leaf } = await this.#descend(key);
+    const at = firstAtOrAfter(leaf.keys, key);
+    const found = leaf.keys[at];
+    return found !== undefined && compareTuples(found, key) === 0;
+  }
+
+  // Inserts or replaces an entry, or removes it when value is undefined;
+  // true when the tree changed
+  async set(key, value) {
+    const isRemove = value === undefined;
+    if (this.root === 0) {
+      if (isRemove) return false;
+      const leaf = this.create(true);
+      leaf.keys.push(key);
+      leaf.values.push(value);
+      this.root = leaf.id;
+      return true;
+    }
+    const { path, leaf } = await this.#descend(key);
+    const at = firstAtOrAfter(leaf.keys, key);
+    const found = leaf.keys[at];
+    const isFound = found !== undefined && compareTuples(found, key) === 0;
+    if (isRemove && !isFound) return false;
+    if (!isRemove && isFound && leaf.values[at] === value) return false;
+    const page = this.#touch(leaf);
+    if (isRemove) {
+      page.keys.splice(at, 1);
+      page.values.splice(at, 1);
+    } else if (isFound) {
+      page.values[at] = value;
+    } else {
+      page.keys.splice(at, 0, key);
+      page.values.splice(at, 0, value);
+    }
+    this.#rise(path, page);
+    return true;
+  }
+
+  // Pages over the limit split and empty ones leave their parents; pages
+  // never merge, so a page may stay small after removals
+  #rise(path, changed) {
+    let child = changed;
+    let split = this.#split(child);
+    for (let level = path.length - 1; level >= 0; level--) {
+      const { page, index } = path[level];
+      const parent = this.#touch(page);
+      if (pageWidth(child) === 0) {
+        this.#drop(child);
+        removeChild(parent, index);
+      } else {
+        parent.children[index] = child.id;
+        parent.counts[index] = countOf(child);
+        if (split) insertChild(parent, index + 1, split);
+      }
+      child = parent;
+      split = this.#split(child);
+    }
+    if (split) {
+      const root = this.create(false);
+      root.children = [child.id, split.page.id];
+      root.counts = [countOf(child), countOf(split.page)];
+      root.keys = [split.key];
+      this.root = root.id;
+    } else if (pageWidth(child) === 0) {
+      this.#drop(child);
+      this.root = 0;
+    } else if (!child.leaf && child.children.length === 1) {
+      this.#drop(child);
+      this.root = child.children[0];
+    } else {
+      this.root = child.id;
+    }
+  }
+
+  #split(page) {
+    const width = pageWidth(page);
+    if (width <= PAGE_ENTRIES) return null;
+    const right = this.create(page.leaf);
+    const middle = Math.floor(width / 2);
+    if (page.leaf) {
+      right.keys = page.keys.splice(middle);
+      right.values = page.values.splice(middle);
+      return { page: right, key: right.keys[0] };
+    }
+    right.children = page.children.splice(middle);
+    right.counts = page.counts.splice(middle);
+    const separators = page.keys.splice(middle - 1);
+    right.keys = separators.slice(1);
+    return { page: right, key: separators[0] };
+  }
+
+  // Entries before `key`
+  async rank(key) {
+    if (this.root === 0) return 0;
+    let rank = 0;
+    let page = await this.page(this.root);
+    while (!page.leaf) {
+      const index = childIndex(page, key);
+      for (let i = 0; i < index; i++) rank += page.counts[i];
+      page = await this.page(page.children[index]);
+    }
+    return rank + firstAtOrAfter(page.keys, key);
+  }
+
+  async count() {
+    if (this.root === 0) return 0;
+    return countOf(await this.page(this.root));
+  }
+
+  // Leaves in key order from the first entry at or after `key`, each with
+  // the position of its first entry to read
+  async *leaves(key) {
+    if (this.root === 0) return;
+    const stack = [];
+    let page = await this.page(this.root);
+    while (!page.leaf) {
+      const index = childIndex(page, key);
+      stack.push({ page, index });
+      page = await this.page(page.children[index]);
+    }
+    yield* this.#follow(stack, page, firstAtOrAfter(page.keys, key));
+  }
+
+  // The same from the entry at a rank
+  async *leavesAt(rank) {
+    if (this.root === 0) return;
+    const stack = [];
+    let page = await this.page(this.root);
+    let rest = rank;
+    while (!page.leaf) {
+      let index = 0;
+      const last = page.counts.length - 1;
+      while (index < last && rest >= page.counts[index]) {
+        rest -= page.counts[index];
+        index++;
+      }
+      stack.push({ page, index });
+      page = await this.page(page.children[index]);
+    }
+    yield* this.#follow(stack, page, rest);
+  }
+
+  async *#follow(stack, leaf, start) {
+    yield { page: leaf, start };
+    for (;;) {
+      let top = stack.at(-1);
+      while (top && top.index + 1 >= top.page.children.length) {
+        stack.pop();
+        top = stack.at(-1);
+      }
+      if (!top) return;
+      top.index++;
+      let page = await this.page(top.page.children[top.index]);
+      while (!page.leaf) {
+        stack.push({ page, index: 0 });
+        page = await this.page(page.children[0]);
+      }
+      yield { page, start: 0 };
+    }
+  }
+
+  // Unflushed: the state written next is flushed and names them. A power
+  // cut may keep that state and lose some of them, and a query that
+  // misses one rebuilds the index
+  async writePages() {
+    const files = this.#files;
+    const options = { durable: false };
+    for (const page of this.#dirty.values()) {
+      const { id } = page;
+      await writeJsonState(files, pageFolder(id), pageName(id), page, options);
+    }
+  }
+
+  // After the state naming them is saved, changed pages are saved pages
+  settle() {
+    for (const page of this.#dirty.values()) this.#remember(page);
+    this.#dirty.clear();
+  }
+
+  async removePages(ids) {
+    const files = this.#files;
+    const options = { durable: false };
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      this.#cache.delete(id);
+      await files.remove(pageFolder(id), pageName(id), options);
+    }
+  }
+
+  // Ids of every page file; the folders are listed side by side
+  async pageIds() {
+    const files = this.#files;
+    const lists = [];
+    for (let shard = 0; shard < PAGE_FOLDERS; shard++) {
+      lists.push(() => files.list(pageFolder(shard)));
+    }
+    const found = await runAll(lists, PAGE_LISTS);
+    const ids = [];
+    for (let shard = 0; shard < found.length; shard++) {
+      const names = found[shard];
+      for (let i = 0; i < names.length; i++) {
+        const id = Number(names[i].slice(0, -5));
+        if (isPageId(id) && names[i] === pageName(id)) ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  // Ids of the pages the tree names; fails on a damaged page
+  async named() {
+    const ids = new Set();
+    if (this.root === 0) return ids;
+    const pending = [this.root];
+    while (pending.length > 0) {
+      const id = pending.pop();
+      ids.add(id);
+      const page = await this.page(id);
+      for (let i = 0; i < page.children.length; i++) {
+        pending.push(page.children[i]);
+      }
+    }
+    return ids;
+  }
+
+  // Every page file; returns the next free id above them
+  async removeAll() {
+    const files = this.#files;
+    const options = { durable: false };
+    let next = this.next;
+    for (let shard = 0; shard < PAGE_FOLDERS; shard++) {
+      const folder = pageFolder(shard);
+      const names = await files.list(folder);
+      for (let i = 0; i < names.length; i++) {
+        const id = Number(names[i].slice(0, -5));
+        if (isPageId(id)) next = Math.max(next, id + 1);
+        await files.remove(folder, names[i], options);
+      }
+    }
+    this.#cache.clear();
+    return next;
+  }
+}
+
+const openPage = () => ({
+  keys: [],
+  values: [],
+  children: [],
+  counts: [],
+  first: null,
+});
+
+// Pages of a tree written bottom up from rows in key order. Each level
+// keeps one open page; a full page is saved and becomes a child of the
+// open page above. The first row of a child separates it from the one
+// before, as a split leaves it. `saved()` runs after each page
+class PageBuilder {
+  #tree = null;
+  #saved = null;
+  #levels = [openPage()];
+  #last = null;
+
+  constructor(tree, saved) {
+    this.#tree = tree;
+    this.#saved = saved;
+  }
+
+  // A row equal to the one before replaces its value
+  async add(tuple, value) {
+    const last = this.#last;
+    if (last !== null && compareTuples(last, tuple) === 0) {
+      const leaf = this.#levels[0];
+      leaf.values[leaf.values.length - 1] = value;
+      return;
+    }
+    if (this.#levels[0].keys.length >= BUILD_FILL) await this.#close(0);
+    const leaf = this.#levels[0];
+    leaf.keys.push(tuple);
+    leaf.values.push(value);
+    this.#last = tuple;
+  }
+
+  #save(level) {
+    const open = this.#levels[level];
+    const page = this.#tree.create(level === 0);
+    page.keys = open.keys;
+    page.values = open.values;
+    page.children = open.children;
+    page.counts = open.counts;
+    this.#levels[level] = openPage();
+    const first = level === 0 ? open.keys[0] : open.first;
+    return { id: page.id, count: countOf(page), first };
+  }
+
+  async #close(level) {
+    const { id, count, first } = this.#save(level);
+    await this.#saved();
+    await this.#adopt(level + 1, id, count, first);
+  }
+
+  async #adopt(level, id, count, first) {
+    if (level === this.#levels.length) this.#levels.push(openPage());
+    if (this.#levels[level].children.length >= BUILD_FILL) {
+      await this.#close(level);
+    }
+    const open = this.#levels[level];
+    if (open.children.length === 0) open.first = first;
+    else open.keys.push(first);
+    open.children.push(id);
+    open.counts.push(count);
+  }
+
+  // The root: the open page of the top level, or its only child; 0 for no
+  // rows
+  async finish() {
+    const levels = this.#levels;
+    if (levels[0].keys.length === 0) return 0;
+    for (let level = 0; ; level++) {
+      const isTop = level === levels.length - 1;
+      const width = levels[level].children.length;
+      if (isTop && level > 0 && width === 1) return levels[level].children[0];
+      if (isTop) return this.#save(level).id;
+      await this.#close(level);
+    }
+  }
+}
+
+// Index rows in a page tree under `indexes/` of the storage files, with the
+// methods of the memory and IndexedDB indexes. Changes stay in memory and
+// are saved by checkpoints: pages unflushed, then the flushed state that
+// names them. The state keeps the journal epoch and generation it reached,
+// so after a crash the index catches up from the journal; a state from
+// another layout, replica or schema, or a damaged or missing page, means a
+// rebuild. A power cut may lose pages the state names, so it may mean a
+// rebuild too: the answers stay right, and pages are not flushed one by one
+class DiskIndex {
+  #files = null;
+  #tree = null;
+  #hash = '';
+  #saved = -1;
+  #savedAt = 0;
+  #journalEpoch = null;
+  #retained = null;
+  #limits = null;
+
+  constructor(definitions, files, options = {}) {
+    this.definitions = definitions;
+    this.ordered = new Set(
+      definitions.filter((item) => item.ordered).map((item) => item.name),
+    );
+    this.unordered = new Set();
+    this.replica = null;
+    this.generation = -1;
+    this.epoch = '';
+    this.protect = options.protect ?? ((task) => task());
+    this.#files = files;
+    this.#journalEpoch = options.epoch ?? (() => '');
+    this.#retained = options.retained ?? (() => Infinity);
+    this.#limits = {
+      rows: options.buildRows ?? BUILD_ROWS,
+      chunk: options.runChunk ?? RUN_CHUNK,
+      fanIn: options.fanIn ?? BUILD_FAN_IN,
+    };
+  }
+
+  // IndexSet serializes opening and gives the journal's generation
+  async open(target) {
+    if (this.#tree) return;
+    const definitions = this.definitions;
+    this.#hash = await digest(DISK_INDEX_DOMAIN, [this.replica, definitions]);
+    const files = this.#files;
+    const folder = DISK_INDEX_FOLDER;
+    const state = await readJsonOrNull(files, folder, DISK_INDEX_STATE);
+    const isValid = isDiskState(state) && state.hash === this.#hash;
+    const next = isPageId(state?.next) ? state.next : 1;
+    const root = isValid ? state.root : 0;
+    const pages = isValid ? state.pages : 0;
+    this.#tree = new PageTree(files, root, next + PAGE_ID_RESERVE, pages);
+    this.generation = isValid ? state.generation : -1;
+    this.epoch = isValid ? state.epoch : '';
+    this.unordered = new Set(isValid ? state.unordered : []);
+    this.#saved = this.generation;
+    this.#savedAt = Date.now();
+    const isBehind = this.generation >= 0 && this.generation < target;
+    if (!isValid || !isBehind) return;
+    const isSwept = await this.protect(() => this.#sweep(state));
+    if (isSwept) return;
+    this.#tree = new PageTree(files, 0, next + PAGE_ID_RESERVE);
+    this.generation = -1;
+    this.#saved = -1;
+    this.epoch = '';
+  }
+
+  // Removes the pages the state does not name, only when the index opens
+  // behind the journal, so the last end was not clean (a close saves the
+  // generation it reached): those the state made obsolete, those of a
+  // checkpoint whose state was lost (at or above its `next`) and, when
+  // more pages remain than the state counts, those whose removal a power
+  // cut undid, found by reading the tree. One listing of the page folders
+  // when nothing else is left over, and only listed files are removed (the
+  // checkpoint has usually removed its obsolete pages); false when the
+  // tree cannot be read. A cut right after a checkpoint that reached the
+  // journal may leave such pages until the next open behind it or a build:
+  // no state names them, so they are never read, and a session takes ids
+  // above them
+  async #sweep(state) {
+    const tree = this.#tree;
+    const obsolete = new Set(state.obsolete);
+    const ids = await tree.pageIds();
+    const stray = [];
+    const kept = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const isStray = id >= state.next || obsolete.has(id);
+      if (isStray) stray.push(id);
+      else kept.push(id);
+    }
+    await tree.removePages(stray);
+    if (kept.length === state.pages) return true;
+    try {
+      const named = await tree.named();
+      await tree.removePages(kept.filter((id) => !named.has(id)));
+      return true;
+    } catch (error) {
+      if (error?.code === 'ECORRUPT') return false;
+      throw error;
+    }
+  }
+
+  #state(generation, obsolete) {
+    const tree = this.#tree;
+    return {
+      hash: this.#hash,
+      generation,
+      epoch: this.#journalEpoch(),
+      root: tree.root,
+      next: tree.next,
+      pages: tree.pages,
+      obsolete,
+      unordered: [...this.unordered],
+    };
+  }
+
+  // A failed checkpoint fails the apply or build that started it, and the
+  // index set rebuilds: pages it wrote are never written again under the
+  // same ids with other contents
+  async #checkpoint(generation) {
+    const tree = this.#tree;
+    const files = this.#files;
+    await this.protect(async () => {
+      await tree.writePages();
+      const obsolete = tree.obsolete;
+      tree.obsolete = [];
+      const state = this.#state(generation, obsolete);
+      await writeJsonState(files, DISK_INDEX_FOLDER, DISK_INDEX_STATE, state);
+      tree.settle();
+      this.#saved = generation;
+      this.epoch = state.epoch;
+      this.#savedAt = Date.now();
+      await tree.removePages(obsolete);
+    });
+  }
+
+  #isDue() {
+    if (this.#tree.dirtyCount >= DIRTY_PAGES) return true;
+    const gap = this.generation - this.#saved;
+    if (gap === 0) return false;
+    if (gap >= CHECKPOINT_GAP || 2 * gap >= this.#retained()) return true;
+    return Date.now() - this.#savedAt >= CHECKPOINT_MS;
+  }
+
+  async #insert(row) {
+    const isOrdered = this.ordered.has(row.name);
+    const rows = indexRows(row, isOrdered);
+    for (let i = 0; i < rows.length; i++) {
+      await this.#tree.set(rows[i].tuple, rows[i].value);
+    }
+  }
+
+  async #remove(row) {
+    const isOrdered = this.ordered.has(row.name);
+    const rows = indexRows(row, isOrdered);
+    for (let i = 0; i < rows.length; i++) {
+      await this.#tree.set(rows[i].tuple, undefined);
+    }
+  }
+
+  // Rows of a record as `{ name, key, slot, id, scope }`
+  async #owned(slot, id) {
+    const rows = [];
+    const owner = ['r', slot, id];
+    for await (const { page, start } of this.#tree.leaves(owner)) {
+      for (let i = start; i < page.keys.length; i++) {
+        const tuple = page.keys[i];
+        const isOwned = tuple[0] === 'r' && tuple[1] === slot;
+        if (!isOwned || tuple[2] !== id) return rows;
+        const scope = page.values[i];
+        rows.push({ name: tuple[3], key: tuple[4], slot, id, scope });
+      }
+    }
+    return rows;
+  }
+
+  // Sorts the rows of every record, then writes each page once, bottom up.
+  // Until the state that names the root, the saved state says -1: a crash
+  // means a new build, which removes the pages and runs left
+  async build(records, generation) {
+    this.generation = -1;
+    this.unordered.clear();
+    const files = this.#files;
+    this.#tree = new PageTree(files, 0, this.#tree.next);
+    const tree = this.#tree;
+    const reset = async () => {
+      const state = this.#state(-1, []);
+      await writeJsonState(files, DISK_INDEX_FOLDER, DISK_INDEX_STATE, state);
+      tree.next = await tree.removeAll();
+      await removeRuns(files);
+    };
+    await this.protect(reset);
+    this.#saved = -1;
+    const sorter = new RowSorter(files, this.protect, this.#limits);
+    for await (const record of records) {
+      const id = record[0];
+      const slot = recordSlot(id);
+      const scope = record[2];
+      for (const entry of record[1]) {
+        const name = entry[0];
+        const keys = entry[1];
+        const isOrdered = this.ordered.has(name);
+        for (let i = 0; i < keys.length; i++) {
+          const row = { name, key: keys[i], slot, id, scope };
+          const rows = indexRows(row, isOrdered);
+          for (let j = 0; j < rows.length; j++) {
+            await sorter.add(rows[j].tuple, rows[j].value);
+          }
+        }
+      }
+    }
+    const saved = async () => {
+      if (tree.dirtyCount >= DIRTY_PAGES) await this.#checkpoint(-1);
+    };
+    const builder = new PageBuilder(tree, saved);
+    await sorter.drain((tuple, value) => builder.add(tuple, value));
+    tree.root = await builder.finish();
+    await this.protect(() => removeRuns(files));
+    await this.#checkpoint(generation);
+    this.generation = generation;
+  }
+
+  // Touches only the rows that changed; a changed scope moves every row
+  async apply(id, keys, generation, scope) {
+    const slot = recordSlot(id);
+    const wanted = new Map();
+    for (const entry of keys) {
+      const name = entry[0];
+      const list = entry[1];
+      for (let i = 0; i < list.length; i++) {
+        const key = list[i];
+        wanted.set(rowKey(name, key), { name, key, slot, id, scope });
+      }
+    }
+    const owned = await this.#owned(slot, id);
+    for (let i = 0; i < owned.length; i++) {
+      const row = owned[i];
+      const name = rowKey(row.name, row.key);
+      if (row.scope === scope && wanted.delete(name)) continue;
+      await this.#remove(row);
+    }
+    for (const row of wanted.values()) await this.#insert(row);
+    this.generation = generation;
+    if (this.#isDue()) await this.#checkpoint(generation);
+  }
+
+  // Distinct ids of `k` rows from `from` while `isInside` holds, with a
+  // slot after `after`, until more than `limit` are found: id to slot, so
+  // no reader hashes an id again
+  async #collect(from, isInside, after, limit, found = new Map()) {
+    for await (const { page, start } of this.#tree.leaves(from)) {
+      const { keys } = page;
+      for (let i = start; i < keys.length; i++) {
+        const tuple = keys[i];
+        if (!isInside(tuple)) return found;
+        if (after === undefined || tuple[3] > after) {
+          found.set(tuple[4], tuple[3]);
+        }
+        if (found.size > limit) return found;
+      }
+    }
+    return found;
+  }
+
+  #exact(name, key, after, limit, found) {
+    const from = ['k', name, key];
+    if (after !== undefined) from.push(after, TUPLE_TOP);
+    const isInside = (tuple) =>
+      tuple[0] === 'k' && tuple[1] === name && tuple[2] === key;
+    return this.#collect(from, isInside, after, limit, found);
+  }
+
+  // Rows of one key with a slot after `after`
+  async #width(name, key, after) {
+    const tree = this.#tree;
+    const from = ['k', name, key];
+    if (after !== undefined) from.push(after, TUPLE_TOP);
+    const end = await tree.rank(['k', name, key, TUPLE_TOP]);
+    const start = await tree.rank(from);
+    return end - start;
+  }
+
+  async #textLookup(name, query, limit) {
+    const { after } = query;
+    const keys = query.tokens.map((token) => encodeKey([token]));
+    if (query.mode === 'or') {
+      const found = new Map();
+      for (let i = 0; i < keys.length && found.size <= limit; i++) {
+        await this.#exact(name, keys[i], after, limit, found);
+      }
+      const ids = [...found.keys()];
+      return { ids, truncated: found.size > limit, slots: found };
+    }
+    if (keys.length === 0) return { ids: [], truncated: false, slots: null };
+    const widths = [];
+    for (let i = 0; i < keys.length; i++) {
+      widths.push(await this.#width(name, keys[i], after));
+    }
+    const smallest = keys[widths.indexOf(Math.min(...widths))];
+    const slots = await this.#exact(name, smallest, after, limit);
+    const sample = [...slots.keys()];
+    const ids = [];
+    for (let i = 0; i < sample.length && i < limit; i++) {
+      const id = sample[i];
+      const slot = slots.get(id);
+      let isMatch = true;
+      for (let j = 0; j < keys.length && isMatch; j++) {
+        isMatch = await this.#tree.has(['k', name, keys[j], slot, id]);
+      }
+      if (isMatch) ids.push(id);
+    }
+    return { ids, truncated: sample.length > limit, slots };
+  }
+
+  #rangeLookup(name, query, limit) {
+    const { prefix = [], range, startsWith } = query;
+    const bounds = keyBounds(prefix, range, startsWith);
+    const from = ['k', name, bounds.lower];
+    if (bounds.isLowerOpen) from.push(TUPLE_TOP);
+    const isInside = (tuple) =>
+      tuple[0] === 'k' && tuple[1] === name && inBounds(tuple[2], bounds);
+    return this.#collect(from, isInside, query.after, limit);
+  }
+
+  async #orderedPage(name, query) {
+    const { scope, bounds, offset, limit } = query;
+    const prefix = scope === null ? ['o', name] : ['s', name, scope];
+    const lower = prefix.concat([bounds.lower]);
+    const upper = prefix.concat([bounds.upper]);
+    if (bounds.isLowerOpen) lower.push(TUPLE_TOP);
+    if (!bounds.isUpperOpen) upper.push(TUPLE_TOP);
+    const tree = this.#tree;
+    const first = await tree.rank(lower);
+    const last = await tree.rank(upper);
+    const total = Math.max(0, last - first);
+    const count = Math.min(limit, total - offset);
+    const ids = [];
+    if (count <= 0) return { ids, total };
+    for await (const { page, start } of tree.leavesAt(first + offset)) {
+      const { keys } = page;
+      for (let i = start; i < keys.length && ids.length < count; i++) {
+        ids.push(keys[i].at(-1));
+      }
+      if (ids.length >= count) break;
+    }
+    return { ids, total };
+  }
+
+  async lookup(name, query) {
+    if (query.bounds) return this.#orderedPage(name, query);
+    const limit = query.limit ?? Infinity;
+    if (query.tokens) {
+      const result = await this.#textLookup(name, query, limit);
+      const { ids, truncated, slots } = result;
+      return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+    }
+    const slots = query.eq
+      ? await this.#exact(name, encodeKey(query.eq), query.after, limit)
+      : await this.#rangeLookup(name, query, limit);
+    const ids = [...slots.keys()];
+    const truncated = ids.length > limit;
+    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+  }
+
+  // Up to SCAN_BATCH distinct ids in slot order after the `r` tuple `from`,
+  // from about SCAN_ROWS rows of any index at most: a page ends between
+  // slots, at `last`, and `more` tells whether rows follow
+  async #slotPage(from, name, matches) {
+    const ids = [];
+    let last = '';
+    let rows = 0;
+    for await (const { page, start } of this.#tree.leaves(from)) {
+      const { keys } = page;
+      for (let i = start; i < keys.length; i++) {
+        const tuple = keys[i];
+        if (tuple[0] !== 'r') return { ids, last, more: false };
+        const slot = tuple[1];
+        const isFull = ids.length >= SCAN_BATCH || rows >= SCAN_ROWS;
+        if (isFull && slot !== last) return { ids, last, more: true };
+        rows++;
+        last = slot;
+        const isMatch = tuple[3] === name && matches(tuple[4]);
+        if (isMatch && tuple[2] !== ids.at(-1)) ids.push(tuple[2]);
+      }
+    }
+    return { ids, last, more: false };
+  }
+
+  async *scanIds(name, query, observe = (read) => read()) {
+    const matches = indexKeyFilter(query);
+    let after = query.after;
+    for (;;) {
+      const from = after === undefined ? ['r'] : ['r', after, TUPLE_TOP];
+      const page = await observe(() => this.#slotPage(from, name, matches));
+      yield* page.ids;
+      if (!page.more) return;
+      after = page.last;
+    }
+  }
+
+  // Ids of other records with the key: `#exact` maps ids to slots
+  async conflicts(name, key, id) {
+    const found = await this.#exact(name, key, undefined, Infinity);
+    return [...found.keys()].filter((item) => item !== id);
+  }
+
+  // Rows of every kind; the files themselves are measured with the storage
+  async usage() {
+    const entries = this.#tree ? await this.#tree.count() : 0;
+    return {
+      medium: 'files',
+      entries,
+      logical: null,
+      observable: null,
+      allocated: null,
+    };
+  }
+
+  // Saves what the last checkpoint left out. Never fails: an unsaved index
+  // catches up from the journal or rebuilds at the next open
+  async close() {
+    const tree = this.#tree;
+    if (tree === null) return;
+    const isUnsaved = this.generation >= 0 && this.generation !== this.#saved;
+    try {
+      if (isUnsaved) await this.#checkpoint(this.generation);
+    } catch {
+      // derived data: the next open repairs it
+    }
+    this.#tree = null;
+    this.generation = -1;
+  }
+}
+
+// query.js
+
+const QUERY_MAX_LIMIT = 1000;
+const QUERY_MAX_OFFSET = 10000;
+const QUERY_MAX_TOKENS = 32;
+const QUERY_MAX_IN = 1000;
+const QUERY_MAX_CANDIDATES = 10000;
+const QUERY_BATCH = 16;
+const OPERATORS = ['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'prefix'];
+const RANGE_OPERATORS = ['gt', 'gte', 'lt', 'lte'];
+const ELEMENT_OPERATORS = ['in', 'prefix', ...RANGE_OPERATORS];
+const RANK_BY_TYPE = { boolean: 2, number: 4, string: 5 };
+
+const queryPath = (field) => {
+  if (typeof field !== 'string') throw new TypeError('Invalid query field');
+  if (!isFieldName(field)) throw new TypeError('Invalid query field path');
+  return fieldPath(field);
+};
+
+const isOperatorObject = (value) => {
+  const isObject = typeof value === 'object' && value !== null;
+  if (!isObject || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length === 0) return false;
+  const known = keys.filter((key) => OPERATORS.includes(key));
+  if (known.length !== keys.length) {
+    if (known.length > 0) throw new TypeError('Mixed operator and field keys');
+    return false;
+  }
+  return true;
+};
+
+const normalizeCondition = (field, value) => {
+  const path = queryPath(field);
+  const raw = isOperatorObject(value) ? value : { eq: value };
+  const ops = {};
+  const keys = Object.keys(raw);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const operand = raw[key];
+    if (!isJson(operand)) throw new TypeError('Invalid query operand');
+    ops[key] = copyJson(operand);
+  }
+  if (ops.in !== undefined) {
+    const isList = Array.isArray(ops.in) && ops.in.length <= QUERY_MAX_IN;
+    if (!isList) throw new TypeError('Invalid "in" operand');
+  }
+  if (ops.prefix !== undefined && typeof ops.prefix !== 'string') {
+    throw new TypeError('Invalid "prefix" operand');
+  }
+  for (let i = 0; i < RANGE_OPERATORS.length; i++) {
+    const op = RANGE_OPERATORS[i];
+    if (Object.hasOwn(ops, op) && (ops[op] === null || !isScalar(ops[op]))) {
+      throw new TypeError(`Invalid ${op} operand`);
+    }
+  }
+  return { path, name: path.join('.'), ops };
+};
+
+const normalizeSort = (sort) => {
+  if (sort === undefined || sort === null) return [];
+  const list = Array.isArray(sort) ? sort : [sort];
+  return list.map((item) => {
+    if (typeof item !== 'string' || item === '') {
+      throw new TypeError('Invalid sort');
+    }
+    const isDesc = item[0] === '-';
+    const path = queryPath(isDesc ? item.slice(1) : item);
+    return { path, isDesc };
+  });
+};
+
+const normalizeInteger = (value, fallback, max, name) => {
+  const result = value ?? fallback;
+  const isValid = Number.isInteger(result) && result >= 0 && result <= max;
+  if (!isValid) throw new RangeError(`Invalid ${name}`);
+  return result;
+};
+
+const QUERY_KEYS = [
+  'entity',
+  'scope',
+  'where',
+  'sort',
+  'fields',
+  'text',
+  'textMode',
+  'cursor',
+  'offset',
+  'limit',
+];
+
+const normalizeQuery = (query) => {
+  if (!isPlainObject(query)) {
+    throw new TypeError('Query is required');
+  }
+  // A stale or misspelled option must not silently change what is paged
+  const unknown = Object.keys(query).find((key) => !QUERY_KEYS.includes(key));
+  if (unknown !== undefined) {
+    throw new TypeError(`Unknown query option: ${unknown}`);
+  }
+  if (typeof query.entity !== 'string') throw new TypeError('Entity required');
+  const where = query.where ?? {};
+  if (!isPlainObject(where)) throw new TypeError('Invalid query filter');
+  const conditions = Object.keys(where).map((field) =>
+    normalizeCondition(field, where[field]),
+  );
+  if (query.fields !== undefined && !Array.isArray(query.fields)) {
+    throw new TypeError('Invalid query projection');
+  }
+  const fields = query.fields?.map(queryPath) ?? null;
+  const offset = normalizeInteger(query.offset, 0, QUERY_MAX_OFFSET, 'offset');
+  const limit = normalizeInteger(query.limit, 100, QUERY_MAX_LIMIT, 'limit');
+  const hasText = typeof query.text === 'string';
+  if (!hasText && query.text !== undefined) throw new TypeError('Invalid text');
+  if (query.textMode !== undefined && !['and', 'or'].includes(query.textMode)) {
+    throw new TypeError('Invalid text mode');
+  }
+  const tokens = hasText
+    ? tokenize(query.text, { maxTokens: QUERY_MAX_TOKENS + 1 })
+    : [];
+  if (tokens.length > QUERY_MAX_TOKENS) {
+    throw new RangeError('Too many text tokens');
+  }
+  const mode = query.textMode === 'or' ? 'or' : 'and';
+  const text = hasText ? { tokens, mode } : null;
+  const scope = query.scope ?? null;
+  if (scope !== null && typeof scope !== 'string') {
+    throw new TypeError('Invalid query scope');
+  }
+  const sort = normalizeSort(query.sort);
+  // An opaque position of the default order: the slot of the last record
+  const { cursor } = query;
+  if (cursor !== undefined && !isDigest(cursor)) {
+    throw new TypeError('Invalid query cursor');
+  }
+  if (cursor !== undefined && sort.length > 0) {
+    throw new TypeError('Query cursor requires the default order');
+  }
+  return {
+    entity: query.entity,
+    scope,
+    conditions,
+    sort,
+    fields,
+    text,
+    cursor,
+    offset,
+    limit,
+  };
+};
+
+const valueRank = (value) => {
+  if (value === undefined) return 0;
+  if (value === null) return 1;
+  return RANK_BY_TYPE[typeof value] ?? 6;
+};
+
+// Typed order shared with the index key encoding
+const compareValues = (a, b) => {
+  const rankA = valueRank(a);
+  const rankB = valueRank(b);
+  if (rankA !== rankB) return rankA < rankB ? -1 : 1;
+  if (rankA < 2 || rankA === 6) return 0;
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+};
+
+const isComparable = (a, b) => {
+  const type = typeof a;
+  const isOrdered =
+    type === 'number' || type === 'string' || type === 'boolean';
+  return isOrdered && type === typeof b;
+};
+
+const matchElement = (element, ops) => {
+  if (isScalar(ops.eq) && element !== ops.eq) return false;
+  if (
+    ops.in &&
+    !ops.in.some((item) =>
+      isScalar(item) ? element === item : sameJson(element, item),
+    )
+  ) {
+    return false;
+  }
+  if (ops.prefix !== undefined) {
+    const isMatch =
+      typeof element === 'string' && element.startsWith(ops.prefix);
+    if (!isMatch) return false;
+  }
+  for (let i = 0; i < RANGE_OPERATORS.length; i++) {
+    const operator = RANGE_OPERATORS[i];
+    const operand = ops[operator];
+    if (operand === undefined) continue;
+    if (!isComparable(element, operand)) return false;
+    const order = compareValues(element, operand);
+    if (operator === 'gt' && order <= 0) return false;
+    if (operator === 'gte' && order < 0) return false;
+    if (operator === 'lt' && order >= 0) return false;
+    if (operator === 'lte' && order > 0) return false;
+  }
+  return true;
+};
+
+const hasElementOperators = (ops) =>
+  ELEMENT_OPERATORS.some((operator) => ops[operator] !== undefined);
+
+// Arrays: every element operator must hold for the same element
+const matchOps = (value, ops) => {
+  if (ops.eq !== undefined && !isScalar(ops.eq)) {
+    if (!sameJson(value, ops.eq)) return false;
+  }
+  if (ops.ne !== undefined) {
+    const items = Array.isArray(value) ? value : [value];
+    const isNested = !isScalar(ops.ne);
+    const isEqual = isNested
+      ? sameJson(value, ops.ne)
+      : items.some((item) => item === ops.ne);
+    if (isEqual) return false;
+  }
+  if (!isScalar(ops.eq) && !hasElementOperators(ops)) return true;
+  const elements = Array.isArray(value) ? value : [value];
+  for (let i = 0; i < elements.length; i++) {
+    if (matchElement(elements[i], ops)) return true;
+  }
+  return false;
+};
+
+const matchWhere = (conditions, data) => {
+  for (let i = 0; i < conditions.length; i++) {
+    const condition = conditions[i];
+    if (!matchOps(readField(data, condition.path), condition.ops)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const matchText = (definition, text, data) => {
+  const tokens = textTokens(definition, data);
+  const has = (token) => tokens.includes(token);
+  if (text.tokens.length === 0) return false;
+  return text.mode === 'or' ? text.tokens.some(has) : text.tokens.every(has);
+};
+
+const sortKeys = (sort, data) => sort.map((item) => readField(data, item.path));
+
+// The default order is the physical one: ascending slot, no logical meaning.
+// An explicit sort breaks ties by the id, because the public id orders them
+const compareSlots = (a, b) => {
+  if (a.slot === b.slot) return 0;
+  return a.slot < b.slot ? -1 : 1;
+};
+
+const compareEntries = (sort) => (a, b) => {
+  if (sort.length === 0) return compareSlots(a, b);
+  for (let i = 0; i < sort.length; i++) {
+    const order = compareValues(a.keys[i], b.keys[i]);
+    if (order !== 0) return sort[i].isDesc ? -order : order;
+  }
+  if (a.meta.id === b.meta.id) return 0;
+  return a.meta.id < b.meta.id ? -1 : 1;
+};
+
+// Bounded top-K window over a stream of matched entries
+class QueryWindow {
+  constructor(size, compare) {
+    this.size = size;
+    this.compare = compare;
+    this.items = [];
+    this.count = 0;
+  }
+
+  isFull() {
+    return this.items.length >= this.size;
+  }
+
+  offer(entry) {
+    this.count++;
+    const { items } = this;
+    if (this.size === 0) return;
+    if (this.isFull() && this.compare(entry, items[items.length - 1]) >= 0) {
+      return;
+    }
+    const after = (item) => this.compare(item, entry) <= 0;
+    items.splice(partitionPoint(items, after), 0, entry);
+    if (items.length > this.size) items.pop();
+  }
+}
+
+const eqScalar = (ops) => (isScalar(ops.eq) ? ops.eq : undefined);
+
+// Range operands are non-null scalars after normalization
+const rangeOf = (ops) => {
+  const operators = RANGE_OPERATORS.filter((op) => ops[op] !== undefined);
+  if (operators.length === 0) return null;
+  return Object.fromEntries(operators.map((op) => [op, ops[op]]));
+};
+
+// Match leading index fields: equality prefix, then optional range/prefix
+const matchIndex = (definition, conditions) => {
+  const byName = new Map();
+  for (let i = 0; i < conditions.length; i++) {
+    byName.set(conditions[i].name, conditions[i].ops);
+  }
+  const prefix = [];
+  let range = null;
+  let startsWith = null;
+  for (let i = 0; i < definition.fields.length; i++) {
+    const ops = byName.get(definition.fields[i].join('.'));
+    if (!ops) break;
+    const value = eqScalar(ops);
+    if (value !== undefined) {
+      prefix.push(value);
+      continue;
+    }
+    range = rangeOf(ops);
+    startsWith = ops.prefix ?? null;
+    break;
+  }
+  if (definition.kind === 'reference') {
+    const isId = prefix.length === 1 && typeof prefix[0] === 'string';
+    if (!isId) return null;
+  }
+  const isPartial = prefix.length > 0 || range || startsWith !== null;
+  if (!isPartial) return null;
+  const isFull = prefix.length === definition.fields.length;
+  const isUnique = definition.unique && isFull;
+  const score = (isUnique ? 1000 : 0) + prefix.length * 10;
+  const rangeScore = range || startsWith !== null ? 1 : 0;
+  return {
+    definition,
+    prefix,
+    range,
+    startsWith,
+    score: score + rangeScore,
+    isFull,
+  };
+};
+
+const pickIndex = (indexSet, entity, conditions) => {
+  const definitions = indexSet.definitionsOf(entity);
+  let best = null;
+  for (let i = 0; i < definitions.length; i++) {
+    if (definitions[i].kind === 'text') continue;
+    const plan = matchIndex(definitions[i], conditions);
+    if (plan && (!best || plan.score > best.score)) best = plan;
+  }
+  return best;
+};
+
+const planLookup = (plan, limit) => {
+  if (plan.isFull && !plan.range && plan.startsWith === null) {
+    return { eq: plan.prefix, limit };
+  }
+  const { prefix, range, startsWith } = plan;
+  return { prefix, range, startsWith, limit };
+};
+
+// Only exact predicates may use the index count and page boundaries.
+const orderedBounds = (ops) => {
+  if (!ops) return keyBounds([]);
+  const keys = Object.keys(ops);
+  if (keys.length === 1 && isScalar(ops.eq)) return keyBounds([ops.eq]);
+  for (const key of keys) {
+    if (key !== 'prefix' && !RANGE_OPERATORS.includes(key)) return null;
+  }
+  if (ops.gt !== undefined && ops.gte !== undefined) return null;
+  if (ops.lt !== undefined && ops.lte !== undefined) return null;
+  const low = ops.gt ?? ops.gte;
+  const high = ops.lt ?? ops.lte;
+  if (low !== undefined && high !== undefined && !isComparable(low, high)) {
+    return null;
+  }
+  return keyBounds([], ops, ops.prefix);
+};
+
+const orderedLookup = (indexSet, query) => {
+  const { entity, conditions, sort, scope, offset, limit } = query;
+  if (sort.length !== 1 || sort[0].isDesc || conditions.length > 1) return null;
+  const field = sort[0].path.join('.');
+  const [condition] = conditions;
+  if (condition && condition.name !== field) return null;
+  const definition = indexSet
+    .definitionsOf(entity)
+    .find((item) => item.ordered && item.fields[0][0] === field);
+  if (!definition) return null;
+  const bounds = orderedBounds(condition?.ops);
+  if (!bounds) return null;
+  return { name: definition.name, lookup: { scope, bounds, offset, limit } };
+};
+
+// Slots the index read with its ids; a hash per candidate otherwise, at
+// most QUERY_MAX_CANDIDATES
+const idsBySlot = (ids, slots) => {
+  const slotOf = (id) => slots?.get(id) ?? recordSlot(id);
+  const pairs = ids.map((id) => ({ id, slot: slotOf(id) }));
+  return pairs.sort(compareSlots).map(({ id }) => id);
+};
+
+const projectData = (data, fields) => {
+  if (!fields) return copyJson(data);
+  const result = {};
+  for (let i = 0; i < fields.length; i++) {
+    const path = fields[i];
+    const value = readField(data, path);
+    if (value === undefined) continue;
+    let node = result;
+    for (let j = 0; j < path.length - 1; j++) {
+      const isNode =
+        typeof node[path[j]] === 'object' && node[path[j]] !== null;
+      if (!isNode) node[path[j]] = {};
+      node = node[path[j]];
+    }
+    node[path[path.length - 1]] = copyJson(value);
+  }
+  return result;
+};
+
+class QueryRun {
+  constructor(source, indexSet, query, permit, observe) {
+    this.source = source;
+    this.indexSet = indexSet;
+    this.query = query;
+    this.permit = permit;
+    this.observe = observe;
+    const { sort, offset, limit } = query;
+    this.window = new QueryWindow(offset + limit, compareEntries(sort));
+    this.textDefinition = null;
+    this.indexTotal = null;
+    this.truncated = false;
+    this.isComplete = true;
+  }
+
+  async accept(item) {
+    const { query } = this;
+    const { meta, data } = item;
+    if (meta.deleted || meta.entity !== query.entity) return;
+    if (query.scope !== null && meta.scope !== query.scope) return;
+    if (!matchWhere(query.conditions, data)) return;
+    const { text } = query;
+    if (text && !matchText(this.textDefinition, text, data)) return;
+    // A permit releases the row only by returning true
+    const verdict = this.permit ? await this.permit(meta, data) : true;
+    if (verdict !== true) return;
+    const keys = sortKeys(query.sort, data);
+    const isDefault = query.sort.length === 0;
+    let slot = '';
+    if (isDefault) slot = item.slot ?? recordSlot(meta.id);
+    this.window.offer({ meta, data, keys, slot });
+  }
+
+  // The default order is the scan order: once the window is full, no later
+  // record can enter it, so the scan stops at the next one. An explicit sort
+  // needs every match, up to the candidate limit
+  async scanAll() {
+    const { entity, scope, cursor, sort } = this.query;
+    let scanned = 0;
+    const filter = { entity, scope, cursor };
+    for await (const item of this.source.scan(filter, this.observe)) {
+      if (sort.length === 0 && this.window.isFull()) {
+        this.isComplete = false;
+        break;
+      }
+      if (sort.length > 0 && ++scanned > QUERY_MAX_CANDIDATES) {
+        this.truncated = true;
+        break;
+      }
+      await this.accept(item);
+    }
+  }
+
+  async hydrate(ids) {
+    const items = await this.observe(() => this.source.getMany(ids));
+    for (let i = 0; i < items.length; i++) {
+      if (items[i]) await this.accept(items[i]);
+    }
+  }
+
+  lookupPlan() {
+    const { indexSet, query } = this;
+    const { cursor } = query;
+    const limit = QUERY_MAX_CANDIDATES;
+    if (query.text) {
+      const { tokens, mode } = query.text;
+      return {
+        name: this.textDefinition.name,
+        lookup: { tokens, mode, limit, after: cursor },
+      };
+    }
+    // A permit must see each candidate before offset, limit or count.
+    const ordered = !this.permit && orderedLookup(indexSet, query);
+    if (ordered) return ordered;
+    const plan = pickIndex(indexSet, query.entity, query.conditions);
+    if (!plan) return null;
+    return {
+      name: plan.definition.name,
+      lookup: { ...planLookup(plan, limit), after: cursor },
+    };
+  }
+
+  // Candidate ids, in slot order for the default order; null to scan
+  async candidates() {
+    const { indexSet, query } = this;
+    const plan = this.lookupPlan();
+    if (!plan) return null;
+    const read = () => indexSet.lookup(plan.name, plan.lookup);
+    const found = await this.observe(read).catch(() => null);
+    if (!found) return null;
+    if (plan.lookup.bounds) {
+      this.indexTotal = found.total;
+      return found.ids;
+    }
+    if (query.sort.length > 0) {
+      this.truncated = found.truncated;
+      return found.ids;
+    }
+    if (!found.truncated) return idsBySlot(found.ids, found.slots);
+    // Key order can omit earlier slots. Stream distinct matching ids in slot
+    // order and let the bounded result window select the requested page.
+    const { backend } = indexSet;
+    const observe = (read) => this.observe(() => indexSet.read(read));
+    return backend.scanIds(plan.name, plan.lookup, observe);
+  }
+
+  async execute() {
+    const { query, indexSet } = this;
+    if (query.text) {
+      const definitions = indexSet.definitionsOf(query.entity);
+      this.textDefinition = definitions.find((item) => item.kind === 'text');
+      if (!this.textDefinition) {
+        throw new TypeError('Entity has no text fields');
+      }
+      if (query.text.tokens.length === 0) return;
+    }
+    const ids = await this.candidates();
+    if (!ids) {
+      await this.scanAll();
+      return;
+    }
+    const isDefaultOrder = query.sort.length === 0;
+    let batch = [];
+    for await (const id of ids) {
+      // Later slots cannot enter a full window in slot order
+      if (isDefaultOrder && this.window.isFull()) {
+        this.isComplete = false;
+        return;
+      }
+      batch.push(id);
+      if (batch.length === QUERY_BATCH) {
+        await this.hydrate(batch);
+        batch = [];
+      }
+    }
+    if (batch.length > 0) await this.hydrate(batch);
+  }
+
+  page() {
+    const { query, window } = this;
+    const offset = this.indexTotal === null ? query.offset : 0;
+    const items = window.items.slice(offset).map(({ meta, data }) => {
+      const { id, entity, scope, revision } = meta;
+      const projected = projectData(data, query.fields);
+      return { id, entity, scope, revision, data: projected };
+    });
+    // A full window in the default order never reports a total: whether the
+    // scan stopped early would tell whether any record, readable or not,
+    // follows the page
+    const isFull = query.sort.length === 0 && window.isFull();
+    const isTotal = this.isComplete && !this.truncated && !isFull;
+    const total = this.indexTotal ?? (isTotal ? window.count : null);
+    const last = window.items.at(-1);
+    const isMore = query.sort.length === 0 && window.isFull() && items.length;
+    const cursor = isMore ? last.slot : null;
+    return { items, total, truncated: this.truncated, cursor };
+  }
+}
+
+const directRead = (read) => read();
+
+// Let a waiting writer proceed between batches. If it commits, retry once
+// under one shared lock. An application permit must always run outside that
+// lock, so its retry takes the same generation check as its first attempt.
+const runQuery = async (source, indexSet, query, options = {}) => {
+  const { permit = null, observe = directRead } = options;
+  const attempt = async (read) => {
+    const generation = await read(source.generation);
+    const run = new QueryRun(source, indexSet, query, permit, read);
+    await run.execute();
+    const after = await read(source.generation);
+    return after === generation ? { ...run.page(), generation } : null;
+  };
+  const page = await attempt(observe);
+  if (page) return page;
+  const retry = permit
+    ? await attempt(observe)
+    : await observe(() => attempt(directRead));
+  if (retry) return retry;
+  // An empty page with no cursor would end a paging loop silently
+  throw codedError('EBUSY', 'Storage changed during the query');
+};
+
 // crypto.js
 
 const CRYPTO_FRAME_VERSION = 1;
