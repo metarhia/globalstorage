@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles } = require('..');
+const { until } = require('./utils/metacom.js');
 const { EDIT_DURATION, EDIT_LOCAL_LIMIT } = require('../lib/editing.js');
 
 const schema = {
@@ -37,6 +38,29 @@ const openStorage = async (t, options = { memory: true }) => {
   return db;
 };
 
+test('a view saves through a session on the heads it showed', async (t) => {
+  const db = await openStorage(t);
+  const id = await db.insert({ title: 'a', body: 'x' }, { entity: 'Page' });
+  const view = await db.record(id);
+  view.title = 'b';
+  await db.update(id, { body: 'y' });
+  assert.equal(view.body, 'y');
+  await view.save();
+  assert.deepEqual(await db.get(id), { title: 'b', body: 'y' });
+  assert.deepEqual(view.data(), { title: 'b', body: 'y' });
+  const [session] = db.editing(id);
+  assert.equal(session.origin, 'local');
+  assert.equal(session.reserve, false);
+  // The session carries on: the next save merges again
+  view.body = 'z';
+  await db.update(id, { title: 'c' });
+  await view.save();
+  assert.deepEqual(await db.get(id), { title: 'c', body: 'z' });
+  assert.equal(db.editing(id).length, 1);
+  view.dispose();
+  await until(() => db.editing(id).length === 0);
+});
+
 test('an incompatible change leaves the view conflicted', async (t) => {
   const db = await openStorage(t);
   const id = await db.insert({ title: 'a', body: 'x' }, { entity: 'Page' });
@@ -56,6 +80,27 @@ test('an incompatible change leaves the view conflicted', async (t) => {
   });
   assert.deepEqual(view.data(), { title: 'd', body: 'x' });
   assert.equal(await view.conflict(), null);
+});
+
+test('a view reserves its record until disposed', async (t) => {
+  const db = await openStorage(t);
+  const id = await db.insert({ title: 'a' }, { entity: 'Card' });
+  const view = await db.record(id);
+  const reservation = await view.reserve({ duration: 60000 });
+  assert.equal(reservation.reserve, true);
+  assert.equal(reservation.base, null);
+  assert.deepEqual(
+    db.editing(id).map((item) => item.reserve),
+    [true],
+  );
+  // A reservation is never a lock: other writes go on, and a mutable
+  // view keeps its revision check
+  view.title = 'c';
+  await db.update(id, { title: 'b' });
+  await assert.rejects(view.save(), { code: 'ECONFLICT' });
+  assert.equal(await view.conflict(), null);
+  view.dispose();
+  await until(() => db.editing(id).length === 0);
 });
 
 test('abandoned view sessions expire and make room', async (t) => {
@@ -102,6 +147,79 @@ test('a view edits again on the heads it shows now', async (t) => {
   assert.equal(db.editing(id).length, 1);
 });
 
+test('a view keeps its session alive while it edits', async (t) => {
+  const START = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const db = await openStorage(t);
+  const id = await db.insert({ title: 'a', body: 'x' }, { entity: 'Note' });
+  const view = await db.record(id);
+  view.title = 'b';
+  await view.save();
+  const [first] = db.editing(id);
+  // Edits in the second half of the session renew it
+  view.body = 'y';
+  t.mock.timers.setTime(START + EDIT_DURATION * 0.75);
+  view.title = 'c';
+  await until(() => db.editing(id)[0]?.expires > first.expires);
+  await view.save();
+  assert.deepEqual(await db.get(id), { title: 'c', body: 'y' });
+  view.dispose();
+  await until(() => db.editing(id).length === 0);
+});
+
+// A view with a pending edit, idle past its session's expiry
+const expired = async (t, entity) => {
+  const START = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const db = await openStorage(t);
+  const id = await db.insert({ title: 'a', body: 'x' }, { entity });
+  const view = await db.record(id);
+  view.title = 'b';
+  await until(() => db.editing(id).length === 1);
+  const [session] = db.editing(id);
+  t.mock.timers.setTime(START + EDIT_DURATION * 2);
+  return { db, id, view, session };
+};
+
+test('an expired view session reopens on its pending base', async (t) => {
+  const { db, id, view, session } = await expired(t, 'Kept');
+  await db.update(id, { title: 'c' });
+  await db.retain();
+  assert.deepEqual(db.editing(id), []);
+  // The concurrent change to the same field still conflicts
+  await view.save();
+  assert.equal((await db.heads(id)).length, 2);
+  assert.throws(() => view.data(), { code: 'ECONFLICT' });
+  const conflict = await view.conflict();
+  const values = conflict.heads.map((head) => head.value.title);
+  assert.deepEqual(values.toSorted(), ['b', 'c']);
+  const [reopened] = db.editing(id);
+  assert.notEqual(reopened.session, session.session);
+});
+
+test('an expired session with its base gone keeps the edits', async (t) => {
+  const { db, id, view } = await expired(t, 'Note');
+  await db.update(id, { body: 'z' });
+  await db.retain();
+  await assert.rejects(view.save(), {
+    code: 'ECONFLICT',
+    message: 'Edit base is no longer available',
+  });
+  assert.deepEqual(view.delta(), { title: 'b' });
+  assert.deepEqual(await db.get(id), { title: 'a', body: 'z' });
+  assert.equal((await db.heads(id)).length, 1);
+});
+
+test('an expired view session saves when nothing changed', async (t) => {
+  const { db, id, view } = await expired(t, 'Note');
+  await db.retain();
+  assert.deepEqual(db.editing(id), []);
+  await view.save();
+  assert.equal((await db.heads(id)).length, 1);
+  assert.deepEqual(await db.get(id), { title: 'b', body: 'x' });
+  assert.deepEqual(view.delta(), {});
+});
+
 test('an edit made during a save still sees a concurrent change', async (t) => {
   const db = await openStorage(t);
   const id = await db.insert({ title: 'a', body: 'x' }, { entity: 'Page' });
@@ -120,6 +238,40 @@ test('an edit made during a save still sees a concurrent change', async (t) => {
   assert.deepEqual(conflict.paths, [['body']]);
   const values = conflict.heads.map((head) => head.value.body);
   assert.deepEqual(values.toSorted(), ['mine', 'theirs']);
+});
+
+test('an edit made after a change it was shown merges', async (t) => {
+  const db = await openStorage(t);
+  const id = await db.insert({ title: 'a', body: 'x' }, { entity: 'Page' });
+  const view = await db.record(id);
+  view.title = 'b';
+  const saving = view.save();
+  await db.update(id, { body: 'theirs' });
+  await until(() => view.body === 'theirs');
+  view.body = 'mine';
+  await saving;
+  await view.save();
+  assert.equal((await db.heads(id)).length, 1);
+  assert.deepEqual(await db.get(id), { title: 'b', body: 'mine' });
+});
+
+test('an edit during a save keeps its delta if its base is gone', async (t) => {
+  const db = await openStorage(t);
+  const id = await db.insert({ title: 'a', body: 'x' }, { entity: 'Note' });
+  const view = await db.record(id);
+  view.title = 'b';
+  await until(() => db.editing(id).length === 1);
+  const saving = view.save();
+  view.body = 'mine';
+  await db.update(id, { body: 'theirs' });
+  await saving;
+  await db.retain();
+  await assert.rejects(view.save(), {
+    code: 'ECONFLICT',
+    message: 'Edit base is no longer available',
+  });
+  assert.deepEqual(view.delta(), { body: 'mine' });
+  assert.deepEqual(await db.get(id), { title: 'b', body: 'theirs' });
 });
 
 test('an overlapping save still sees a concurrent change', async (t) => {
@@ -176,6 +328,19 @@ test('a disposed view settles its queued saves unwritten', async (t) => {
   await assert.rejects(queued, { code: 'ECLOSED' });
   assert.equal((await db.get(id)).body, 'x');
   await assert.rejects(view.save(), { code: 'ECLOSED' });
+});
+
+test('a save in flight outlives its disposed view', async (t) => {
+  const db = await openStorage(t);
+  for (const entity of ['Memo', 'Card']) {
+    const view = await db.collection(entity).insert({ title: 'a' });
+    view.title = 'b';
+    const saving = view.save();
+    view.dispose();
+    await saving;
+    assert.equal((await db.get(view.id)).title, 'b');
+    await until(() => db.editing(view.id).length === 0);
+  }
 });
 
 test('a disposed view leaves no session open', async (t) => {

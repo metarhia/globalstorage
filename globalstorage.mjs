@@ -24981,6 +24981,4186 @@ class Publication {
   }
 }
 
+// sync-common.js
+
+const SYNC_UNIT = 'globalstorage';
+
+const REMOTE_STATUS = {
+  EACCESS: 403,
+  ECONTRACT: 422,
+  EPROTOCOL: 400,
+  ECIPHER: 400,
+  ESCHEMA: 422,
+  ECONFLICT: 409,
+  EIMMUTABLE: 409,
+  EUNIQUE: 409,
+  ECLOCK: 422,
+  ELIMIT: 413,
+  ENOTFOUND: 404,
+  EBUSY: 423,
+  ELOCKED: 423,
+  EUNTRUSTED: 403,
+  EDETACHED: 503,
+};
+
+// Codes of a record refused for what it carries: a pull or a push lists it
+// and goes on. Any other failure (a lock, an abort, the files, a race)
+// stops the page
+const REFUSALS = [
+  'EACCESS',
+  'EPROTOCOL',
+  'ESCHEMA',
+  'EIMMUTABLE',
+  'EUNIQUE',
+  'ESCOPE',
+  'EENTITY',
+  'ELIMIT',
+  'ECLOCK',
+];
+
+const SYNC_STORAGE = Symbol('storage synchronization');
+
+// sync-transfer.js
+
+const TRANSFER_MEMORY = 16 * 1024 * 1024;
+const TRANSFER_PARTS = 16384;
+const FRAME_BYTES = 64 * 1024;
+const TRANSFER_CONCURRENCY = 4;
+
+const localBinaryRef = (remote, value) => {
+  if (!value) return remote;
+  const local = binaryReference(value);
+  const equal = binaryIdentity(local) === binaryIdentity(remote);
+  const size = local.size ?? remote.size;
+  if (!equal || (remote.size !== undefined && size !== remote.size)) {
+    throw codedError('EPROTOCOL', 'Local and remote binary identities differ');
+  }
+  return { ...local, size };
+};
+
+// The draft of a grant's transfer: by default one per identity, shared by
+// every grant, so a transfer resumes across grants. A grant that requires
+// an upload of its own names a new draft of its own for each identity in
+// `prepare` (with a manifest), finds it again later and forgets it once it
+// is sealed, so the next upload of the identity starts a new one
+const uploadName = (ref, size) =>
+  `${ref.namespace}:${binaryIdentity(ref)}:${size}`;
+
+const forgetUpload = (uploads, ref) => {
+  uploads?.delete(uploadName(ref, ref.size));
+};
+
+const transferId = async (ref, size, manifest, uploads) => {
+  if (!uploads) {
+    const key = [ref.hash, ref.digest, size];
+    return uuidFromDigest(await digest('gs:binary:transfer:2', key));
+  }
+  const name = uploadName(ref, size);
+  const known = uploads.get(name);
+  if (known !== undefined || manifest === undefined) {
+    return known ?? createUuid();
+  }
+  const id = createUuid();
+  uploads.set(name, id);
+  return id;
+};
+
+const openTransfer = async (binary, ref, manifest, settings) => {
+  const { signal, wait, uploads } = settings;
+  const size = manifest?.size ?? ref.size;
+  const id = await transferId(ref, size, manifest, uploads);
+  return binary.open({
+    namespace: ref.namespace,
+    id,
+    manifest,
+    existing: manifest === undefined,
+    recover: manifest !== undefined,
+    signal,
+    wait,
+  });
+};
+
+const withTransfer = async (
+  binary,
+  ref,
+  manifest,
+  operation,
+  { retainPartial = true, signal, wait, uploads = null } = {},
+) => {
+  const settings = { signal, wait, uploads };
+  const draft = await openTransfer(binary, ref, manifest, settings);
+  let complete = false;
+  try {
+    const result = await operation(draft);
+    complete = true;
+    return result;
+  } finally {
+    await draft.close();
+    if (!retainPartial && !complete) {
+      const reference = { namespace: ref.namespace, id: draft.id };
+      await binary.discard(reference).catch(() => {});
+    }
+  }
+};
+
+// A transfer of an encrypted namespace ends with the key session that
+// opened its handle
+const keyedSignal = (storage, namespace, signal) => {
+  const session = storage[SYNC_STORAGE].binarySession(namespace);
+  return combinedSignal(signal, session);
+};
+
+const missingRanges = (progress) => {
+  const { size, ranges } = progress;
+  const missing = [];
+  let position = 0;
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i];
+    if (range[0] > position) missing.push([position, range[0]]);
+    position = range[1];
+  }
+  if (position < size) missing.push([position, size]);
+  return missing;
+};
+
+const invalidRanges = () =>
+  codedError('EPROTOCOL', 'Invalid requested binary ranges');
+
+function* transferParts(ranges, chunkSize, overhead) {
+  for (const [start, end] of ranges) {
+    for (let offset = start; offset < end;) {
+      const length = Math.min(end - offset, chunkSize - (offset % chunkSize));
+      yield { offset, length, packetSize: length + overhead };
+      offset += length;
+    }
+  }
+}
+
+const transferPlan = (ranges, manifest, cipher) => {
+  if (!Array.isArray(ranges) || ranges.length > TRANSFER_PARTS) {
+    throw invalidRanges();
+  }
+  const { size, chunkSize } = manifest;
+  const overhead = cipher ? CRYPTO_FRAME_OVERHEAD : 0;
+  let previous = 0;
+  let length = 0;
+  for (const range of ranges) {
+    if (!Array.isArray(range) || range.length !== 2) throw invalidRanges();
+    const [start, end] = range;
+    const integers = Number.isSafeInteger(start) && Number.isSafeInteger(end);
+    if (!integers || start < previous || end <= start || end > size) {
+      throw invalidRanges();
+    }
+    const first = Math.floor(start / chunkSize);
+    const last = Math.floor((end - 1) / chunkSize);
+    length += end - start + (last - first + 1) * overhead;
+    previous = end;
+  }
+  const limit = Math.max(
+    1,
+    Math.floor(TRANSFER_MEMORY / (chunkSize + overhead)),
+  );
+  const concurrency = Math.min(TRANSFER_CONCURRENCY, limit);
+  return {
+    parts: transferParts(ranges, chunkSize, overhead),
+    length,
+    concurrency,
+  };
+};
+
+// Private exchanges authenticate every payload with its direction and context.
+// A range packet appends its offset and length to its lane prefix.
+const lanePrefix = (unit, direction, ref) => {
+  const { namespace, hash, digest } = ref;
+  return [unit, direction, namespace, hash, digest];
+};
+
+const encodeMessage = async (key, context, value) => {
+  if (!key) return value;
+  return sealText(key, value, context);
+};
+
+const decodeMessage = async (key, context, payload) => {
+  if (!key) return payload;
+  if (typeof payload !== 'string') {
+    throw codedError('ECIPHER', 'Expected cipher');
+  }
+  return openText(key, payload, context);
+};
+
+// A sealed reply carries the fresh value of its request in its context,
+// so a relay cannot answer one request with the reply to another
+const requestNonce = (args) => {
+  const { nonce } = args ?? {};
+  const isNonce = typeof nonce === 'string' && nonce.length <= 64;
+  return isNonce ? nonce : null;
+};
+
+// A pull asks in the clear: its reply names all of the request
+const pullRequest = (args) => ({
+  cursor: args.cursor ?? null,
+  selection: args.selection ?? null,
+  limit: args.limit ?? null,
+  snapshots: args.snapshots ?? null,
+  nonce: requestNonce(args),
+});
+
+const stopStream = async (stream) => {
+  try {
+    await stream.terminate();
+  } catch {
+    // A peer may already have closed the stream.
+  }
+};
+
+// Authorization callbacks permit an operation only by returning true
+const binaryGrant = (access, right, ref) => async () => {
+  await access.binary(right, ref);
+  return true;
+};
+
+const laneAuthorize = async (lane) => {
+  const verdict = await lane.authorize();
+  if (verdict !== true) throw accessDenied();
+};
+
+const makePacket = async (part, lane, signal) => {
+  signal.throwIfAborted();
+  const { offset, length } = part;
+  const bytes = await lane.reader.read(offset, length);
+  await laneAuthorize(lane);
+  signal.throwIfAborted();
+  const context = [...lane.prefix, offset, length];
+  return lane.key ? sealBytes(lane.key, bytes, context) : bytes;
+};
+
+const writeFrames = async (stream, bytes, signal) => {
+  for (let at = 0; at < bytes.byteLength; at += FRAME_BYTES) {
+    signal.throwIfAborted();
+    const frame = bytes.subarray(at, at + FRAME_BYTES);
+    if (!stream.write(frame)) await stream.drain();
+  }
+};
+
+async function* transferPackets(readable, parts, signal) {
+  let { value: part } = parts.next();
+  let used = 0;
+  let packet = null;
+  for await (const frame of readable) {
+    let at = 0;
+    while (at < frame.byteLength) {
+      signal.throwIfAborted();
+      if (!part) {
+        throw codedError('EPROTOCOL', 'Transfer exceeded declared length');
+      }
+      const { packetSize } = part;
+      const take = Math.min(frame.byteLength - at, packetSize - used);
+      const piece = frame.subarray(at, at + take);
+      at += take;
+      if (used === 0 && take === packetSize) {
+        yield { part, packet: piece };
+        part = parts.next().value;
+        continue;
+      }
+      packet ??= new Uint8Array(packetSize);
+      packet.set(piece, used);
+      used += take;
+      if (used === packetSize) {
+        yield { part, packet };
+        part = parts.next().value;
+        packet = null;
+        used = 0;
+      }
+    }
+  }
+  if (part) {
+    throw codedError('EPROTOCOL', 'Transfer ended early');
+  }
+}
+
+const acceptPacket = async ({ part, packet }, lane, signal) => {
+  const { offset, length } = part;
+  const { key } = lane;
+  const context = [...lane.prefix, offset, length];
+  const bytes = key ? await openBytes(key, packet, context) : packet;
+  if (bytes.byteLength !== length) {
+    throw codedError('EPROTOCOL', 'Invalid range length');
+  }
+  signal.throwIfAborted();
+  await laneAuthorize(lane);
+  await lane.draft.write(bytes, offset, { signal });
+};
+
+// One plan crosses one stream: a lane with a reader sends, a lane with a draft
+// receives. Up to plan.concurrency packets are prepared at once and keep their
+// order. The first failure aborts the rest and terminates the stream; every
+// started packet settles before the transfer does. A caller-side transfer
+// resolves to the peer's reply to `request`.
+const transfer = async (stream, plan, lane, outer, request) => {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([outer, controller.signal]);
+  const fail = (error) => controller.abort(error);
+  const sending = lane.reader !== undefined;
+  const pending = [];
+  const next = async () => {
+    const bytes = await pending.shift();
+    if (sending) await writeFrames(stream, bytes, signal);
+  };
+  const pump = async () => {
+    signal.throwIfAborted();
+    const items = sending
+      ? plan.parts
+      : transferPackets(stream, plan.parts, signal);
+    for await (const item of items) {
+      const job = sending
+        ? makePacket(item, lane, signal)
+        : acceptPacket(item, lane, signal);
+      job.catch(fail);
+      pending.push(job);
+      if (pending.length >= plan.concurrency) await next();
+    }
+    while (pending.length > 0) await next();
+    if (sending) stream.end();
+  };
+  let stopping = null;
+  const stop = () => {
+    stopping ??= stopStream(stream);
+  };
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    signal.throwIfAborted();
+    const reply = request?.(signal);
+    const replied = reply?.catch(fail);
+    await Promise.all([pump().catch(fail), replied]);
+    await Promise.allSettled(pending);
+    signal.throwIfAborted();
+    return reply;
+  } catch (error) {
+    fail(error);
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', stop);
+    if (signal.aborted) stop();
+    await stopping;
+  }
+};
+
+// sync-export.js
+
+const PAGE_LIMIT = 128;
+const NODE_PAGE = 64;
+const MAX_SELECTION_IDS = 4096;
+const PAGE_BUDGET = 1024 * 1024;
+// Record headers an inventory page visits, taken or not: a grant that
+// reads little still gets short pages, and writers wait only for one
+const PAGE_VISITS = 256;
+// Builds of a filtered page while the store keeps changing under them
+const FILTER_ATTEMPTS = 8;
+
+const pageSize = (limit) => {
+  if (limit === undefined) return PAGE_LIMIT;
+  const isValid = Number.isInteger(limit) && limit > 0 && limit <= PAGE_LIMIT;
+  if (!isValid) throw new RangeError('Invalid sync page');
+  return limit;
+};
+
+// Ids can be 1 KiB each, so their count alone does not bound their text.
+// The count and the length are checked before any id is examined
+const checkIds = (ids) => {
+  const tooMany = () => new TypeError('Too many sync selection ids');
+  if (ids.length > MAX_SELECTION_IDS) throw tooMany();
+  let length = 0;
+  for (let i = 0; i < ids.length; i++) {
+    if (typeof ids[i] === 'string') length += ids[i].length;
+    if (length > PAGE_BUDGET) throw tooMany();
+  }
+  if (!ids.every(isRecordId)) throw new TypeError('Invalid sync selection');
+  if (canonical(ids).length > PAGE_BUDGET) throw tooMany();
+};
+
+// A checked selection is a copy: later changes by the caller do not apply
+const checkSelection = (selection = {}) => {
+  const keys = Object.keys(selection);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = selection[key];
+    if (key === 'ids' && Array.isArray(value)) {
+      checkIds(value);
+      continue;
+    }
+    const isText = typeof value === 'string';
+    const isKnown = ['entity', 'scope', 'prefix'].includes(key) && isText;
+    if (!isKnown) throw new TypeError('Invalid sync selection');
+  }
+  const { ids } = selection;
+  return ids === undefined
+    ? { ...selection }
+    : { ...selection, ids: ids.slice() };
+};
+
+// Selection ids are matched through a Set built once per selection
+const selectionMatcher = (selection) => {
+  if (selection.ids === undefined) {
+    return (meta) => matchesRecord(selection, meta);
+  }
+  const ids = new Set(selection.ids);
+  const rest = { ...selection, ids: undefined };
+  return (meta) => ids.has(meta.id) && matchesRecord(rest, meta);
+};
+
+// Records named by a selection, read directly in records.scan order (slot)
+// after a previous scan slot, instead of scanning every shard
+async function* selectedInventory(records, ids, after) {
+  const slots = Array.from(new Set(ids), (id) => [recordSlot(id), id]);
+  const pending = slots.filter(([slot]) => slot > after);
+  pending.sort(([a], [b]) => Number(a > b) - Number(a < b));
+  for (const [slot, id] of pending) {
+    const envelope = await records.read(id);
+    if (envelope) yield { slot, meta: envelope.meta, envelope };
+  }
+}
+
+// Record exchange over storage internals: shared by server and client roles
+
+const publicMeta = (meta) => {
+  const {
+    id,
+    entity,
+    scope,
+    strategy,
+    schema,
+    revision,
+    heads,
+    deleted,
+    proof,
+  } = meta;
+  const header = {
+    id,
+    entity,
+    scope,
+    strategy,
+    schema,
+    revision,
+    heads,
+    deleted,
+  };
+  if (proof) header.proof = proof;
+  return header;
+};
+
+const readableData = async (internals, envelope, access) => {
+  if (!access.needsData || envelope.meta.deleted) return null;
+  return internals.materialize(envelope);
+};
+
+// Shared, and resolvable when the reader needs a value
+const isExportable = (internals, meta, access) => {
+  if (meta.sync === 'local') return false;
+  if (internals.entities.get(meta.entity)?.sync === 'local') return false;
+  return !(access.needsData && isConflicted(meta));
+};
+
+const KEY_CHECK = Symbol('key session check');
+
+// Plaintext decrypted in a key session leaves only while that session
+// lasts: a page that holds protected records fails with ELOCKED after a
+// lock. The page keeps its check under a symbol that never serializes
+const keyGuard = (internals) => {
+  const session = internals.keySession();
+  let isProtected = false;
+  const mark = (meta) => {
+    if (meta?.encrypted) isProtected = true;
+  };
+  const check = () => {
+    if (isProtected) internals.checkSession(session);
+  };
+  return { mark, check };
+};
+
+const checkedPage = (page, check) => {
+  check();
+  page[KEY_CHECK] = check;
+  return page;
+};
+
+const checkPage = (page) => page[KEY_CHECK]?.();
+
+const canRead = async (internals, envelope, access) => {
+  if (!envelope) return false;
+  const { meta } = envelope;
+  if (!isExportable(internals, meta, access)) return false;
+  const data = await readableData(internals, envelope, access);
+  return access.canRead(meta, data);
+};
+
+const cursorKeys = new WeakMap();
+
+const cursorKey = (storage) => {
+  let key = cursorKeys.get(storage);
+  if (!key) {
+    key = generateKeys('data').then(({ secretKey }) => secretKey);
+    cursorKeys.set(storage, key);
+  }
+  return key;
+};
+
+// A known window holds a page of depth levels, or up to 256 revisions,
+// plus the depth level the exporter is at
+const KNOWN_WINDOW = 256;
+const MAX_KNOWN = REVISION_FRONTIER + 2 * KNOWN_WINDOW;
+const MAX_REVISION_CURSOR = 512 * 1024;
+
+const revisionContext = (offer, access) => [
+  'revision-continuation',
+  access.token,
+  offer.id,
+  offer.revision,
+];
+
+const revisionFence = (meta, boundaries) =>
+  digest('gs:revision:continuation:1', [meta.checksum, boundaries]);
+
+// The head versions: their states and clocks, never their local parents
+const exportVersions = async (internals, meta) => {
+  const load = internals.records.loader(meta.id, meta);
+  const versions = [];
+  for (const hash of meta.heads) {
+    const node = await load(hash);
+    const state = node ? await reconstruct(hash, load) : null;
+    if (!state) throw codedError('ECORRUPT', 'Missing version head');
+    const { schema, clock } = node;
+    versions.push({ id: hash, schema, clock, state });
+  }
+  return versions;
+};
+
+const exportRecord = async (storage, envelope, access, entry, options) => {
+  const { snapshots } = options;
+  const internals = storage[SYNC_STORAGE];
+  const allowed = await canRead(internals, envelope, access);
+  if (!allowed) return null;
+  const { meta, state } = envelope;
+  const header = publicMeta(meta);
+  if (meta.strategy === 'immutable') {
+    return { ...header, kind: 'immutable', state };
+  }
+  if (meta.strategy === 'mutable') {
+    if (
+      !snapshots &&
+      entry?.delta &&
+      !meta.proof &&
+      !access.needsData &&
+      access.allowHistory(meta) &&
+      entry.seq === meta.seq
+    ) {
+      return { ...header, kind: 'delta', state: entry.delta };
+    }
+    return { ...header, kind: 'state', state };
+  }
+  // Content grants never receive versioned records; the rest of the page goes
+  if (!access.allowHistory(meta)) return null;
+  if (!hasVersions(internals.entities.get(meta.entity))) {
+    return { ...header, kind: 'revisions' };
+  }
+  const versions = await exportVersions(internals, meta);
+  return { ...header, kind: 'versions', versions };
+};
+
+// The entries of each record in a journal page, as one: its last seq and the
+// join of their deltas when each carries one (D11.0). A record goes once,
+// at its first entry, so a page cut later never skips an unsent change
+const recordBatches = (entries) => {
+  const batches = new Map();
+  for (const entry of entries) {
+    const batch = batches.get(entry.id);
+    if (!batch) {
+      batches.set(entry.id, { seq: entry.seq, delta: entry.delta ?? null });
+      continue;
+    }
+    batch.seq = entry.seq;
+    const isJoined = batch.delta !== null && Boolean(entry.delta);
+    batch.delta = isJoined ? merge(batch.delta, entry.delta) : null;
+  }
+  return batches;
+};
+
+const snapshotPage = (storage, cursor, options, guard) => {
+  const { access } = options;
+  if (!access) throw accessDenied();
+  const selection = checkSelection(options.selection);
+  const limit = pageSize(options.limit);
+  const internals = storage[SYNC_STORAGE];
+  return internals.observe(async () => {
+    access.signal.throwIfAborted();
+    const horizon = cursor ? null : await internals.journal.cursor();
+    let position = cursor ?? { scan: '', horizon };
+    const records = [];
+    const offered = new Set();
+    let bytes = 0;
+    const selects = selectionMatcher(selection);
+    // A header no rule could let this grant read is passed over unread: a
+    // protected one would need its keys, any one costs a read
+    const isSelected = (meta) =>
+      meta.sync !== 'local' && selects(meta) && access.mayPermit('read', meta);
+    const take = async (envelope, entry, next) => {
+      access.signal.throwIfAborted();
+      const meta = envelope?.meta;
+      if (meta && !offered.has(meta.id) && isSelected(meta)) {
+        const message = await exportRecord(
+          storage,
+          envelope,
+          access,
+          entry,
+          options,
+        );
+        if (message) {
+          const size = jsonCost(message);
+          if (records.length && bytes + size > PAGE_BUDGET) return false;
+          guard.mark(meta);
+          records.push(message);
+          // A message carries the whole current record: its later entries
+          // in the page add nothing
+          offered.add(meta.id);
+          bytes += size;
+        }
+      }
+      position = next;
+      return records.length < limit && bytes < PAGE_BUDGET;
+    };
+    if (Object.hasOwn(position, 'scan')) {
+      const { scan, horizon } = position;
+      if (
+        (scan !== '' && !isDigest(scan)) ||
+        !isUuid(horizon?.epoch) ||
+        !Number.isSafeInteger(horizon.seq)
+      ) {
+        throw codedError('EPROTOCOL', 'Invalid inventory cursor');
+      }
+      const { records: files } = internals;
+      const inventory = selection.ids
+        ? selectedInventory(files, selection.ids, scan)
+        : files.scan(scan, true);
+      // A scan yields headers with their text, a selection yields envelopes
+      let visits = 0;
+      for await (const item of inventory) {
+        const { slot, meta, text } = item;
+        let envelope = null;
+        if (isSelected(meta)) {
+          envelope = item.envelope;
+          envelope ??= await files.read(meta.id, text);
+        }
+        const accepted = await take(envelope, null, { scan: slot, horizon });
+        if (!accepted || ++visits === PAGE_VISITS) {
+          access.signal.throwIfAborted();
+          return { records, cursor: position, more: true };
+        }
+      }
+      position = horizon;
+    }
+    const select = (entry) => !entry.local && isSelected(entry);
+    const page = await internals.journal.changes(position, select, limit);
+    if (page.reset) {
+      return {
+        records,
+        cursor: { scan: '', horizon: page.cursor },
+        more: true,
+      };
+    }
+    const batches = recordBatches(page.entries);
+    for (const entry of page.entries) {
+      // A record goes once, so its later entries only move the cursor
+      const envelope = offered.has(entry.id)
+        ? null
+        : await internals.records.read(entry.id);
+      const next = { epoch: page.cursor.epoch, seq: entry.seq };
+      const batch = batches.get(entry.id);
+      const accepted = await take(envelope, batch, next);
+      if (!accepted) {
+        access.signal.throwIfAborted();
+        return { records, cursor: position, more: true };
+      }
+    }
+    access.signal.throwIfAborted();
+    return { records, cursor: page.cursor, more: page.more };
+  });
+};
+
+// Inventory cursors can pass over records outside the grant,
+// so they leave this replica sealed. A sealed cursor survives reconnects
+// and is bound to its selection; after a restart the scan starts over.
+const cursorContext = (selection) => ['export-cursor', selection ?? {}];
+
+const sealCursor = async (storage, cursor, selection) => {
+  const key = await cursorKey(storage);
+  const context = cursorContext(selection);
+  return { continuation: await sealText(key, copyJson(cursor), context) };
+};
+
+const openCursor = async (storage, cursor, selection) => {
+  if (!cursor || !Object.hasOwn(cursor, 'continuation')) return cursor;
+  if (typeof cursor.continuation !== 'string') {
+    throw codedError('EPROTOCOL', 'Invalid continuation');
+  }
+  const key = await cursorKey(storage);
+  try {
+    const context = cursorContext(selection);
+    return await openText(key, cursor.continuation, context);
+  } catch {
+    return null;
+  }
+};
+
+const filteredPage = async (storage, start, options, guard) => {
+  const { access } = options;
+  const internal = storage[SYNC_STORAGE];
+  // The filter is a grant callback and may read other records: its
+  // decisions stand only while nothing in the store changed
+  const generation = await internal.observe(internal.sequence);
+  const checks = new Map();
+  const staged = {
+    ...access,
+    needsData: true,
+    canRead(meta, data) {
+      if (!access.permit('read', meta, data)) return false;
+      if (meta.strategy === 'versioned' && !access.allowHistory(meta)) {
+        return false;
+      }
+      checks.set(meta.id, [copyJson(meta), copyJson(data)]);
+      return true;
+    },
+  };
+  const page = await snapshotPage(
+    storage,
+    start,
+    { ...options, access: staged },
+    guard,
+  );
+  const records = [];
+  for (const message of page.records) {
+    access.signal.throwIfAborted();
+    const args = checks.get(message.id);
+    if (!args) continue;
+    const allowed = await access.canRead(...args);
+    if (allowed) records.push(message);
+  }
+  const isCurrent = await internal.observe(() => {
+    access.signal.throwIfAborted();
+    return generation === internal.sequence();
+  });
+  if (!isCurrent) return null;
+  page.records = records;
+  return page;
+};
+
+// A page leaves only when nothing changed since its decisions, so a busy
+// store builds it again with fresh ones
+const settledPage = async (storage, start, options, guard) => {
+  for (let i = 0; i < FILTER_ATTEMPTS; i++) {
+    const page = await filteredPage(storage, start, options, guard);
+    if (page !== null) return page;
+  }
+  throw codedError('ECONFLICT', 'Permissions require a fresh export');
+};
+
+const exportPage = async (storage, cursor, options) => {
+  const access = options.access;
+  if (!access) throw accessDenied();
+  const { selection } = options;
+  const start = await openCursor(storage, cursor, selection);
+  const guard = keyGuard(storage[SYNC_STORAGE]);
+  const page =
+    access.hasReadFilter === false
+      ? await snapshotPage(storage, start, options, guard)
+      : await settledPage(storage, start, options, guard);
+  if (Object.hasOwn(page.cursor ?? {}, 'scan')) {
+    page.cursor = await sealCursor(storage, page.cursor, selection);
+  }
+  return checkedPage(page, guard.check);
+};
+
+// Depends on access only through needsData, so readers that need data can
+// share one snapshot of a change
+const exportSnapshot = (internal, id, revision, access) =>
+  internal.observe(async () => {
+    const row = await internal.records.read(id);
+    if (!row || !isExportable(internal, row.meta, access)) return null;
+    if (revision && row.meta.revision !== revision) return null;
+    const data = await readableData(internal, row, access);
+    return { generation: internal.sequence(), meta: row.meta, data };
+  });
+
+// 'allowed', 'denied', or 'stale' when the store moved on during the check
+const snapshotDecision = async (internal, snapshot, access) => {
+  if (!snapshot) return 'denied';
+  const meta = copyJson(snapshot.meta);
+  const allowed = await access.canRead(meta, copyJson(snapshot.data));
+  if (!allowed) return 'denied';
+  // A read filter may read other records, so its answer stands only while
+  // nothing in the store changed. Static rules judged this record alone
+  const isStatic = access.hasReadFilter === false;
+  return internal.observe(async () => {
+    if (access.signal.aborted) return 'denied';
+    let isCurrent = snapshot.generation === internal.sequence();
+    if (isStatic) {
+      const current = await internal.records.meta(meta.id);
+      isCurrent = current?.seq === snapshot.meta.seq;
+    }
+    return isCurrent ? 'allowed' : 'stale';
+  });
+};
+
+const canReadSnapshot = async (internal, snapshot, access) => {
+  const decision = await snapshotDecision(internal, snapshot, access);
+  return decision === 'allowed';
+};
+
+const currentRead = async (storage, id, revision, access) => {
+  const internal = storage[SYNC_STORAGE];
+  const snapshot = await exportSnapshot(internal, id, revision, access);
+  return canReadSnapshot(internal, snapshot, access);
+};
+
+// A record that changed after its offer was exported: the offer is stale,
+// which says nothing about access, and a fresh export offers the change
+const staleOffers = new WeakSet();
+const staleOffer = () => {
+  const error = codedError('ECONFLICT', 'Revision offer is stale');
+  staleOffers.add(error);
+  return error;
+};
+const isStaleOffer = (error) => staleOffers.has(error);
+
+const revisionSnapshot = async (internal, offer, access) => {
+  access.signal.throwIfAborted();
+  const row = await internal.records.read(offer.id);
+  if (
+    row?.meta.strategy !== 'versioned' ||
+    row.meta.sync !== 'history' ||
+    !isExportable(internal, row.meta, access) ||
+    !access.allowHistory(row.meta)
+  ) {
+    throw accessDenied();
+  }
+  if (row.meta.revision !== offer.revision) throw staleOffer();
+  const { meta } = row;
+  const boundaries = await internal.records.boundaries(meta.id);
+  const fence = await revisionFence(meta, boundaries);
+  const data = await readableData(internal, row, access);
+  return {
+    meta,
+    boundaries,
+    fence,
+    data,
+    generation: internal.sequence(),
+    history: internal.history(),
+  };
+};
+
+// Sends the offered history deepest first, each node once. `known` lists
+// the importer's revisions from `floor` up, so a page stops above the floor
+// and reports the depth it reached
+const readRevisionNodes = async (storage, offer, cursor, options) => {
+  const { access, known = [], floor = 0 } = options;
+  if (!access) throw accessDenied();
+  if (
+    !isRecordId(offer?.id) ||
+    !isDigest(offer.revision) ||
+    (cursor !== null &&
+      (typeof cursor !== 'string' || cursor.length > MAX_REVISION_CURSOR)) ||
+    !isSortedDigests(known, MAX_KNOWN) ||
+    !isNatural(floor)
+  ) {
+    throw codedError('EPROTOCOL', 'Invalid revision continuation');
+  }
+  const internal = storage[SYNC_STORAGE];
+  const guard = keyGuard(internal);
+  const key = await cursorKey(storage);
+  const context = revisionContext(offer, access);
+  const continuation =
+    cursor === null
+      ? null
+      : await openText(key, cursor, context).catch(() => null);
+  if (cursor !== null && !continuation) throw accessDenied();
+  const { records } = internal;
+  const authorize = (snapshot) =>
+    access.canRead(copyJson(snapshot.meta), copyJson(snapshot.data));
+  const readPage = async (snapshot) => {
+    access.signal.throwIfAborted();
+    const { meta, fence, boundaries } = snapshot;
+    guard.mark(meta);
+    if (continuation && continuation.fence !== fence) {
+      throw historyChanged();
+    }
+    const skip = new Set(known);
+    const read = records.loader(meta.id, meta);
+    const walk = new RevisionWalk(read, new Set(boundaries));
+    const missing = () =>
+      codedError('EPROTOCOL', 'Missing advertised revision');
+    if (continuation) walk.restore(continuation.frontier);
+    else if ((await walk.pushAll(meta.heads)).length > 0) throw missing();
+    const nodes = [];
+    let bytes = jsonCost([]);
+    while (walk.size > 0 && nodes.length < NODE_PAGE) {
+      access.signal.throwIfAborted();
+      const { hash, depth } = walk.top;
+      if (skip.has(hash)) {
+        walk.pop();
+        continue;
+      }
+      if (depth < floor) break;
+      const node = await read(hash);
+      if (!node) throw missing();
+      const item = { hash, node, cut: cutOf(node, walk.cuts) };
+      const cost = jsonCost(item) + (nodes.length ? 2 : 0);
+      if (bytes + cost > PAGE_BUDGET) {
+        if (nodes.length) break;
+        throw codedError('ELIMIT', 'Revision node exceeds page budget');
+      }
+      nodes.push(item);
+      bytes += cost;
+      if ((await walk.next()).missing.length > 0) throw missing();
+    }
+    const next =
+      walk.size > 0
+        ? await sealText(key, { fence, frontier: walk.save() }, context)
+        : null;
+    access.signal.throwIfAborted();
+    const page = { nodes, cursor: next, depth: walk.top?.depth ?? null };
+    return checkedPage(page, guard.check);
+  };
+  if (access.hasReadFilter === false) {
+    return internal.observe(async () => {
+      const snapshot = await revisionSnapshot(internal, offer, access);
+      const allowed = await authorize(snapshot);
+      if (!allowed) throw accessDenied();
+      return readPage(snapshot);
+    });
+  }
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const snapshot = await internal.observe(() =>
+      revisionSnapshot(internal, offer, access),
+    );
+    const allowed = await authorize(snapshot);
+    const page = await internal.observe(() => {
+      access.signal.throwIfAborted();
+      if (
+        internal.sequence() !== snapshot.generation ||
+        internal.history() !== snapshot.history
+      ) {
+        return null;
+      }
+      if (!allowed) throw accessDenied();
+      return readPage(snapshot);
+    });
+    if (page) return page;
+  }
+  throw codedError('ECONFLICT', 'Permissions require a fresh export');
+};
+
+// sync-import.js
+
+const MAX_VERSIONS = 256;
+const VERSION_SEARCH = 1024;
+const VERSION_PARENTS = 16;
+const VERSION_KEYS = ['id', 'schema', 'clock', 'state'];
+
+const ADVERTISED = 1;
+const LOCAL = 2;
+const staleImport = Symbol('retry import');
+// Changes of the record one import call goes through before it fails
+const STALE_ATTEMPTS = 8;
+const changedThroughout = () =>
+  codedError('ECONFLICT', 'Permissions or storage changed throughout import');
+const staleValidation = Symbol('retry revision validation');
+const validHeads = (heads) => isSortedDigests(heads, 256);
+
+// The receiver's collection decides the kind, so a message cannot switch
+// policies
+const recordKind = (entity) => {
+  if (entity.strategy === 'mutable') return 'state';
+  if (entity.strategy === 'immutable') return 'immutable';
+  return hasVersions(entity) ? 'versions' : 'revisions';
+};
+
+const checkIncoming = (storage, message, before) => {
+  if (!isPlainObject(message)) {
+    throw codedError('EPROTOCOL', 'Invalid record message');
+  }
+  const entity = storage.entity(message.entity);
+  const isScope = typeof message.scope === 'string';
+  const isIdentity = isRecordId(message.id) && isScope;
+  if (!isIdentity || entity.strategy !== message.strategy) {
+    throw codedError('EPROTOCOL', 'Unexpected record identity or strategy');
+  }
+  if (entity.sync === 'local') throw accessDenied();
+  if (
+    entity.strategy !== 'versioned' &&
+    (!Array.isArray(message.heads) ||
+      message.heads.length ||
+      (entity.strategy === 'immutable' && message.deleted))
+  ) {
+    throw codedError('EPROTOCOL', 'Invalid record header');
+  }
+  if (
+    message.schema !== entity.version ||
+    !isDigest(message.revision) ||
+    typeof message.deleted !== 'boolean'
+  ) {
+    throw codedError('EPROTOCOL', 'Invalid schema or revision');
+  }
+  if (
+    message.kind !== recordKind(entity) &&
+    !(
+      entity.strategy === 'mutable' &&
+      message.kind === 'delta' &&
+      !message.proof &&
+      !entity.authority &&
+      entity.sign !== 'required'
+    )
+  ) {
+    throw codedError('EPROTOCOL', 'Wrong record message');
+  }
+  if (!before) return entity;
+  const { meta } = before;
+  if (meta.sync === 'local') throw accessDenied();
+  const isSame = meta.entity === message.entity && meta.scope === message.scope;
+  if (!isSame) throw codedError('EPROTOCOL', 'Record identity conflicts');
+  return entity;
+};
+
+const receivedPlan = (entity, message, before, state, deleted, access) => {
+  const { id, scope, proof } = message;
+  const options = {
+    scope,
+    entity: entity.name,
+    proof,
+    signal: access.signal,
+    origin: 'remote',
+  };
+  return planOf({ id, options }, entity, before, state, deleted);
+};
+
+// A received copy of the stored state changes nothing unless it adds a proof
+const isCurrent = (before, entity, message) =>
+  before?.meta.schema === entity.version &&
+  (!message.proof || before.meta.proof);
+
+// Valid parts can join into a state without a view, as an overflowed counter
+const viewReceived = (state) => {
+  try {
+    return mutableData(state);
+  } catch (cause) {
+    throw codedError('EPROTOCOL', 'Invalid record state', { cause });
+  }
+};
+
+const receiveMutable = async (internals, entity, message, before, access) => {
+  if (!isMutableDelta(message.state)) {
+    throw codedError('EPROTOCOL', 'Invalid delta');
+  }
+  checkTime(latestTime(message.state));
+  const state = before?.state ?? emptyMutable();
+  const previous = mutableData(state);
+  const identity = {
+    id: message.id,
+    entity: entity.name,
+    scope: message.scope,
+  };
+  // Authorize the joined result and the state it replaces, not the fragment.
+  // The stored state needs nothing received: a grant that cannot write it
+  // is refused before the received parts are joined and viewed. A new id
+  // or a deleted record needs a rule that could grant what the join does,
+  // whatever its data: the join is structural, the view is not
+  if (previous !== null) access.assert('write', identity, previous);
+  const next = merge(state, message.state);
+  if (previous === null) {
+    const operation = isPresent(next) ? 'write' : 'delete';
+    if (!access.mayPermit(operation, identity)) throw accessDenied();
+  }
+  const data = viewReceived(next);
+  const isLive = data !== null;
+  // Without data a field rule has nothing to judge: mayPermit decided above
+  if (!isLive && previous !== null) access.assert('delete', identity, previous);
+  if (data !== null) {
+    validateData(entity, data, previous);
+    access.assert('write', identity, data);
+  }
+  const meta = publicMeta(message);
+  meta.deleted = !isLive;
+  await access.validate(meta, data, previous);
+  if (next === state && isCurrent(before, entity, message)) return false;
+
+  const plan = receivedPlan(entity, message, before, next, !isLive, access);
+  const delta = diff(state, next);
+  await internals.commit(plan, { kind: 'delta', delta }, previous, data);
+  return true;
+};
+
+const receiveImmutable = async (internals, entity, message, before, access) => {
+  const value = copyJson(message.state);
+  const meta = publicMeta(message);
+  access.assert('write', meta, value);
+  await access.validate(meta, value, before?.state ?? null);
+  if (before) {
+    if (canonical(before.state) !== canonical(value)) {
+      throw codedError('EIMMUTABLE', 'Immutable record differs');
+    }
+    if (isCurrent(before, entity, message)) return false;
+  }
+  validateData(entity, value, null);
+  const plan = receivedPlan(entity, message, before, value, false, access);
+  await internals.commit(
+    plan,
+    { kind: 'record' },
+    before?.state ?? null,
+    value,
+  );
+  return true;
+};
+
+const assertAuthority = (entity, message, before) => {
+  if (
+    !entity.authority ||
+    !before ||
+    message.revision === before.meta.revision
+  ) {
+    return;
+  }
+  const prior = before.meta.proof;
+  const offered = message.proof;
+  if (
+    !prior ||
+    offered.serial <= prior.serial ||
+    (offered.serial === prior.serial + 1 &&
+      offered.parent !== before.meta.revision)
+  ) {
+    throw accessDenied();
+  }
+};
+
+// A failure without a code comes from the content the peer sent
+const invalidBody = (cause) => {
+  if (cause.code !== undefined) throw cause;
+  throw codedError('EPROTOCOL', 'Invalid revision body', { cause });
+};
+
+const versionError = (message) => codedError('EPROTOCOL', message);
+
+const invalidVersions = () => versionError('Invalid version offer');
+
+const unknownLocalVersion = () =>
+  versionError('Version clock names an unknown local version');
+
+const sameHeads = (a, b) => canonical(a) === canonical(b);
+
+const sameDot = (a, b) =>
+  a !== null && b !== null && a[0] === b[0] && a[1] === b[1];
+
+const checkVersionEntry = async (entity, message, version, index) => {
+  const isEntry = hasExactKeys(version, VERSION_KEYS);
+  if (!isEntry || version.id !== message.heads[index]) {
+    throw invalidVersions();
+  }
+  const { id, schema, clock, state } = version;
+  if (schema !== entity.version) {
+    throw codedError('ESCHEMA', 'Unexpected revision schema');
+  }
+  if (!isVersionClock(clock)) throw versionError('Invalid version clock');
+  if (!isRevisionState(state)) throw invalidVersions();
+  const digest = await versionDigest(state);
+  const expected = await versionId(message, schema, clock, digest);
+  if (expected !== id) throw versionError('Version digest mismatch');
+  return { hash: id, seen: clock.seen, clock, state, schema };
+};
+
+// The offered head versions (N4 3.6 step 1): one per head, sorted, each
+// id recomputed from its clock and state, pairwise concurrent
+const checkVersions = async (entity, message) => {
+  if (jsonCost(message) > PAGE_BUDGET) {
+    throw codedError('ELIMIT', 'Version message exceeds page budget');
+  }
+  const { versions, heads } = message;
+  const isList = Array.isArray(versions) && validHeads(heads);
+  const count = isList ? versions.length : 0;
+  if (count < 1 || count > MAX_VERSIONS || count !== heads.length) {
+    throw invalidVersions();
+  }
+  const offered = [];
+  for (let i = 0; i < count; i++) {
+    offered.push(await checkVersionEntry(entity, message, versions[i], i));
+  }
+  const isDeleted = count === 1 && !offered[0].state.present;
+  if (isDeleted !== message.deleted) {
+    throw versionError('Revision deletion state mismatch');
+  }
+  for (let i = 0; i < count; i++) {
+    for (let j = i + 1; j < count; j++) {
+      const a = offered[i].clock;
+      const b = offered[j].clock;
+      if (clockBefore(a.seen, b.seen) || clockBefore(b.seen, a.seen)) {
+        throw versionError('Offered versions are not heads');
+      }
+      if (sameDot(a.dot, b.dot)) throw versionError('Version dot collision');
+    }
+  }
+  return offered;
+};
+
+const highestOwnCounter = (versions, replica) => {
+  let counter = 0;
+  for (const version of versions) {
+    counter = Math.max(counter, clockCounter(version.seen, replica));
+  }
+  return counter;
+};
+
+// Step 4: an offer may not claim dots of this replica it never issued. The
+// counter `issued` outlives eviction: up to it, an own version may come back
+// without a stored node or a covering head
+const checkOwnDots = async (offered, local, load, replica, issued) => {
+  const highest = Math.max(issued, highestOwnCounter(local, replica));
+  for (const version of offered) {
+    if (clockCounter(version.seen, replica) > highest) {
+      throw unknownLocalVersion();
+    }
+    const { dot } = version.clock;
+    const isOwn = dot?.[0] === replica;
+    if (!isOwn || dot[1] <= issued) continue;
+    const node = await load(version.hash);
+    if (node !== null) continue;
+    const isCovered = local.some((head) =>
+      clockSubset(version.seen, head.seen),
+    );
+    if (!isCovered) throw unknownLocalVersion();
+  }
+};
+
+// The heads are checked for every version, whatever the search budget left
+const checkHeadDots = (version, local) => {
+  const { dot } = version.clock;
+  const isReused = (head) => sameDot(head.dot, dot);
+  if (local.some(isReused)) throw versionError('Version dot collision');
+};
+
+const byDepthThenId = (a, b) =>
+  b.depth - a.depth || (a.hash < b.hash ? -1 : Number(a.hash > b.hash));
+
+// Step 7: the maximal stored versions causally before `version`, by a walk
+// from the local heads that stops at each one it finds. The walks of one
+// message share one budget of visits: a cut walk only means fewer links
+const localParents = async (version, heads, load, search) => {
+  const walk = new RevisionWalk(load);
+  await walk.pushAll(heads);
+  const found = [];
+  for (; walk.size > 0 && search.visits > 0; search.visits--) {
+    const { hash, depth } = walk.top;
+    const node = await load(hash);
+    if (!node) throw historyChanged();
+    const { dot, seen } = node.clock;
+    if (hash !== version.hash && sameDot(dot, version.clock.dot)) {
+      throw versionError('Version dot collision');
+    }
+    if (!clockBefore(seen, version.seen)) {
+      await walk.next();
+      continue;
+    }
+    walk.pop();
+    found.push({ hash, depth, seen });
+  }
+  const parents = maximalVersions(found).sort(byDepthThenId);
+  return parents.slice(0, VERSION_PARENTS).map((parent) => parent.hash);
+};
+
+// Each adopted state is authorized from its own content before it is stored
+const authorizeVersion = async (entity, message, version, access) => {
+  const { schema, state } = version;
+  const meta = publicMeta(message);
+  meta.schema = schema;
+  meta.deleted = !state.present;
+  const data = state.present ? state.value : null;
+  if (state.present) {
+    validateData(entity, data, null);
+    access.assert('write', meta, data);
+  } else {
+    access.assert('delete', meta);
+  }
+  await access.validate(meta, copyJson(data), null);
+};
+
+// Step 5 and 6: the result keeps the maximal local heads and new versions;
+// stale versions are dropped. Known means a local head or a version one has
+// seen, never a stored node: an import cut before its record write leaves
+// nodes no head reaches, and a retry writes them again with the same content.
+// The authority's heads are taken as offered, and only as a successor: every
+// local head is an authority version they must have seen
+const versionResult = (entity, message, local, offered) => {
+  if (entity.authority) {
+    const isCovered = (head) =>
+      offered.some((version) => clockSubset(head.seen, version.seen));
+    if (!local.every(isCovered)) throw accessDenied();
+  }
+  const isLocal = (version) => local.some((head) => head.hash === version.hash);
+  const unknown = offered.filter((version) => !isLocal(version));
+  const fresh = entity.authority
+    ? unknown
+    : unknown.filter(
+        (version) =>
+          !local.some((head) => clockBefore(version.seen, head.seen)),
+      );
+  const heads = entity.authority
+    ? message.heads.slice()
+    : maximalVersions(local.concat(fresh))
+        .map((version) => version.hash)
+        .sort();
+  if (heads.length > MAX_VERSIONS) {
+    throw codedError('ELIMIT', 'Version heads exceed their limit');
+  }
+  return { fresh, heads };
+};
+
+// A check that refuses a reconciled state leaves both heads (fail closed)
+const isRefusal = (error) =>
+  error?.code === 'ESCHEMA' || error?.code === 'EACCESS';
+
+// A merge the checks refuse is reported and leaves both heads
+const reportRefusal = (internals, entity, message, error) => {
+  if (!isRefusal(error)) throw error;
+  const record = { id: message.id, entity: entity.name };
+  internals.emit('error', mergeRefusal(record, error));
+};
+
+// Origins of competing heads after an import: the earlier local heads
+// against the offered ones
+const importOrigins = (heads, previous) => {
+  const origins = {};
+  for (const head of heads) {
+    origins[head] = previous.includes(head) ? 'local' : 'remote';
+  }
+  return origins;
+};
+
+// Two unsigned competing heads reconcile under the entity's unattended
+// policy: identical states and strict three-way merges by the base rule
+// (step 8), a custom resolver only where no lock is held
+const reconcileHeads = async (internals, entity, message, heads, options) => {
+  const { id, scope } = message;
+  const record = { id, entity: entity.name, scope, heads };
+  const decision = await internals.reconcile(entity, record, options.load);
+  if (!decision) return null;
+  const merged = await internals.reconciledNode(
+    message,
+    entity,
+    decision,
+    options,
+  );
+  return { ...merged, state: decision.state };
+};
+
+// Imports the head versions of a versioned snapshot record (N4 3.6). Only
+// states and clocks arrive; stored versions get this replica's own parents
+const receiveVersions = async (
+  internals,
+  entity,
+  message,
+  before,
+  access,
+  options,
+) => {
+  const offered = await checkVersions(entity, message);
+  const meta = publicMeta(message);
+  if (!access.allowHistory(meta)) throw accessDenied();
+  access.assert('write', meta);
+  const isDeleting = offered.some((version) => !version.state.present);
+  if (isDeleting) access.assert('delete', meta);
+  const { id } = message;
+  const read = (hash) => internals.records.readNode(id, hash, message);
+  const stored = memoLoad(read);
+  const previous = before?.meta.heads ?? [];
+  const local = [];
+  for (const hash of previous) {
+    const node = await stored(hash);
+    if (!node) throw codedError('ECORRUPT', 'Missing version head');
+    const { dot, seen } = node.clock;
+    local.push({ hash, dot, seen });
+  }
+  const replica = internals.replica();
+  const issued = await internals.records.counter(id, replica);
+  await checkOwnDots(offered, local, stored, replica, issued);
+  const result = versionResult(entity, message, local, offered);
+  let { heads } = result;
+  const isOffered = sameHeads(heads, message.heads);
+  if (message.proof && !entity.authority && !isOffered) {
+    if (sameHeads(heads, previous)) return false;
+    throw codedError('EACCESS', 'Signed versions are concurrent');
+  }
+  const pending = new Map();
+  const load = (hash) => pending.get(hash) ?? stored(hash);
+  const states = new Map();
+  const search = { visits: VERSION_SEARCH };
+  for (const version of result.fresh) {
+    checkHeadDots(version, local);
+    await authorizeVersion(entity, message, version, access);
+    const parents = await localParents(version, previous, stored, search);
+    const { state, schema, clock } = version;
+    const created = await createRevision(
+      message,
+      state,
+      parents,
+      schema,
+      load,
+      revisionConfig(entity),
+      clock,
+    );
+    if (created.hash !== version.hash) {
+      throw versionError('Version digest mismatch');
+    }
+    pending.set(created.hash, created.node);
+    states.set(created.hash, state);
+  }
+  const origins = importOrigins(heads, previous);
+  const isReconciled =
+    heads.length === 2 && !message.proof && !entity.authority;
+  const merged = isReconciled
+    ? await reconcileHeads(internals, entity, message, heads, { load, issued })
+    : null;
+  const isCurrent = merged?.node.schema === entity.version;
+  if (isCurrent && !heads.includes(merged.hash)) {
+    const version = { schema: merged.node.schema, state: merged.state };
+    try {
+      await authorizeVersion(entity, message, version, access);
+      pending.set(merged.hash, merged.node);
+      states.set(merged.hash, merged.state);
+      heads = [merged.hash];
+    } catch (error) {
+      reportRefusal(internals, entity, message, error);
+    }
+  }
+  const addsProof = Boolean(message.proof) && !before?.meta.proof;
+  if (sameHeads(heads, previous) && !addsProof) return false;
+  const stateOf = (hash) => states.get(hash) ?? reconstruct(hash, load);
+  const current = heads.length === 1 ? await stateOf(heads[0]) : null;
+  const prior =
+    previous.length === 1 ? await reconstruct(previous[0], stored) : null;
+  const plan = receivedPlan(entity, message, before, null, false, access);
+  plan.heads = heads;
+  plan.deleted = current?.present === false;
+  plan.nodes = Array.from(pending);
+  plan.origins = origins;
+  plan.stale = options.recovery === true;
+  const data = current?.present ? current.value : null;
+  const entry = { kind: 'revision', heads };
+  await internals.commit(plan, entry, prior?.value ?? null, data);
+  return true;
+};
+
+// Receives an offered history as the exporter walks it: deepest first and
+// each node once. Only the frontier of requested parents, a window of known
+// local revisions and the last received node stay in memory. Received
+// bodies are staged under a fresh id: this import alone reads them, and
+// only its commit moves those it validated into `revisions/`
+class RevisionImport {
+  constructor(internal, context) {
+    Object.assign(this, context);
+    this.internal = internal;
+    const { id } = this.message;
+    const { records } = internal;
+    this.previous = this.before?.meta.heads ?? [];
+    this.stage = createUuid();
+    this.staged = new Set();
+    this.published = false;
+    // Inside a storage lock, and through the read lock otherwise
+    this.loadNode = (hash) =>
+      this.staged.has(hash)
+        ? records.readStagedNode(this.stage, id, hash, this.message)
+        : records.readNode(id, hash, this.message);
+    this.read = (hash) =>
+      internal.observe(() => {
+        this.signal.throwIfAborted();
+        return this.load(hash);
+      });
+    this.floor = 0;
+    this.released = false;
+    this.reset();
+  }
+
+  // A transfer from the start, against the current heads and cuts
+  reset() {
+    const { heads } = this.message;
+    this.load = memoLoad(this.loadNode);
+    this.local = new RevisionWalk(this.load, this.oldCuts);
+    this.known = new Map();
+    this.frontier = new Map(heads.map((hash) => [hash, Infinity]));
+    this.last = null;
+    this.cuts = new Set();
+    this.received = false;
+  }
+
+  // The record changed under the import (`staleImport`), read again in the
+  // read lock. A commit only adds nodes, so the transfer goes on where it
+  // was against the new heads. Removals or new cuts may have taken local
+  // nodes the exporter was told not to send: the transfer starts over, and
+  // bodies staged so far are read from staging rather than staged again.
+  // Validation runs from scratch in apply() either way. Returns whether the
+  // transfer goes on
+  rebase() {
+    const { internal, message } = this;
+    const { records } = internal;
+    return internal.observe(async () => {
+      this.signal.throwIfAborted();
+      const { id } = message;
+      const before = await records.read(id);
+      const entity = checkIncoming(this.storage, message, before);
+      assertAuthority(entity, message, before);
+      const cuts = new Set(await records.boundaries(id));
+      const removals = records.removals(id);
+      const isIntact =
+        removals === this.removals &&
+        canonical([...cuts]) === canonical([...this.oldCuts]);
+      this.before = before;
+      this.entity = entity;
+      this.previous = before?.meta.heads ?? [];
+      if (isIntact) return true;
+      this.oldCuts = cuts;
+      this.removals = removals;
+      this.reset();
+      await this.start();
+      return false;
+    });
+  }
+
+  get done() {
+    return this.frontier.size === 0;
+  }
+
+  // Outside every lock and through fenced files: a replaced owner or closed
+  // files leave the staging to the sweep of the next open
+  async release() {
+    if (this.released) return;
+    this.released = true;
+    const { records } = this.internal;
+    records.unwatch(this.message.id);
+    if (this.staged.size === 0) return;
+    try {
+      await records.dropStaged(this.stage, this.published);
+    } catch (error) {
+      if (!isFilesGone(error)) this.internal.emit('error', error);
+    }
+  }
+
+  // A node the import reads may be gone because a compaction removed it
+  // after the transfer: a change of the record for rebase(), not a fault
+  // of the peer
+  changed(error) {
+    const { records } = this.internal;
+    const isRemoved = records.removals(this.message.id) !== this.removals;
+    return isRemoved ? staleImport : error;
+  }
+
+  guard(lock, operation) {
+    return lock(async () => {
+      this.signal.throwIfAborted();
+      const { id } = this.message;
+      const { records } = this.internal;
+      const row = await records.read(id);
+      const cuts = await records.boundaries(id);
+      if (
+        this.before?.meta.checksum !== row?.meta.checksum ||
+        canonical([...this.oldCuts]) !== canonical(cuts) ||
+        records.removals(id) !== this.removals
+      ) {
+        throw staleImport;
+      }
+      return operation();
+    });
+  }
+
+  // The first request names only the local heads, above their depth
+  async start() {
+    for (const hash of this.previous) {
+      const entry = await this.local.push(hash);
+      if (entry) this.know(hash, entry.depth);
+    }
+    this.floor = this.local.top?.depth ?? 0;
+  }
+
+  // A known revision is not transferred, and must be below its children
+  know(hash, depth) {
+    this.known.set(hash, depth);
+    const child = this.frontier.get(hash);
+    if (child === undefined) return;
+    if (child <= depth) throw invalidOrder();
+    this.frontier.delete(hash);
+  }
+
+  // The exporter is at `depth`: list local revisions from there down by a
+  // page of depth levels, and forget those it has passed
+  async advance(depth) {
+    const { known, local } = this;
+    for (const [hash, at] of known) if (at > depth) known.delete(hash);
+    let added = 0;
+    while (local.size > 0 && !this.done) {
+      const { depth: at } = local.top;
+      const isEnough = at < depth - NODE_PAGE || added >= KNOWN_WINDOW;
+      if (at < depth && isEnough) break;
+      const { hash } = await local.next();
+      if (at <= depth) {
+        this.know(hash, at);
+        added++;
+      }
+    }
+    this.floor = local.size > 0 ? local.top.depth + 1 : 0;
+  }
+
+  // A transfer interrupted by its call's failure starts over in the next
+  // call: its staging went with it
+  request() {
+    return { known: [...this.known.keys()].sort(), floor: this.floor };
+  }
+
+  async receive(nodes, depth, more) {
+    if (
+      !Array.isArray(nodes) ||
+      nodes.length > NODE_PAGE ||
+      jsonCost(nodes) > PAGE_BUDGET
+    ) {
+      throw codedError('ELIMIT', 'Invalid revision page');
+    }
+    if (more ? !isNatural(depth) : depth !== null) throw invalidOrder();
+    const { id } = this.message;
+    const { records } = this.internal;
+    await this.guard(this.internal.write, async () => {
+      for (const item of nodes) {
+        this.signal.throwIfAborted();
+        const { hash, node: body, cut } = item ?? {};
+        const child = this.frontier.get(hash);
+        if (child === undefined) {
+          throw codedError('EPROTOCOL', 'Unrequested revision body');
+        }
+        if (!body) throw codedError('EPROTOCOL', 'Missing revision body');
+        const text = await records
+          .sealNode(id, hash, body, this.message)
+          .catch(invalidBody);
+        const node = body;
+        if (cut !== null && (!isKeyframe(node) || cut !== node.parents[0])) {
+          throw codedError('EPROTOCOL', 'Invalid revision body or boundary');
+        }
+        const position = { depth: node.depth, hash };
+        if (
+          node.depth >= child ||
+          (this.last && compareDepth(position, this.last) >= 0)
+        ) {
+          throw invalidOrder();
+        }
+        if (!this.staged.has(hash)) {
+          await records.stageNode(this.stage, hash, text);
+          this.staged.add(hash);
+        }
+        this.load.remember(hash, node);
+        this.frontier.delete(hash);
+        this.last = position;
+        this.received = true;
+        if (cut !== null) this.cuts.add(cut);
+        for (const parent of node.parents) {
+          if (parent === cut) continue;
+          const at = this.known.get(parent);
+          if (at !== undefined) {
+            if (at >= node.depth) throw invalidOrder();
+            continue;
+          }
+          const below = this.frontier.get(parent) ?? Infinity;
+          this.frontier.set(parent, Math.min(below, node.depth));
+        }
+        if (this.frontier.size > REVISION_FRONTIER) {
+          throw codedError('ELIMIT', 'Revision frontier exceeds its limit');
+        }
+      }
+      if (!more) {
+        if (!this.done) {
+          throw codedError(
+            'EPROTOCOL',
+            'Incomplete advertised revision ancestry',
+          );
+        }
+      } else if (this.last && depth > this.last.depth) {
+        throw invalidOrder();
+      } else if (depth < this.floor) {
+        await this.advance(depth);
+      } else if (nodes.length === 0) {
+        throw codedError('EPROTOCOL', 'Revision continuation made no progress');
+      }
+    });
+  }
+
+  async validate(state, schema) {
+    this.signal.throwIfAborted();
+    const { message, entity, access, internal } = this;
+    const meta = publicMeta(message);
+    meta.schema = schema;
+    meta.deleted = !state.present;
+    const data = state.present ? state.value : null;
+    if (!state.present) {
+      access.assert('delete', meta);
+    } else if (schema === entity.version) {
+      validateData(entity, data);
+      await internal.validateData(entity, data, null);
+    }
+    await access.validate(meta, copyJson(data), null);
+    this.signal.throwIfAborted();
+  }
+
+  // Two unsigned competing heads reconcile under the entity's policy, outside
+  // every lock: reads take the read lock one by one, and the commit checks
+  // the record again. A state the checks refuse leaves both heads
+  async reconcile(heads) {
+    const { internal, entity, message } = this;
+    const options = { load: this.read };
+    const merged = await reconcileHeads(
+      internal,
+      entity,
+      message,
+      heads,
+      options,
+    ).catch((error) => {
+      throw error?.code === 'ECONFLICT' ? this.changed(error) : error;
+    });
+    if (!merged || heads.includes(merged.hash)) return null;
+    try {
+      await this.validate(merged.state, entity.version);
+    } catch (error) {
+      reportRefusal(internal, entity, message, error);
+      return null;
+    }
+    this.load.remember(merged.hash, merged.node);
+    return merged;
+  }
+
+  async publish() {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        return await this.apply();
+      } catch (error) {
+        if (error !== staleValidation) throw error;
+      }
+    }
+    throw codedError(
+      'ECONFLICT',
+      'Permissions changed throughout revision validation',
+    );
+  }
+
+  async apply() {
+    const { internal, message, before, entity } = this;
+    const { heads: advertised } = message;
+    const addsProof = message.proof && !before?.meta.proof;
+    if (!this.received && !addsProof) {
+      await this.guard(internal.observe, () => {});
+      return false;
+    }
+    const external =
+      this.access.hasValidator !== false || internal.hasValidator;
+    // A grant's validator may read other records, so it keeps the
+    // store-wide fence; a schema validator sees this record alone, watched
+    // since the import began
+    const isGranted = this.access.hasValidator !== false;
+    const position = isGranted
+      ? async () => canonical([internal.sequence(), internal.history()])
+      : () => internal.records.position(message.id);
+    const validation = external
+      ? await this.guard(internal.observe, position)
+      : null;
+    const checkValidation = async () => {
+      if (validation === null) return;
+      const current = await position();
+      if (current !== validation) throw staleValidation;
+    };
+    // One walk from the advertised and the local heads: it ends once every
+    // queued revision is local, so it covers the new nodes and their bases
+    const offered = new Set(advertised);
+    const headsToKeep = new Set([...advertised, ...this.previous]);
+    const cuts = new Set([...this.oldCuts, ...this.cuts]);
+    const walk = new RevisionWalk(this.read, cuts);
+    if ((await walk.pushAll(advertised, ADVERTISED)).length > 0) {
+      throw this.changed(codedError('EPROTOCOL', 'Missing advertised head'));
+    }
+    await walk.pushAll(this.previous, LOCAL);
+    const step = async () => {
+      if (walk.count(ADVERTISED) === 0) return null;
+      const { hash, flags, node, missing } = await walk.next();
+      if (missing.length > 0) {
+        throw this.changed(codedError('EPROTOCOL', 'Missing revision base'));
+      }
+      for (const parent of node.parents) {
+        // Offered heads must not descend from one another
+        if (flags & ADVERTISED && offered.has(parent)) {
+          throw codedError(
+            'EPROTOCOL',
+            'Incomplete advertised revision ancestry',
+          );
+        }
+        headsToKeep.delete(parent);
+      }
+      return { hash, flags };
+    };
+    // A chain the peer sent without a keyframe within the replay limits is
+    // its fault; a base gone from under the replay is a change
+    const replay = replayStates(this.read);
+    const rebuild = async (hash) => {
+      try {
+        return await replay(hash);
+      } catch (error) {
+        if (error instanceof RangeError) {
+          const reason = 'Revision replay limit exceeded';
+          throw codedError('EPROTOCOL', reason, { cause: error });
+        }
+        if (error?.code === 'ECONFLICT') throw this.changed(error);
+        return invalidBody(error);
+      }
+    };
+    let current = null;
+    let currentHash = null;
+    // Only staged nodes whose rebuilt states were checked are published
+    const checked = [];
+    for await (const { hash, flags } of reverseWalk(walk, step)) {
+      if (flags !== ADVERTISED) continue;
+      if (this.staged.has(hash)) checked.push(hash);
+      const { schema } = await this.read(hash);
+      if (
+        schema < 1 ||
+        schema > entity.version ||
+        (offered.has(hash) && schema !== entity.version)
+      ) {
+        throw codedError('ESCHEMA', 'Unexpected revision schema');
+      }
+      const rebuilt = await rebuild(hash);
+      await this.validate(rebuilt.state, schema);
+      if (advertised.length === 1 && hash === advertised[0]) {
+        current = rebuilt.state;
+        currentHash = hash;
+      }
+    }
+    if (advertised.length === 1 && !current) {
+      current = (await rebuild(advertised[0])).state;
+      currentHash = advertised[0];
+    }
+    const deleted = current?.present === false;
+    if (deleted !== message.deleted) {
+      throw codedError('EPROTOCOL', 'Revision deletion state mismatch');
+    }
+    let heads = [...headsToKeep].sort();
+    if (sameHeads(heads, this.previous) && !addsProof) {
+      await this.guard(internal.observe, checkValidation);
+      return false;
+    }
+    const additions = [];
+    const origins = importOrigins(heads, this.previous);
+    if (heads.length === 2 && !message.proof && !entity.authority) {
+      const merged = await this.reconcile(heads);
+      if (merged) {
+        additions.push([merged.hash, merged.node]);
+        heads = nextHeads(heads, merged.hash, merged.node);
+        current = merged.state;
+        currentHash = merged.hash;
+      }
+    }
+    if (heads.length === 1 && heads[0] !== currentHash) {
+      current = (await rebuild(heads[0])).state;
+    }
+    const plan = receivedPlan(entity, message, before, null, false, {
+      ...this.access,
+      signal: this.signal,
+    });
+    plan.heads = heads;
+    plan.deleted = heads.length === 1 && current?.present === false;
+    plan.nodes = additions;
+    plan.origins = origins;
+    plan.stale = this.recovery === true;
+    plan.staged = { stage: this.stage, hashes: checked };
+    plan.retainLater = true;
+    if (this.cuts.size) plan.boundaries = [...cuts].sort();
+    const entry = { kind: 'revision', heads };
+    const value = current?.value ?? null;
+    const data = heads.length === 1 ? value : null;
+    await this.guard(internal.write, async () => {
+      await checkValidation();
+      await internal.commit(plan, entry, null, data);
+      this.published = true;
+    });
+    await internal.retainLater(message.id);
+    return true;
+  }
+}
+
+const beginRevisionImport = async (
+  storage,
+  message,
+  access,
+  signal,
+  options = {},
+) => {
+  const internal = storage[SYNC_STORAGE];
+  // Revision graphs travel only for history collections
+  if (storage.entity(message.entity).sync !== 'history') throw accessDenied();
+  if (!validHeads(message.heads) || message.heads.length === 0) {
+    throw codedError('EPROTOCOL', 'Invalid revision offer');
+  }
+  const revision = await logicalRevision(message);
+  if (revision !== message.revision) {
+    throw codedError('EPROTOCOL', 'Revision offer digest mismatch');
+  }
+  // The offer is authorized before any body is staged, and a deleted head
+  // can publish only with the delete right. Bodies are authorized by their
+  // rebuilt states at publication
+  const meta = publicMeta(message);
+  if (!access.allowHistory(meta)) throw accessDenied();
+  access.assert('write', meta);
+  if (meta.deleted) access.assert('delete', meta);
+  await internal.verifyProof(message);
+  return internal.observe(async () => {
+    signal.throwIfAborted();
+    const { id } = message;
+    const before = await internal.records.read(id);
+    const entity = checkIncoming(storage, message, before);
+    assertAuthority(entity, message, before);
+    const oldCuts = new Set(await internal.records.boundaries(id));
+    // Staged bodies and the stored ones the request names are reachable
+    // from no head until publication, so a compaction meanwhile may remove
+    // them: the import watches its record and then starts again
+    const removals = internal.records.watch(id);
+    const transfer = new RevisionImport(internal, {
+      storage,
+      before,
+      entity,
+      oldCuts,
+      removals,
+      message,
+      access,
+      signal,
+      recovery: options.recovery === true,
+    });
+    try {
+      await transfer.start();
+    } catch (error) {
+      await transfer.release();
+      throw error;
+    }
+    return transfer;
+  });
+};
+
+// A change of the record during the call goes through `rebase`: a page
+// the change refused is received again, and a transfer that starts over
+// asks from the top. The staging lives as long as the call
+const transferRevisions = async (transfer, message, options) => {
+  const { revisionNodes } = options;
+  let cursor = null;
+  let page = null;
+  let isPending = false;
+  for (let stale = 0; ;) {
+    try {
+      while (!transfer.done) {
+        if (!revisionNodes) {
+          throw codedError('EPROTOCOL', 'Revision resolver is required');
+        }
+        if (!isPending) {
+          const request = await transfer.request();
+          page = await revisionNodes(message, cursor, request);
+          isPending = true;
+        }
+        const next = page?.cursor;
+        await transfer.receive(page?.nodes, page?.depth, next !== null);
+        isPending = false;
+        cursor = next;
+        if (
+          !transfer.done &&
+          (typeof cursor !== 'string' || cursor.length > MAX_REVISION_CURSOR)
+        ) {
+          throw codedError('EPROTOCOL', 'Missing revision continuation');
+        }
+      }
+      return await transfer.publish();
+    } catch (error) {
+      if (error !== staleImport) throw error;
+      if (++stale === STALE_ATTEMPTS) throw changedThroughout();
+      const goesOn = await transfer.rebase();
+      if (!goesOn) {
+        cursor = null;
+        isPending = false;
+      }
+    }
+  }
+};
+
+const importRevisions = async (storage, message, access, signal, options) => {
+  const transfer = await beginRevisionImport(
+    storage,
+    message,
+    access,
+    signal,
+    options,
+  );
+  try {
+    return await transferRevisions(transfer, message, options);
+  } finally {
+    await transfer.release();
+  }
+};
+
+const receiveWith = async (
+  storage,
+  internals,
+  message,
+  access,
+  signal,
+  options = {},
+) => {
+  signal?.throwIfAborted();
+  const before = await internals.records.read(message.id);
+  const entity = checkIncoming(storage, message, before);
+  assertAuthority(entity, message, before);
+  const hasState = message.kind === 'state' || message.kind === 'immutable';
+  if (hasState && !isJson(message.state)) {
+    throw codedError('EPROTOCOL', 'Invalid record state');
+  }
+  const revision =
+    message.kind === 'delta'
+      ? message.revision
+      : await logicalRevision(message, message.state);
+  if (revision !== message.revision) {
+    throw codedError('EPROTOCOL', 'Record revision mismatch');
+  }
+  signal?.throwIfAborted();
+  const grant = { ...access, signal: combinedSignal(access.signal, signal) };
+  if (message.kind === 'state' || message.kind === 'delta') {
+    return receiveMutable(internals, entity, message, before, grant);
+  }
+  if (message.kind === 'immutable') {
+    return receiveImmutable(internals, entity, message, before, grant);
+  }
+  if (message.kind === 'versions') {
+    return receiveVersions(internals, entity, message, before, grant, options);
+  }
+  throw codedError('EPROTOCOL', 'Unknown record message');
+};
+
+// Application validators run outside the record owner. Immutable-node staging
+// and final publication each fence the authorized snapshot under that owner.
+const prepareImport = async (storage, message, access, signal, options) => {
+  const internals = storage[SYNC_STORAGE];
+  // A custom resolver is application code too: it never runs in the lock
+  const external =
+    access.hasValidator !== false ||
+    internals.hasValidator ||
+    internals.hasResolver(message.entity);
+  const isFenced = external || Boolean(message.proof);
+  // A grant's validator may read other records and its decision is
+  // serialized against every write, so it keeps the store-wide fence.
+  // Compaction removes nodes without a new generation; only versioned
+  // imports read nodes, so other records are not fenced by retention
+  const isVersioned = message.strategy === 'versioned';
+  const storePosition = () =>
+    canonical(
+      isVersioned
+        ? [internals.sequence(), internals.history()]
+        : [internals.sequence()],
+    );
+  // Schema validators, resolvers and proofs see this record alone: its
+  // commits, removals of its nodes and evictions fence them
+  const isLocal = isFenced && access.hasValidator === false;
+  const position = isLocal
+    ? () => internals.records.position(message.id)
+    : async () => storePosition();
+  if (isLocal) internals.records.watch(message.id);
+  try {
+    const fence = isFenced ? await internals.observe(position) : null;
+    await internals.verifyProof(message);
+    if (!external) {
+      return await internals.write(async () => {
+        const current = fence === null ? null : await position();
+        if (current !== fence) throw staleImport;
+        return receiveWith(
+          storage,
+          internals,
+          message,
+          access,
+          signal,
+          options,
+        );
+      });
+    }
+    const guard = (lock, operation) =>
+      lock(async () => {
+        signal?.throwIfAborted();
+        access.signal.throwIfAborted();
+        const current = await position();
+        if (current !== fence) throw staleImport;
+        return operation();
+      });
+    const { records: files } = internals;
+    const records = {
+      read: (...args) => guard(internals.observe, () => files.read(...args)),
+      readNode: (...args) =>
+        guard(internals.observe, () => files.readNode(...args)),
+      counter: (...args) =>
+        guard(internals.observe, () => files.counter(...args)),
+    };
+    const prepared = {
+      ...internals,
+      records,
+      commit: (...args) =>
+        guard(internals.write, () => internals.commit(...args)),
+    };
+    const validationAccess = {
+      ...access,
+      async validate(meta, data, previous) {
+        const header = publicMeta(message);
+        header.deleted = meta.deleted;
+        header.schema = meta.schema ?? message.schema;
+        if (data !== null) {
+          await internals.validateData(
+            storage.entity(header.entity),
+            data,
+            previous,
+          );
+        }
+        return access.validate(
+          copyJson(header),
+          copyJson(data ?? null),
+          copyJson(previous ?? null),
+        );
+      },
+    };
+    const changed = await receiveWith(
+      storage,
+      prepared,
+      message,
+      validationAccess,
+      signal,
+      options,
+    );
+    if (!changed) await guard(internals.observe, () => {});
+    return changed;
+  } finally {
+    if (isLocal) internals.records.unwatch(message.id);
+  }
+};
+
+const receiveRecord = async (storage, message, access, signal, options) => {
+  checkIncoming(storage, message, null);
+  for (let attempt = 0; attempt < STALE_ATTEMPTS; attempt++) {
+    signal?.throwIfAborted();
+    access.signal.throwIfAborted();
+    try {
+      return message.kind === 'revisions'
+        ? await importRevisions(storage, message, access, signal, options)
+        : await prepareImport(storage, message, access, signal, options);
+    } catch (error) {
+      if (error !== staleImport) throw error;
+    }
+  }
+  throw changedThroughout();
+};
+
+const importPage = async (storage, records, options) => {
+  const { access } = options;
+  if (!access) throw accessDenied();
+  const selects = selectionMatcher(checkSelection(options.selection));
+  const signal = combinedSignal(access.signal, options.signal);
+  if (!Array.isArray(records) || records.length > PAGE_LIMIT) {
+    throw codedError('ELIMIT', 'Invalid record page');
+  }
+  for (const record of records) {
+    signal.throwIfAborted();
+    try {
+      if (!selects(record)) throw accessDenied();
+      await receiveRecord(storage, record, access, signal, options);
+    } catch (error) {
+      // A revoked grant or a closing store denies every record: it stops
+      signal.throwIfAborted();
+      if (!options.refuse || !REFUSALS.includes(error?.code)) throw error;
+      await options.refuse(record, error);
+    }
+  }
+  return true;
+};
+
+// A plain journal cursor of the current epoch is an ack: a session presents
+// it only after the page it ended has been imported (D11.3). Sealed scan
+// cursors, foreign epochs and positions past the journal are ignored, as
+// are anonymous grants; a lost ack only means less compaction
+const acknowledgeCursor = async (storage, access, cursor, selection) => {
+  const { replica } = access;
+  if (replica === null || !isPlainObject(cursor)) return;
+  const { epoch, seq } = cursor;
+  if (!isUuid(epoch) || !isNatural(seq)) return;
+  const internal = storage[SYNC_STORAGE];
+  const current = await internal.observe(() => internal.journal.cursor());
+  if (epoch !== current.epoch || seq > current.seq) return;
+  const key = await clientKey(replica, checkSelection(selection));
+  try {
+    await internal.progress.ack(key, 'client', replica, seq);
+  } catch (error) {
+    internal.emit('error', error);
+  }
+};
+
+// A pushed import goes on through changes of its record while it lives;
+// one that must start over cannot, as the pushing side walks on
+const rebased = async (entry, operation) => {
+  for (;;) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (error !== staleImport) throw error;
+      if (++entry.stale === STALE_ATTEMPTS) throw error;
+      const goesOn = await entry.transfer.rebase();
+      if (!goesOn) throw error;
+    }
+  }
+};
+
+const pushImports = (storage) => {
+  const pending = new Map();
+  const releasing = new Set();
+  // An entry leaves at once; its staging is removed after, and an exchange
+  // in flight releases its own import when it ends. Releases never reject
+  const drop = (entry) => {
+    entry.signal.removeEventListener('abort', entry.abort);
+    if (pending.get(entry.owner) === entry) pending.delete(entry.owner);
+    const released = entry.transfer?.release() ?? Promise.resolve();
+    releasing.add(released);
+    return released.then(() => releasing.delete(released));
+  };
+  const dropIdle = (entry) => (entry.busy ? null : drop(entry));
+  return {
+    clear: () =>
+      Promise.all([...[...pending.values()].map(dropIdle), ...releasing]),
+    async exchange(message, access) {
+      const owner = access.token;
+      let entry = pending.get(owner);
+      let released;
+      if (entry?.busy) throw codedError('ECONFLICT', 'Revision import is busy');
+      if (message?.offer) {
+        if (!entry && pending.size >= 8) {
+          throw codedError('ELIMIT', 'Pending revision import limit');
+        }
+        released = entry ? drop(entry) : undefined;
+        const { signal } = access;
+        const id = createUuid();
+        const abort = () => dropIdle(entry);
+        entry = { id, signal, abort, owner, busy: false, transfer: null };
+        entry.stale = 0;
+        signal.addEventListener('abort', abort, { once: true });
+        pending.set(owner, entry);
+      } else if (!entry || entry.id !== message?.id) {
+        throw accessDenied();
+      }
+      entry.busy = true;
+      const { id } = entry;
+      try {
+        await released;
+        if (message.offer) {
+          checkIncoming(storage, message.offer, null);
+          if (message.offer.kind !== 'revisions') {
+            throw codedError('EPROTOCOL', 'Invalid revision offer');
+          }
+          entry.transfer = await beginRevisionImport(
+            storage,
+            message.offer,
+            access,
+            entry.signal,
+          );
+        } else {
+          const { nodes, depth } = message;
+          const more = message.more === true;
+          const { transfer } = entry;
+          await rebased(entry, () => transfer.receive(nodes, depth, more));
+        }
+        if (!entry.transfer.done) {
+          const request = await entry.transfer.request();
+          return { id, more: true, ...request };
+        }
+        await rebased(entry, () => entry.transfer.publish());
+        await drop(entry);
+        return { id, more: false };
+      } catch (error) {
+        await drop(entry);
+        if (error === staleImport) {
+          throw codedError(
+            'ECONFLICT',
+            'Storage changed during revision import',
+          );
+        }
+        // The pusher lists a refused record and goes on; a revoked grant
+        // or a closing store denies every record, so it still stops
+        const isRefusal = REFUSALS.includes(error?.code);
+        if (!isRefusal || entry.signal.aborted) throw error;
+        return { id, more: false, refused: error.code };
+      } finally {
+        entry.busy = false;
+        if (entry.signal.aborted) await drop(entry);
+      }
+    },
+  };
+};
+
+// sync-routes.js
+
+// Remote callers see this text instead of the library message and its ids
+const REMOTE_MESSAGE = {
+  EACCESS: 'Access denied',
+  ECONTRACT: 'Contract request did not complete',
+  EPROTOCOL: 'Invalid request',
+  ECIPHER: 'Invalid cipher text',
+  ESCHEMA: 'Schema violation',
+  ECONFLICT: 'Conflict',
+  EIMMUTABLE: 'Conflict',
+  EUNIQUE: 'Unique constraint violation',
+  ECLOCK: 'Record time is ahead of the clock',
+  ESCOPE: 'Scope conflict',
+  EENTITY: 'Entity conflict',
+  ELIMIT: 'Limit exceeded',
+  ENOTFOUND: 'Not found',
+  EBUSY: 'Resource is busy',
+  ELOCKED: 'Storage is locked',
+  EUNTRUSTED: 'Not trusted',
+  EDETACHED: 'Storage service is closing',
+};
+// Routes of one storage service. An application lists the ones it exposes
+const BINARY_ROUTES = [
+  'release',
+  'manifest',
+  'prepare',
+  'readRanges',
+  'writeRanges',
+  'finish',
+];
+const RECORD_ROUTES = [
+  'boundary',
+  'confirmed',
+  'exportPage',
+  'revisionNodes',
+  'importPage',
+  'editing',
+];
+const CONTRACT_ROUTES = ['invokeContract', 'contractEvidence'];
+
+const MAX_TIMER = 2 ** 31 - 1;
+// Stale wake checks one client keeps for its filter, oldest dropped first
+const MAX_PENDING_WAKES = 1024;
+
+// A refused pushed record is named in the answer by its public message
+const publicRefusal = (code) => ({ code, message: REMOTE_MESSAGE[code] });
+
+// Resolves when every task has settled or the time has passed
+const settleWithin = async (tasks, ms) => {
+  let timer = null;
+  const expired = new Promise(
+    (resolve) => void (timer = setTimeout(resolve, Math.min(ms, MAX_TIMER))),
+  );
+  try {
+    await Promise.race([Promise.allSettled([...tasks]), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+// Routes never wait for unlock: a locked namespace answers ELOCKED at once
+const routeEntry = (signal) => ({ wait: false, signal });
+
+// A grant that requires an upload of its own transfers into its own drafts
+// and never learns whether the binary was there before
+const uploadEntry = (signal, access) => ({
+  ...routeEntry(signal),
+  uploads: access.uploads,
+});
+
+const streamsOf = (context) => {
+  const hasStreams = typeof context.getStream === 'function';
+  return hasStreams ? context : context.client;
+};
+
+// A grant's view of edit registrations (N5 3.5): its attested replica,
+// `write` to register, `read` to see other registrations. Rules that need
+// values and read filters are checked against the current record without
+// waiting for keys; any failure but a locked key denies (fail closed)
+const editingPeer = (storage, access) => {
+  const internal = storage[SYNC_STORAGE];
+  const metaOf = (id) => internal.observe(() => internal.records.meta(id));
+  const recordOf = async (resource) => {
+    const meta = await metaOf(resource.id);
+    const isSame =
+      meta?.entity === resource.entity && meta.scope === resource.scope;
+    return isSame ? meta : null;
+  };
+  const withData = async (resource, check) => {
+    try {
+      const meta = await recordOf(resource);
+      if (!meta || meta.deleted) return false;
+      const snapshot = await internal.immediate.readRecord(resource.id);
+      if (snapshot?.revision !== meta.revision) return false;
+      const allowed = await check(copyJson(meta), snapshot.data);
+      return allowed === true;
+    } catch (error) {
+      if (error?.code === 'ELOCKED') throw error;
+      return false;
+    }
+  };
+  const describe = async (resource) => {
+    const entity = internal.entities.get(resource.entity);
+    if (!entity) return null;
+    const meta = await metaOf(resource.id);
+    const isOther =
+      meta &&
+      (meta.entity !== resource.entity || meta.scope !== resource.scope);
+    if (isOther) return null;
+    const local = entity.sync === 'local' || meta?.sync === 'local';
+    return { strategy: meta?.strategy ?? entity.strategy, local };
+  };
+  // Only what `exportPage` gives this grant, at the record's current
+  // policy: never a local entity or a record made local, and versioned
+  // records only to grants that receive their history
+  const canRead = async (resource) => {
+    const meta = await recordOf(resource);
+    if (!meta || !isExportable(internal, meta, access)) return false;
+    const isVersioned = meta.strategy === 'versioned';
+    if (isVersioned && !access.allowHistory(meta)) return false;
+    if (!access.needsData) return access.canRead(copyJson(meta), null);
+    return withData(resource, (current, data) => access.canRead(current, data));
+  };
+  const canWrite = (resource) => {
+    if (access.permit('write', resource)) return true;
+    return withData(resource, (meta, data) =>
+      access.permit('write', meta, data),
+    );
+  };
+  return { replica: access.replica, canRead, canWrite, describe };
+};
+
+// Server role: one Metacom unit for record and binary exchange
+
+// A route name is one of the known ones, with a host access value; routes
+// that this service cannot serve are an error, not a silent omission.
+// The caller's object is read once: only the returned entries are used
+const checkRoutes = (methods, options) => {
+  const isObject = methods && typeof methods === 'object';
+  if (!isObject || Array.isArray(methods)) {
+    throw new TypeError('Storage routes are required');
+  }
+  const names = Object.keys(methods);
+  if (names.length === 0) throw new TypeError('Storage routes are required');
+  const entries = [];
+  const known = new Set(BINARY_ROUTES);
+  if (!options.binaryOnly) {
+    for (const name of RECORD_ROUTES) known.add(name);
+    if (typeof options.authorizeContract === 'function') {
+      for (const name of CONTRACT_ROUTES) known.add(name);
+    }
+  }
+  for (const name of names) {
+    if (!known.has(name)) throw new TypeError(`Unknown storage route ${name}`);
+    const access = methods[name];
+    if (typeof access !== 'string' || access === '') {
+      throw new TypeError(`Invalid access of storage route ${name}`);
+    }
+    entries.push([name, access]);
+  }
+  return entries;
+};
+
+// Routes are registered once per access value; a failure removes the rest
+const registerRoutes = (host, unit, entries, table) => {
+  const groups = new Map();
+  for (const [name, access] of entries) {
+    const group = groups.get(access) ?? {};
+    group[name] = table[name];
+    groups.set(access, group);
+  }
+  const removers = [];
+  try {
+    for (const [access, group] of groups) {
+      const remove = host.register(unit, group, { access });
+      if (typeof remove !== 'function') {
+        throw new TypeError('Host register must return an unregister function');
+      }
+      removers.push(remove);
+    }
+  } catch (error) {
+    for (const remove of removers) {
+      try {
+        remove();
+      } catch {
+        // The registration failure is the one to report
+      }
+    }
+    throw error;
+  }
+  return removers;
+};
+
+const registerStorage = (host, storage, options = {}) => {
+  const permissions = options.permissions;
+  if (!permissions) throw new TypeError('Permissions are required');
+  const entries = checkRoutes(options.methods, options);
+  const unit = options.unit ?? SYNC_UNIT;
+  const clients = new Map();
+  const revisions = pushImports(storage);
+  const controller = new AbortController();
+  const lifetime = combinedSignal(
+    controller.signal,
+    storage[SYNC_STORAGE].signal,
+  );
+  const sessions = new WeakMap();
+  const active = new Set();
+  let closing = null;
+  let refusing = false;
+  lifetime.throwIfAborted();
+
+  const wake = (client) => {
+    Promise.resolve()
+      .then(() => client.emit(`${unit}/change`, {}))
+      .catch(() => {});
+  };
+  // Only the record's readers hear of a registration, and only its id
+  const wakeEditing = (client, access, resource) => {
+    Promise.resolve()
+      .then(() => editingPeer(storage, access).canRead(resource))
+      .then((allowed) => {
+        if (allowed !== true) return null;
+        return client.emit(`${unit}/editing`, { id: resource.id });
+      })
+      .catch(() => {});
+  };
+  const watch = (client, access) => {
+    if (clients.has(access.token)) return;
+    const forget = () => {
+      clients.delete(access.token);
+      wake(client);
+    };
+    access.signal.addEventListener('abort', forget, { once: true });
+    const pending = new Set();
+    const entry = {
+      client,
+      access,
+      forget,
+      pending,
+      settling: false,
+      dirty: false,
+    };
+    clients.set(access.token, entry);
+  };
+
+  const invoke = async (method, args, context, releasing) => {
+    // Releasing a grant only reduces privilege, so it is served until the
+    // lifetime signal aborts
+    if (refusing && !releasing) {
+      throw codedError('EDETACHED', 'Storage service closing');
+    }
+    lifetime.throwIfAborted();
+    const access = permissions.use(args?.token, context);
+    let session = sessions.get(access.signal);
+    if (!session) {
+      session = combinedSignal(lifetime, access.signal);
+      sessions.set(access.signal, session);
+    }
+    session.throwIfAborted();
+    // The session signal outlives a call. The call signal also follows the
+    // caller's cancel; releasing a grant is never skipped by a cancel
+    const signal = releasing
+      ? session
+      : combinedSignal(session, context?.signal);
+    signal.throwIfAborted();
+    const result = await method(
+      args ?? {},
+      context,
+      { ...access, signal: session },
+      signal,
+    );
+    if (!releasing) signal.throwIfAborted();
+    return result;
+  };
+
+  // Operational failures are returned with their status and a fixed message,
+  // anything else is a generic failure whose cause stays on the server
+  const route =
+    (method, releasing = false) =>
+    async (args, context) => {
+      const signal = context?.signal;
+      const task = invoke(method, args, context, releasing);
+      active.add(task);
+      try {
+        return await task;
+      } catch (error) {
+        // A host can stop an active call during shutdown. Only its own
+        // abort reason warrants a public 503, never an arbitrary exception.
+        const shutdown =
+          signal?.aborted && error === signal.reason && error?.code === 503;
+        const code = shutdown ? 'EDETACHED' : error?.code;
+        const status = REMOTE_STATUS[code];
+        if (status === undefined) {
+          throw codedError(500, 'Request failed', { cause: error });
+        }
+        return codedError(status, REMOTE_MESSAGE[code]);
+      } finally {
+        active.delete(task);
+      }
+    };
+
+  // A check that a commit made stale is never dropped: the record stays
+  // pending for the client and is checked again from the current state
+  // until it is allowed (the client is woken and its pull reads
+  // everything), denied or the client is gone. A check is stale only when
+  // another commit landed during it, and every commit notifies, so passes
+  // follow commits: one pass per notice, coalesced while one runs, and
+  // ids still stale wait for the next commit. Waking on a stale check
+  // would tell the client of a commit no single state of the store let it
+  // read, when the filter read other records at different moments
+  const isWatching = (entry) =>
+    !lifetime.aborted && clients.get(entry.access.token) === entry;
+  const settlePass = async (entry) => {
+    const { client, access, pending } = entry;
+    const internal = storage[SYNC_STORAGE];
+    for (const id of [...pending]) {
+      if (!isWatching(entry)) return;
+      if (!pending.has(id)) continue;
+      const snapshot = exportSnapshot(internal, id, null, access);
+      const decision = await snapshot
+        .then((shared) => snapshotDecision(internal, shared, access))
+        .catch(() => 'denied');
+      if (decision === 'stale') continue;
+      pending.delete(id);
+      if (decision === 'allowed') {
+        pending.clear();
+        wake(client);
+        return;
+      }
+    }
+  };
+  const settle = async (entry) => {
+    entry.settling = true;
+    try {
+      do {
+        entry.dirty = false;
+        await settlePass(entry);
+      } while (entry.dirty && entry.pending.size > 0 && isWatching(entry));
+    } finally {
+      entry.settling = false;
+    }
+  };
+  const schedule = (entry) => {
+    if (entry.pending.size === 0) return;
+    if (entry.settling) entry.dirty = true;
+    else settle(entry).catch(() => {});
+  };
+  // The commit that made the check stale may have notified before the id
+  // was pending, so adding it takes that commit's pass. A wake is a hint
+  // and the client's next pull reads everything, so dropping the oldest
+  // id past the cap only delays a wake and tells the client nothing
+  const recheck = (entry, id) => {
+    const { pending } = entry;
+    pending.delete(id);
+    pending.add(id);
+    trimOldest(pending, MAX_PENDING_WAKES);
+    schedule(entry);
+  };
+
+  const notify = (event) => {
+    // Every commit moves the store on: pending checks get their pass
+    for (const entry of clients.values()) schedule(entry);
+    if (
+      event.sync === 'local' ||
+      storage.entity(event.entity).sync === 'local'
+    ) {
+      return;
+    }
+    const internal = storage[SYNC_STORAGE];
+    let snapshot = null;
+    for (const entry of clients.values()) {
+      const { client, access } = entry;
+      if (access.needsData) {
+        snapshot ??= exportSnapshot(internal, event.id, null, access);
+        snapshot
+          .then((shared) => snapshotDecision(internal, shared, access))
+          .then((decision) => {
+            if (decision === 'allowed') wake(client);
+            if (decision === 'stale') recheck(entry, event.id);
+          })
+          .catch(() => {});
+        continue;
+      }
+      if (access.permit('read', event)) wake(client);
+    }
+  };
+  const notifyEditing = (event) => {
+    if (storage.entity(event.entity).sync === 'local') return;
+    const { id, entity, scope } = event;
+    const resource = { id, entity, scope };
+    for (const { client, access } of clients.values()) {
+      wakeEditing(client, access, resource);
+    }
+  };
+  const binary = storage.binary;
+  const contractRoutes = {};
+  if (typeof options.authorizeContract === 'function') {
+    for (const name of CONTRACT_ROUTES) {
+      contractRoutes[name] = route(async (args, context, access, signal) => {
+        const { envelope } = args;
+        const tag = [unit, name, access.token, requestNonce(args)];
+        try {
+          const request = await decodeMessage(
+            access.cipher,
+            [...tag, 'request'],
+            envelope,
+          );
+          const result = await remoteContract(
+            storage,
+            name,
+            request,
+            options.authorizeContract,
+            context,
+            access,
+            { immediate: storage[SYNC_STORAGE].immediate, signal },
+          );
+          signal.throwIfAborted();
+          return encodeMessage(access.cipher, [...tag, 'reply'], result);
+        } catch (error) {
+          const code = REMOTE_STATUS[error.code] ? error.code : 'ECONTRACT';
+          throw codedError(code, 'Contract request did not complete');
+        }
+      });
+    }
+  }
+  const binaryRoutes = {
+    release: route(
+      (_args, _context, access) => permissions.revoke(access.token),
+      true,
+    ),
+    manifest: route(async ({ reference }, context, access) => {
+      const ref = binaryReference(reference);
+      await access.binary('read', ref);
+      return binary.manifest(ref);
+    }),
+    prepare: route(async (args, context, access, signal) => {
+      const ref = binaryReference(args.reference);
+      await access.binary('write', ref);
+      const manifest = await binary.validateManifest(ref, args.manifest);
+      const target = { ...ref, size: manifest.size };
+      if (!access.uploads) {
+        const isPresent = await binary.has(target, routeEntry(signal));
+        if (isPresent) return [];
+      }
+      const missing = async (draft) => missingRanges(await draft.progress());
+      const settings = uploadEntry(signal, access);
+      return withTransfer(binary, target, manifest, missing, settings);
+    }),
+    readRanges: route(async (args, context, access, signal) => {
+      const ref = binaryReference(args.reference);
+      const authorize = binaryGrant(access, 'read', ref);
+      await authorize();
+      const reader = await binary.openSealed(ref, routeEntry(signal));
+      try {
+        const key = access.cipher;
+        const plan = transferPlan(args.ranges, reader.manifest, key);
+        const keyed = keyedSignal(storage, ref.namespace, signal);
+        keyed.throwIfAborted();
+        const stream = streamsOf(context).createStream(
+          binaryIdentity(ref),
+          plan.length,
+          args.streamId,
+        );
+        const prefix = lanePrefix(unit, 'download', ref);
+        const lane = { prefix, key, authorize, reader };
+        await transfer(stream, plan, lane, keyed);
+      } finally {
+        await reader.close();
+      }
+    }),
+    writeRanges: route(async (args, context, access, signal) => {
+      const ref = binaryReference(args.reference);
+      const authorize = binaryGrant(access, 'write', ref);
+      await authorize();
+      if (ref.size === undefined) throw invalidRanges();
+      const readable = streamsOf(context).getStream(args.streamId);
+      const receive = async (draft) => {
+        const key = access.cipher;
+        const { manifest } = draft;
+        if (!manifest) throw invalidRanges();
+        const plan = transferPlan(args.ranges, manifest, key);
+        if (readable.size !== plan.length) {
+          throw codedError('EPROTOCOL', 'Invalid transfer length');
+        }
+        const prefix = lanePrefix(unit, 'upload', ref);
+        const lane = { prefix, key, authorize, draft };
+        const keyed = keyedSignal(storage, ref.namespace, signal);
+        await transfer(readable, plan, lane, keyed);
+      };
+      try {
+        const settings = uploadEntry(signal, access);
+        return await withTransfer(binary, ref, undefined, receive, settings);
+      } catch (error) {
+        await stopStream(readable);
+        throw error;
+      }
+    }),
+    finish: route(async ({ reference }, context, access, signal) => {
+      const ref = binaryReference(reference);
+      await access.binary('write', ref);
+      if (ref.size === undefined) throw invalidRanges();
+      const publish = options.publishBinary;
+      const verify =
+        access.verifyBinary ??
+        (publish && ((sealed, read) => publish(sealed, context, read)));
+      const authorize = async (sealed, read) => {
+        await access.binary('write', sealed);
+        const allowed = verify ? await verify(sealed, read) : true;
+        if (allowed !== true) throw accessDenied();
+        await access.binary('write', sealed);
+        return true;
+      };
+      const published = access.publishedBinary;
+      const reuse = Boolean(access.uploads);
+      const isPresent = reuse
+        ? false
+        : await binary.has(ref, routeEntry(signal));
+      if (isPresent) {
+        const reader = await binary.openSealed(ref, routeEntry(signal));
+        try {
+          const sealed = { ...ref, size: reader.size };
+          await authorize(sealed, (offset, length) =>
+            reader.read(offset, length),
+          );
+          await published?.(sealed);
+          return sealed;
+        } finally {
+          await reader.close();
+        }
+      }
+      const seal = (draft) =>
+        draft.seal({ signal, authorize, published, reuse });
+      const settings = uploadEntry(signal, access);
+      const sealed = await withTransfer(binary, ref, undefined, seal, settings);
+      forgetUpload(access.uploads, ref);
+      return sealed;
+    }),
+  };
+  const recordRoutes = {
+    boundary: route(async (_args, context, access) => {
+      watch(clientOf(context), access);
+      const internals = storage[SYNC_STORAGE];
+      const cursor = await internals.journal.cursor();
+      return { replica: storage.replica, ...cursor };
+    }),
+    confirmed: route(({ id, revision }, context, access, signal) =>
+      currentRead(storage, id, revision, { ...access, signal }),
+    ),
+    exportPage: route(async (args, context, access, signal) => {
+      const { cursor, selection, limit, snapshots } = args;
+      await acknowledgeCursor(storage, access, cursor, selection);
+      const page = await exportPage(storage, cursor, {
+        access: { ...access, signal },
+        selection,
+        limit,
+        snapshots,
+      });
+      const tag = [unit, 'pull', access.token, pullRequest(args)];
+      const reply = await encodeMessage(access.cipher, tag, page);
+      checkPage(page);
+      return reply;
+    }),
+    revisionNodes: route(async (args, context, access, signal) => {
+      const { cipher, token } = access;
+      const nonce = requestNonce(args);
+      const input = await decodeMessage(
+        cipher,
+        [unit, 'revision-request', token, nonce],
+        args.envelope,
+      );
+      const { offer, cursor, known, floor } = input;
+      const page = await readRevisionNodes(storage, offer, cursor, {
+        access: { ...access, signal },
+        known,
+        floor,
+      });
+      const tag = [unit, 'revision-response', token, nonce];
+      const reply = await encodeMessage(cipher, tag, page);
+      checkPage(page);
+      return reply;
+    }),
+    importPage: route(async (args, context, access, signal) => {
+      const nonce = requestNonce(args);
+      const message = await decodeMessage(
+        access.cipher,
+        [unit, 'push', access.token, nonce],
+        args.envelope,
+      );
+      const internal = storage[SYNC_STORAGE];
+      // The rest of a page is applied, and the pusher lists what is named
+      const refused = [];
+      const refuse = (record, error) => {
+        if (!isRecordId(record?.id)) throw error;
+        refused.push({ id: record.id, ...publicRefusal(error.code) });
+      };
+      let progress = null;
+      if (Array.isArray(message)) {
+        await importPage(storage, message, { access, signal, refuse });
+      } else {
+        progress = await revisions.exchange(message, access);
+        const code = progress.refused;
+        if (code) progress = { ...progress, refused: publicRefusal(code) };
+      }
+      const ack = await internal.observe(() => internal.journal.cursor());
+      const tag = [unit, 'ack', access.token, nonce];
+      return encodeMessage(access.cipher, tag, {
+        ack,
+        progress,
+        refused,
+      });
+    }),
+    // Advisory registrations (D11.5, D11.6): never a lock on any write
+    editing: route(async (args, context, access, signal) => {
+      const tag = [unit, 'editing', access.token, requestNonce(args)];
+      const request = await decodeMessage(
+        access.cipher,
+        [...tag, 'request'],
+        args.envelope,
+      );
+      signal.throwIfAborted();
+      const registry = storage[SYNC_STORAGE].edits();
+      const peer = editingPeer(storage, access);
+      const reply = await editingRoute(registry, request, peer);
+      signal.throwIfAborted();
+      return encodeMessage(access.cipher, [...tag, 'reply'], reply);
+    }),
+  };
+  const table = Object.assign(
+    Object.create(null),
+    binaryRoutes,
+    contractRoutes,
+    recordRoutes,
+  );
+  let removers = null;
+  try {
+    removers = registerRoutes(host, unit, entries, table);
+  } catch (error) {
+    // A group that the host kept is still callable and nobody can close it
+    controller.abort(codedError('EDETACHED', 'Storage service closed'));
+    throw error;
+  }
+  // Only the boundary route watches changes
+  const watches = entries.some(([name]) => name === 'boundary');
+  const isEditing = entries.some(([name]) => name === 'editing');
+  const hearsEditing = watches && isEditing;
+  if (watches) storage.on('change', notify);
+  if (hearsEditing) storage.on('editing', notifyEditing);
+
+  // Calls that are still active when the grace ends are cancelled, and the
+  // closing waits for each of them: a write is never abandoned half done
+  const shutdown = async (grace) => {
+    refusing = true;
+    if (grace > 0 && active.size > 0) await settleWithin(active, grace);
+    controller.abort(codedError('EDETACHED', 'Storage service closed'));
+    await Promise.allSettled(active);
+    await revisions.clear();
+    if (watches) storage.off('change', notify);
+    if (hearsEditing) storage.off('editing', notifyEditing);
+    for (const { access, forget } of clients.values()) {
+      access.signal.removeEventListener('abort', forget);
+    }
+    clients.clear();
+    const failures = [];
+    for (const remove of removers) {
+      try {
+        remove();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) throw failures[0];
+  };
+
+  return {
+    unit,
+    close({ grace = 0 } = {}) {
+      if (closing) return closing;
+      const isValid = Number.isFinite(grace) && grace >= 0;
+      if (!isValid) return Promise.reject(new TypeError('Invalid grace'));
+      closing = shutdown(grace);
+      return closing;
+    },
+  };
+};
+
+// sync.js
+
+const SYNC_FOLDER = 'sync';
+// A transfer is bounded by its signal, not by a timer
+const NO_TIMEOUT = { timeout: 0 };
+const RELEASE_TIMEOUT = 2000;
+// Failed cycles in a row a drain runs again for changes made meanwhile
+const DRAIN_FAILURES = 8;
+// Refused records asked for again in one selection
+const RETRY_IDS = 256;
+// Kept refusals a session reads to ask again, from where the last stopped
+const RETRY_STEP = 1024;
+// Remote calls with an effect: a replaced owner dispatches none of them
+const MUTATING_CALLS = new Set([
+  'importPage',
+  'editing',
+  'invokeContract',
+  'prepare',
+  'writeRanges',
+  'finish',
+]);
+
+// Client role: a session over one Metacom connection
+
+const peerFile = async (name) =>
+  `${(await digest('gs:index:1', name)).slice(0, 40)}.json`;
+
+// An inventory scan continues with a sealed cursor, a journal with a position
+const isScanCursor = (cursor) => Object.hasOwn(cursor ?? {}, 'continuation');
+
+// The uplink's answer for a pushed record it refused, as an error to list
+const refusalOf = (item) => {
+  const isRefusal =
+    isPlainObject(item) &&
+    REFUSALS.includes(item.code) &&
+    typeof item.message === 'string';
+  if (!isRefusal) throw codedError('EPROTOCOL', 'Invalid push refusal');
+  return codedError(item.code, item.message);
+};
+
+class SyncSession {
+  #storage = null;
+  #connection = null;
+  #remote = null;
+  #options = null;
+  #controller = new AbortController();
+  #signal = null;
+  #running = new Set();
+  #cycleTask = null;
+  #closed = null;
+  #ownsGrant = false;
+  #state = null;
+  #file = '';
+  #selection = null;
+  #selects = null;
+  #unit = SYNC_UNIT;
+  #onLocal = null;
+  #onRemote = null;
+  #isUplink = false;
+  #onEditing = null;
+  #detachEdits = null;
+  #onClose = null;
+  #onClosed = null;
+  #timer = null;
+  #isDirty = false;
+  #stale = null;
+  #refused = null;
+  // The session that refused a record: a name to show, a key to match
+  #origin = null;
+  // A new session asks again for what it refused, and offers again what
+  // the uplink refused: a grant, the schema or a clock may have changed
+  #retries = new Set(['pull', 'push']);
+  status = 'attaching';
+  reason = '';
+
+  constructor(storage, connection, options, onClosed = null) {
+    this.#storage = storage;
+    this.#connection = connection;
+    this.#options = options;
+    this.#unit = options.unit ?? SYNC_UNIT;
+    this.#onClosed = onClosed;
+    this.#selection = checkSelection(options.selection ?? {});
+    this.#selects = selectionMatcher(this.#selection);
+    this.#refused = new RefusedRecords(storage[SYNC_STORAGE].files);
+    if (!options.access?.assert || !options.access.signal) throw accessDenied();
+    this.#signal = AbortSignal.any([
+      this.#controller.signal,
+      options.access.signal,
+      storage[SYNC_STORAGE].signal,
+    ]);
+    this.#signal.throwIfAborted();
+  }
+
+  get signal() {
+    return this.#signal;
+  }
+
+  get #internals() {
+    return this.#storage[SYNC_STORAGE];
+  }
+
+  get #files() {
+    return this.#internals.files;
+  }
+
+  // The uplink's progress entry is named like its peer file
+  get #uplinkKey() {
+    return this.#file.slice(0, -'.json'.length);
+  }
+
+  // A replaced owner's grant may serve a newer session: never release it.
+  // The lease is read, since an owner may not know of its successor yet;
+  // when it cannot be read, the grant is kept
+  async #mayRelease() {
+    const owner = this.#files.owner;
+    if (!owner) return true;
+    if (owner.signal.reason?.code === 'ESTALE') return false;
+    if (!owner.isCurrent) return true;
+    return owner.isCurrent().catch(() => false);
+  }
+
+  // The signal must include this session's own signal
+  // The remote ends the call when the signal aborts. Calls take the default
+  // timeout unless options.timeout says otherwise
+  async #call(method, params = {}, signal = this.signal, options = {}) {
+    signal.throwIfAborted();
+    if (MUTATING_CALLS.has(method)) this.#files.owner?.check();
+    const { token } = this.#options;
+    return this.#remote[method]({ ...params, token }, { signal, ...options });
+  }
+
+  async #loadState() {
+    const name = this.#options.peer ?? this.#connection.url ?? 'uplink';
+    this.#file = await peerFile([
+      String(name),
+      this.#selection,
+      this.#options.policyId ?? null,
+    ]);
+    this.#origin = { peer: String(name), source: this.#uplinkKey };
+    const stored = await readJsonState(this.#files, SYNC_FOLDER, this.#file);
+    this.#state = stored ?? {
+      replica: '',
+      pull: null,
+      push: null,
+    };
+  }
+
+  async #saveState(signal) {
+    const files = this.#files;
+    const state = this.#state;
+    const save = () =>
+      writeJsonState(files, SYNC_FOLDER, this.#file, state, { signal });
+    await files.protect(save, { signal });
+  }
+
+  async #bindUnit() {
+    const unit = this.#unit;
+    this.signal.throwIfAborted();
+    if (!this.#connection.api?.[unit]) {
+      await untilAborted(this.#connection.load(unit), this.signal);
+    }
+    this.signal.throwIfAborted();
+    this.#remote = this.#connection.api[unit];
+    if (!this.#remote) {
+      throw codedError('EPROTOCOL', `Remote has no ${unit} unit`);
+    }
+  }
+
+  startBinary() {
+    this.#watchConnection(() => {
+      this.#controller.abort(codedError('EDETACHED', 'Connection closed'));
+    });
+    const start = async () => {
+      await this.#bindUnit();
+      this.signal.throwIfAborted();
+      this.status = 'active';
+    };
+    return this.#track(start());
+  }
+
+  // A lost uplink suspends; a peer session passes its own loss policy
+  start(lost = null) {
+    this.#ownsGrant = true;
+    this.#isUplink = lost === null;
+    this.#watchConnection(lost ?? (() => this.#suspend('disconnected')));
+    return this.#track(this.#start());
+  }
+
+  #watchConnection(onClose) {
+    this.#onClose = onClose;
+    this.#connection.on?.('close', onClose);
+  }
+
+  async #start() {
+    await this.#bindUnit();
+    await this.#loadState();
+    const verdict = await this.#checkBoundary();
+    this.signal.throwIfAborted();
+    if (verdict !== 'ok') return this.#suspend(verdict);
+    this.status = 'active';
+    this.#listen();
+    this.#attachEdits();
+    if (this.#options.mode !== 'manual') await this.run();
+    return this;
+  }
+
+  // The uplink carries this replica's edit registrations, one hop. What it
+  // has not acknowledged is flushed at the start; a notification refreshes
+  // the registrations of a record this replica edits
+  #attachEdits() {
+    const hasRoute = typeof this.#remote.editing === 'function';
+    if (!this.#isUplink || !hasRoute) return;
+    const internals = this.#internals;
+    const registry = internals.edits();
+    const send = (request, options = {}) =>
+      this.#editingCall(request, options.signal);
+    this.#detachEdits = registry.attach(send);
+    this.#onEditing = (event) => void this.#refreshEditing(event?.id);
+    this.#remote.on?.('editing', this.#onEditing);
+    const flush = registry.flush(this.signal).catch((error) => {
+      if (!this.signal.aborted) internals.emit('error', error);
+    });
+    this.#track(flush);
+  }
+
+  // A route failure keeps its status; a lost session is ENOTFOUND, which
+  // the registry answers with a new registration
+  async #editingCall(request, signal) {
+    const combined = combinedSignal(this.signal, signal);
+    const { key, token } = this.#options;
+    const nonce = createUuid();
+    const tag = [this.#unit, 'editing', token, nonce];
+    const envelope = await encodeMessage(key, [...tag, 'request'], request);
+    const call = this.#call('editing', { envelope, nonce }, combined);
+    const reply = await call.catch((error) => {
+      if (error?.code !== REMOTE_STATUS.ENOTFOUND) throw error;
+      throw codedError('ENOTFOUND', 'Edit session not found');
+    });
+    return decodeMessage(key, [...tag, 'reply'], reply);
+  }
+
+  async #refreshEditing(id) {
+    const internals = this.#internals;
+    const registry = internals.edits();
+    const target = isRecordId(id) ? registry.localTarget(id) : null;
+    if (!target || this.status !== 'active') return;
+    try {
+      await this.#track(registry.refresh([id], this.signal));
+      const registrations = registry.editing(id);
+      internals.emit('editing', { ...target, registrations });
+    } catch (error) {
+      if (!this.signal.aborted) internals.emit('error', error);
+    }
+  }
+
+  async #checkBoundary() {
+    return this.#trust(await this.#call('boundary', {}));
+  }
+
+  // Reconcile + manual recovery (plan 14.2): reset is not deletion
+  async #trust(boundary) {
+    if (
+      !isUuid(boundary?.replica) ||
+      !isUuid(boundary.epoch) ||
+      !isNatural(boundary.seq)
+    ) {
+      throw codedError('EPROTOCOL', 'Invalid remote boundary');
+    }
+    const verify = this.#options.verify;
+    const isVerified = verify ? await verify(boundary) : true;
+    if (isVerified !== true) return 'identity';
+    const state = this.#state;
+    // A restored copy can retain its replica and journal epoch. Include the
+    // high-water mark from outbound acknowledgements for push-only sessions.
+    const remote = state.remote ?? state.pull;
+    const reset =
+      state.replica &&
+      (state.replica !== boundary.replica ||
+        (remote?.epoch &&
+          (remote.epoch !== boundary.epoch || remote.seq > boundary.seq)) ||
+        (state.pull?.epoch === boundary.epoch &&
+          state.pull.seq > boundary.seq));
+    this.signal.throwIfAborted();
+    if (reset) {
+      if (!verify) return 'identity';
+      if (this.#options.allowReset === false) return 'reset';
+      state.pull = null;
+      state.push = null;
+      await this.#resetProgress();
+      this.#internals.emit('reset', { replica: boundary.replica });
+    }
+    const changed = state.replica !== boundary.replica;
+    state.replica = boundary.replica;
+    state.remote = { epoch: boundary.epoch, seq: boundary.seq };
+    if (changed || reset) await this.#saveState(this.signal);
+    return 'ok';
+  }
+
+  #suspend(reason) {
+    if (this.status === 'suspended' || this.#closed) return this;
+    this.status = 'suspended';
+    this.reason = reason;
+    this.#controller.abort(
+      codedError('ESUSPENDED', `Synchronization ${reason}`),
+    );
+    return this;
+  }
+
+  #listen() {
+    const interval = this.#options.interval ?? 0;
+    this.#onLocal = (event) => {
+      if (event.origin === 'remote' || event.sync === 'local') return;
+      this.schedule();
+    };
+    this.#onRemote = () => this.schedule();
+    if (this.#options.mode === 'manual') return;
+    this.#storage.on('change', this.#onLocal);
+    this.#remote.on?.('change', this.#onRemote);
+    if (interval > 0) {
+      this.#timer = setInterval(() => this.schedule(), interval);
+    }
+  }
+
+  schedule() {
+    if (this.status !== 'active') return;
+    if (this.#cycleTask) {
+      this.#isDirty = true;
+      return;
+    }
+    // A cycle that a detach cuts has not failed
+    this.run().catch((error) => {
+      if (!this.#closed) this.#internals.emit('error', error);
+    });
+  }
+
+  run() {
+    if (this.#cycleTask) {
+      this.#isDirty = true;
+      return this.#cycleTask;
+    }
+    // The last dirty check and the release happen in one step. A change
+    // during a failed cycle still gets a cycle: the failure is reported and
+    // the drain goes on, up to DRAIN_FAILURES failures in a row
+    const drain = async () => {
+      let failures = 0;
+      try {
+        do {
+          this.#isDirty = false;
+          try {
+            await this.#unlocked(() => this.#cycle());
+            failures = 0;
+          } catch (error) {
+            const isActive = this.status === 'active';
+            failures++;
+            if (!this.#isDirty || !isActive || failures === DRAIN_FAILURES) {
+              throw error;
+            }
+            this.#internals.emit('error', error);
+          }
+        } while (this.#isDirty && this.status === 'active');
+      } finally {
+        this.#cycleTask = null;
+      }
+    };
+    this.#cycleTask = this.#track(drain());
+    return this.#cycleTask;
+  }
+
+  // A page that needs locked keys is not acknowledged: its cursor stays,
+  // and the session waits for unlock, then starts the step again
+  #unlocked(step) {
+    return retryUnlocked(this.#storage.keys, this.signal, step);
+  }
+
+  async #cycle() {
+    this.signal.throwIfAborted();
+    const verdict = await this.#checkBoundary();
+    if (verdict !== 'ok') {
+      this.#suspend(verdict);
+      return;
+    }
+    const internals = this.#internals;
+    const { synced } = this.#state;
+    const absence = internals.progress.absence;
+    if (synced && Date.now() - synced > absence) this.#markStale('absence');
+    const eviction = await internals.observe(internals.eviction);
+    if (eviction !== (this.#state.eviction ?? 0)) this.#state.pull = null;
+    this.#state.eviction = eviction;
+    if (this.#options.direction !== 'push') await this.#pull();
+    if (this.#options.direction !== 'pull') await this.#push();
+    this.signal.throwIfAborted();
+    this.#state.synced = Date.now();
+    await this.#saveState(this.signal);
+    await this.#recovered();
+  }
+
+  // A replica away longer than `absence`, or whose pull cursor fell behind
+  // the remote journal, is stale (D11.4). It recovers by the normal cycle,
+  // pull before push; `unsent` tells whether it holds changes the uplink
+  // has not acknowledged
+  #markStale(reason) {
+    if (this.#stale) return;
+    const internals = this.#internals;
+    const changed = new Set();
+    const listener = (event) => {
+      if (event.origin === 'remote') changed.add(event.id);
+    };
+    this.#storage.on('change', listener);
+    this.#stale = { changed, listener };
+    const pushed = internals.progress.entry(this.#uplinkKey)?.seq ?? 0;
+    const unsent = internals.sequence() > pushed;
+    const { replica, synced = null } = this.#state;
+    internals.emit('stale', { replica, since: synced, reason, unsent });
+  }
+
+  #releaseStale() {
+    const stale = this.#stale;
+    if (stale) this.#storage.off('change', stale.listener);
+    this.#stale = null;
+    return stale;
+  }
+
+  // The completed recovery names the versioned records it changed that are
+  // left with competing heads
+  async #recovered() {
+    const stale = this.#releaseStale();
+    if (!stale) return;
+    const internals = this.#internals;
+    const conflicts = [];
+    for (const id of stale.changed) {
+      const meta = await internals.observe(() => internals.records.meta(id));
+      if (meta && isConflicted(meta)) conflicts.push(id);
+    }
+    conflicts.sort();
+    internals.emit('recovered', { replica: this.#state.replica, conflicts });
+  }
+
+  // Each push page the uplink acknowledged, up to a journal position, is
+  // the uplink's progress: records past it are unsent and stay unsettled
+  async #ackPush(cursor) {
+    if (!isUuid(cursor?.epoch) || !Number.isSafeInteger(cursor.seq)) return;
+    const internals = this.#internals;
+    const { replica } = this.#state;
+    try {
+      await internals.progress.ack(
+        this.#uplinkKey,
+        'uplink',
+        replica,
+        cursor.seq,
+      );
+    } catch (error) {
+      internals.emit('error', error);
+    }
+  }
+
+  // A remote reset or an approved recovery pushes everything again
+  async #resetProgress() {
+    const internals = this.#internals;
+    try {
+      await internals.progress.reset(this.#uplinkKey);
+    } catch (error) {
+      internals.emit('error', error);
+    }
+  }
+
+  async #revisionNodes(offer, cursor, request) {
+    const { key, token } = this.#options;
+    const unit = this.#unit;
+    const nonce = createUuid();
+    const envelope = await encodeMessage(
+      key,
+      [unit, 'revision-request', token, nonce],
+      { offer, cursor, ...request },
+    );
+    const result = await this.#call('revisionNodes', { envelope, nonce });
+    const tag = [unit, 'revision-response', token, nonce];
+    return decodeMessage(key, tag, result);
+  }
+
+  async #pullPage(cursor, selection) {
+    const { key, token, access } = this.#options;
+    const snapshots = access.needsData;
+    const params = { cursor, selection, snapshots, nonce: createUuid() };
+    const encoded = await this.#call('exportPage', params);
+    const tag = [this.#unit, 'pull', token, pullRequest(params)];
+    return decodeMessage(key, tag, encoded);
+  }
+
+  async #refuse(record, error, direction) {
+    const origin = { ...this.#origin, direction };
+    const entry = await this.#refused.save(record, error, origin);
+    this.#internals.emit('refused', entry);
+    return entry;
+  }
+
+  // A refused record is listed and the page goes on; a listed one that
+  // passes leaves the list. A delta joins only onto the state it follows,
+  // so a listed record that comes as one is asked for again whole. A stale
+  // replica's conflicts are marked as such (D11.4, D11.9)
+  async #applyPage(records, selection, refused = new Set()) {
+    const ids = records.map((record) => record?.id).filter(isRecordId);
+    const listed = await this.#refused.listed(ids, 'pull');
+    const isPartial = (record) =>
+      record?.kind === 'delta' && listed.has(record.id);
+    const refuse = async (record, error) => {
+      const entry = await this.#refuse(record, error, 'pull');
+      refused.add(entry.id);
+    };
+    await importPage(
+      this.#storage,
+      records.filter((r) => !isPartial(r)),
+      {
+        access: this.#options.access,
+        selection,
+        signal: this.signal,
+        revisionNodes: (...args) => this.#revisionNodes(...args),
+        recovery: this.#stale !== null,
+        refuse,
+      },
+    );
+    const whole = [];
+    for (const record of records) {
+      if (!listed.has(record?.id)) continue;
+      if (isPartial(record)) {
+        whole.push(record.id);
+      } else if (!refused.has(record.id)) {
+        await this.#refused.remove(record.id, 'pull');
+      }
+    }
+    if (whole.length > 0) await this.#pullAgain(whole);
+  }
+
+  async #pull() {
+    if (this.#retries.has('pull')) {
+      await this.#retry('pull', (ids) => this.#pullAgain(ids));
+    }
+    do {
+      const presented = this.#state.pull;
+      const page = await this.#pullPage(presented, this.#selection);
+      // A journal position answered by an inventory scan is past the
+      // remote journal's horizon
+      const isPosition = isUuid(presented?.epoch);
+      if (isPosition && isScanCursor(page.cursor)) this.#markStale('horizon');
+      await this.#applyPage(page.records, this.#selection);
+      this.#state.pull = page.cursor;
+      if (!page.more) return;
+      await this.#saveState(this.signal);
+    } while (!this.signal.aborted);
+    this.signal.throwIfAborted();
+  }
+
+  // The records this session refused in one direction, by id. An entry
+  // leaves the list when its record passes now or is no longer offered.
+  // A session reads RETRY_STEP kept refusals from one listing and saves
+  // where it stopped: the next session goes on there and starts again at
+  // the end, so each refusal is asked for again in turn
+  async #retry(direction, again) {
+    const { source } = this.#origin;
+    const cursors = this.#state.retry ?? {};
+    const after = cursors[direction] ?? '';
+    const count = RETRY_STEP;
+    const step = await this.#refused.step({ source, direction, after, count });
+    const { ids, cursor } = step;
+    for (let i = 0; i < ids.length; i += RETRY_IDS) {
+      await again(ids.slice(i, i + RETRY_IDS));
+    }
+    this.#state.retry = { ...cursors, [direction]: cursor };
+    await this.#saveState(this.signal);
+    this.#retries.delete(direction);
+  }
+
+  // The inventory gives the current state of each id, and the regular pull
+  // brings what changes later: a journal cursor of this selection is never
+  // presented, so the remote keeps no progress for it
+  async #pullAgain(ids) {
+    const selection = { ...this.#selection, ids };
+    const refused = new Set();
+    let cursor = null;
+    do {
+      const page = await this.#pullPage(cursor, selection);
+      await this.#applyPage(page.records, selection, refused);
+      cursor = page.more && isScanCursor(page.cursor) ? page.cursor : null;
+    } while (cursor !== null);
+    const gone = ids.filter((id) => !refused.has(id));
+    await this.#refused.removeMany(gone, 'pull');
+  }
+
+  // The local state of each id, offered again with a scan cursor, so the
+  // uplink's acknowledged position stays; the regular push sends what
+  // changes later
+  async #pushAgain(ids) {
+    const { access } = this.#options;
+    const selection = { ...this.#selection, ids };
+    const offered = new Set();
+    let cursor = null;
+    do {
+      const options = { access, selection };
+      const page = await exportPage(this.#storage, cursor, options);
+      for (const record of page.records) offered.add(record.id);
+      await this.#pushPage(page);
+      cursor = page.more && isScanCursor(page.cursor) ? page.cursor : null;
+    } while (cursor !== null);
+    const gone = ids.filter((id) => !offered.has(id));
+    await this.#refused.removeMany(gone, 'push');
+  }
+
+  // Asks again for what this session refused, offers again what the
+  // uplink refused, then synchronizes
+  retry() {
+    this.#retries.add('pull');
+    this.#retries.add('push');
+    return this.run();
+  }
+
+  // The page's key session is checked after the transport encryption,
+  // which yields, so a lock during it sends nothing
+  async #sendPage(message, check = () => {}) {
+    const { key, token } = this.#options;
+    const unit = this.#unit;
+    const nonce = createUuid();
+    const tag = [unit, 'push', token, nonce];
+    const envelope = await encodeMessage(key, tag, message);
+    check();
+    const response = await this.#call('importPage', { envelope, nonce });
+    const { ack, progress, refused } = await decodeMessage(
+      key,
+      [unit, 'ack', token, nonce],
+      response,
+    );
+    const { remote } = this.#state;
+    if (
+      !Number.isSafeInteger(ack?.seq) ||
+      ack.seq < remote.seq ||
+      ack.epoch !== remote.epoch
+    ) {
+      throw codedError('EPROTOCOL', 'Remote publication boundary changed');
+    }
+    this.#state.remote = ack;
+    return { progress, refused };
+  }
+
+  // The uplink applied a sent page but the records it names: those are
+  // listed, and the listed ones that passed leave the list
+  async #settlePush(records, refused, listed) {
+    if (!Array.isArray(refused)) {
+      throw codedError('EPROTOCOL', 'Invalid push refusal');
+    }
+    const sent = new Map();
+    for (const record of records) sent.set(record.id, record);
+    const rejected = new Set();
+    for (const item of refused) {
+      const record = sent.get(item?.id);
+      if (!record) throw codedError('EPROTOCOL', 'Invalid push refusal');
+      rejected.add(record.id);
+      await this.#refuse(record, refusalOf(item), 'push');
+    }
+    for (const id of sent.keys()) {
+      const isPassed = listed.has(id) && !rejected.has(id);
+      if (isPassed) await this.#refused.remove(id, 'push');
+    }
+  }
+
+  // False when the record changed after its offer: the push leaves it to
+  // the next cycle, which exports the change. A refusal is listed
+  async #pushRevisions(offer, access, listed) {
+    let { progress } = await this.#sendPage({ offer });
+    const id = progress?.id;
+    if (!isUuid(id)) {
+      throw codedError('EPROTOCOL', 'Invalid revision import response');
+    }
+    let cursor = null;
+    while (progress?.id === id && progress.more === true) {
+      const { known, floor } = progress;
+      const page = await readRevisionNodes(this.#storage, offer, cursor, {
+        access,
+        known,
+        floor,
+      }).catch((error) => {
+        if (isStaleOffer(error)) return null;
+        throw error;
+      });
+      if (page === null) return false;
+      const { nodes, depth } = page;
+      const more = page.cursor !== null;
+      const nodesPage = { id, nodes, depth, more };
+      const answer = await this.#sendPage(nodesPage, () => checkPage(page));
+      progress = answer.progress;
+      if (!more) break;
+      cursor = page.cursor;
+    }
+    if (progress?.id !== id || progress.more !== false) {
+      throw codedError('EPROTOCOL', 'Invalid revision import response');
+    }
+    if (progress.refused !== undefined) {
+      await this.#refuse(offer, refusalOf(progress.refused), 'push');
+    } else if (listed.has(offer.id)) {
+      await this.#refused.remove(offer.id, 'push');
+    }
+    return true;
+  }
+
+  // A delta joins only onto the state it follows: a record the uplink
+  // refused before is sent again whole
+  async #pushPage(page) {
+    const { access } = this.#options;
+    const check = () => checkPage(page);
+    const ids = page.records.map((record) => record.id);
+    const listed = await this.#refused.listed(ids, 'push');
+    const whole = [];
+    let records = [];
+    const send = async () => {
+      if (records.length === 0) return;
+      const { refused } = await this.#sendPage(records, check);
+      await this.#settlePush(records, refused, listed);
+      records = [];
+    };
+    for (const record of page.records) {
+      if (record.kind === 'delta' && listed.has(record.id)) {
+        whole.push(record.id);
+      } else if (record.kind === 'revisions') {
+        await send();
+        const isPushed = await this.#pushRevisions(record, access, listed);
+        if (!isPushed) this.#isDirty = true;
+      } else {
+        records.push(record);
+      }
+    }
+    await send();
+    if (whole.length > 0) await this.#pushAgain(whole);
+  }
+
+  // The uplink's acknowledged position passes the records it refused:
+  // retention asks the list of refusals too, so it keeps their history
+  async #push() {
+    if (this.#retries.has('push')) {
+      await this.#retry('push', (ids) => this.#pushAgain(ids));
+    }
+    const { access } = this.#options;
+    do {
+      const page = await exportPage(this.#storage, this.#state.push, {
+        access,
+        selection: this.#selection,
+      });
+      await this.#pushPage(page);
+      this.#state.push = page.cursor;
+      await this.#ackPush(page.cursor);
+      if (!page.more) return;
+      await this.#saveState(this.signal);
+    } while (!this.signal.aborted);
+    this.signal.throwIfAborted();
+  }
+
+  async confirmed(meta) {
+    const { id, revision } = meta;
+    if (!isRecordId(id) || !isDigest(revision) || !this.#selects(meta)) {
+      return false;
+    }
+    const confirmed = await this.#call('confirmed', { id, revision });
+    return confirmed === true;
+  }
+
+  // Close waits for every tracked task
+  #track(task) {
+    this.#running.add(task);
+    return task.finally(() => this.#running.delete(task));
+  }
+
+  contract(method, request) {
+    return this.#track(this.#contractCall(method, request));
+  }
+
+  async #contractCall(method, request) {
+    if (this.status !== 'active') {
+      throw codedError('EDETACHED', 'Inactive uplink');
+    }
+    if (typeof this.#remote?.[method] !== 'function') throw accessDenied();
+    const { token, key, access } = this.#options;
+    const unit = this.#unit;
+    access.signal.throwIfAborted();
+    const nonce = createUuid();
+    const tag = [unit, method, token, nonce];
+    const envelope = await encodeMessage(key, [...tag, 'request'], request);
+    const result = await this.#call(method, { envelope, nonce });
+    access.signal.throwIfAborted();
+    return decodeMessage(key, [...tag, 'reply'], result);
+  }
+
+  download(reference, options) {
+    return this.#track(this.#download(reference, options));
+  }
+
+  async #download(reference, options = {}) {
+    this.signal.throwIfAborted();
+    const ref = binaryReference(reference);
+    const local = localBinaryRef(ref, options.destination);
+    await this.#options.access.binary('write', local);
+    const signal = combinedSignal(this.signal, options.signal);
+    signal.throwIfAborted();
+    const { files } = this.#internals;
+    const key = `sync:download:${local.namespace}:${binaryIdentity(local)}`;
+    const download = () =>
+      files.lock(
+        key,
+        'exclusive',
+        () => this.#downloadInto(ref, local, options, signal),
+        { signal },
+      );
+    return this.#unlocked(download);
+  }
+
+  // Runs inside the download lock, so a locked namespace fails at once and
+  // #unlocked waits for unlock outside the lock
+  async #downloadInto(ref, local, options, signal) {
+    signal.throwIfAborted();
+    const authorize = binaryGrant(this.#options.access, 'write', local);
+    await authorize();
+    const binary = this.#storage.binary;
+    let reader;
+    try {
+      reader = await binary.openSealed(local, { signal, wait: false });
+    } catch (error) {
+      if (error.code !== 'ENOTFOUND') throw error;
+    }
+    if (reader) {
+      try {
+        const found = { ...local, size: reader.size };
+        signal.throwIfAborted();
+        await options.published?.(found);
+        return found;
+      } finally {
+        await reader.close();
+      }
+    }
+    const input = await this.#call('manifest', { reference: ref }, signal);
+    const manifest = await binary.validateManifest(ref, input);
+    await binary.validateManifest(local, manifest);
+    const key = this.#options.key;
+    const prefix = lanePrefix(this.#unit, 'download', ref);
+    const download = async (draft) => {
+      const ranges = missingRanges(await draft.progress());
+      const keyed = keyedSignal(this.#storage, local.namespace, signal);
+      if (ranges.length > 0) {
+        const plan = transferPlan(ranges, manifest, key);
+        keyed.throwIfAborted();
+        const readable = this.#connection.createReadable();
+        const lane = { prefix, key, authorize, draft };
+        const request = (signal) => {
+          const params = { reference: ref, ranges, streamId: readable.id };
+          return this.#call('readRanges', params, signal, NO_TIMEOUT);
+        };
+        await transfer(readable, plan, lane, keyed, request);
+      }
+      const { published } = options;
+      return draft.seal({ signal: keyed, authorize, published });
+    };
+    const { retainPartial } = options;
+    return withTransfer(binary, local, manifest, download, {
+      retainPartial,
+      signal,
+      wait: false,
+    });
+  }
+
+  upload(reference, options) {
+    const upload = () => this.#upload(reference, options);
+    return this.#track(this.#unlocked(upload));
+  }
+
+  async #upload(reference, options = {}) {
+    this.signal.throwIfAborted();
+    const ref = binaryReference(reference);
+    const binary = this.#storage.binary;
+    const signal = combinedSignal(this.signal, options.signal);
+    const local = localBinaryRef(ref, options.source);
+    const authorize = binaryGrant(this.#options.access, 'read', local);
+    await authorize();
+    const reader = await binary.openSealed(local, { signal });
+    const keyed = keyedSignal(this.#storage, local.namespace, signal);
+    try {
+      const { manifest } = reader;
+      const remote = { ...ref, size: manifest.size };
+      await binary.validateManifest(ref, manifest);
+      signal.throwIfAborted();
+      const prepare = { reference: remote, manifest };
+      const ranges = await this.#call('prepare', prepare, signal);
+      const key = this.#options.key;
+      const plan = transferPlan(ranges, manifest, key);
+      if (plan.length > 0) {
+        signal.throwIfAborted();
+        const prefix = lanePrefix(this.#unit, 'upload', ref);
+        const stream = this.#connection.createStream(
+          binaryIdentity(ref),
+          plan.length,
+        );
+        const lane = { prefix, key, authorize, reader };
+        const request = (signal) => {
+          const params = { reference: remote, ranges, streamId: stream.id };
+          return this.#call('writeRanges', params, signal, NO_TIMEOUT);
+        };
+        await transfer(stream, plan, lane, keyed, request);
+      }
+      const result = await this.#call('finish', { reference: remote }, signal);
+      const sealed = binaryReference(result);
+      if (
+        sealed.namespace !== remote.namespace ||
+        sealed.size !== remote.size ||
+        binaryIdentity(sealed) !== binaryIdentity(remote)
+      ) {
+        throw codedError(
+          'EPROTOCOL',
+          'Published binary does not match reference',
+        );
+      }
+      return sealed;
+    } finally {
+      await reader.close();
+    }
+  }
+
+  // Event-based handoff: no callback of this session commits after close
+  close() {
+    if (!this.#closed) {
+      this.#closed = Promise.resolve().then(() => this.#close());
+      this.status = 'closing';
+      this.#controller.abort(
+        codedError('EDETACHED', 'Synchronization detached'),
+      );
+    }
+    return this.#closed;
+  }
+
+  async #close() {
+    if (this.#timer) clearInterval(this.#timer);
+    this.#timer = null;
+    if (this.#onLocal) this.#storage.off('change', this.#onLocal);
+    this.#releaseStale();
+    if (this.#onRemote) this.#remote?.off?.('change', this.#onRemote);
+    if (this.#onEditing) this.#remote?.off?.('editing', this.#onEditing);
+    this.#detachEdits?.();
+    if (this.#onClose) this.#connection.off?.('close', this.#onClose);
+    const closing = Array.from(this.#running);
+    const canRelease = this.#ownsGrant && this.#remote?.release;
+    const isOwner = canRelease ? await this.#mayRelease() : false;
+    if (isOwner && this.#connection.active) {
+      const { token } = this.#options;
+      const options = { timeout: RELEASE_TIMEOUT };
+      closing.push(this.#remote.release({ token }, options));
+    }
+    await Promise.allSettled(closing);
+    this.status = 'detached';
+    this.#onClosed?.(this);
+  }
+
+  async recover(options = {}) {
+    const reasons = ['identity', 'reset'];
+    if (
+      this.status !== 'suspended' ||
+      !reasons.includes(this.reason) ||
+      options.approve !== true
+    ) {
+      throw codedError('ETRUST', 'Recovery needs approval');
+    }
+    const lifetime = this.#internals.signal;
+    const signal = combinedSignal(this.#options.access.signal, lifetime);
+    signal.throwIfAborted();
+    this.#state.remote = null;
+    this.#state.pull = null;
+    this.#state.push = null;
+    if (options.replica) this.#state.replica = options.replica;
+    await this.#track(this.#saveState(signal));
+    await this.#resetProgress();
+  }
+}
+
+class Synchronization {
+  #storage = null;
+  #session = null;
+  #retiring = null;
+  #peers = new Set();
+
+  constructor(storage) {
+    this.#storage = storage;
+  }
+
+  get state() {
+    const session = this.#session;
+    if (!session) return { status: 'detached', reason: '' };
+    return { status: session.status, reason: session.reason };
+  }
+
+  // The acknowledged progress of known replicas, live or absent (D11.3)
+  replicas() {
+    const internal = this.#storage[SYNC_STORAGE];
+    internal.assertOpen();
+    return internal.progress.list();
+  }
+
+  // Drops a replica's entry: retention stops keeping history for it
+  forget(key) {
+    const internal = this.#storage[SYNC_STORAGE];
+    internal.assertOpen();
+    if (typeof key !== 'string') {
+      return Promise.reject(new TypeError('Invalid replica key'));
+    }
+    return internal.progress.forget(key);
+  }
+
+  // Records a pull or a push did not apply, without their content:
+  // `{ items, cursor }` by `entity`, `scope`, `source`, `direction`,
+  // `cursor` and `limit`
+  refused(query = {}) {
+    const internal = this.#storage[SYNC_STORAGE];
+    internal.assertOpen();
+    return new RefusedRecords(internal.files).list(query);
+  }
+
+  // The record stays as this replica has it, or absent. A dismissed push
+  // refusal no longer keeps the record's history from retention
+  dismiss(id, direction) {
+    const internal = this.#storage[SYNC_STORAGE];
+    internal.assertOpen();
+    if (!isRecordId(id)) {
+      return Promise.reject(new TypeError('Invalid record id'));
+    }
+    if (direction !== 'pull' && direction !== 'push') {
+      return Promise.reject(new TypeError('Invalid refusal direction'));
+    }
+    return new RefusedRecords(internal.files).remove(id, direction);
+  }
+
+  // Asks the uplink again for what this replica refused, and offers again
+  // what the uplink refused
+  retry() {
+    if (this.#session?.status !== 'active') {
+      return Promise.reject(codedError('EDETACHED', 'No active uplink'));
+    }
+    return this.#session.retry();
+  }
+
+  // The storage owner may have one uplink, including while it starts.
+  async attach(connection, options = {}) {
+    this.#storage[SYNC_STORAGE].assertOpen();
+    if (this.#session || this.#retiring) {
+      throw codedError('EATTACHED', 'Uplink already attached or closing');
+    }
+    const forget = (peer) => {
+      if (this.#session === peer) this.#session = null;
+    };
+    const session = new SyncSession(this.#storage, connection, options, forget);
+    this.#session = session;
+    try {
+      await session.start();
+      if (session.status === 'closing' || session.status === 'detached') {
+        throw codedError('EDETACHED', 'Synchronization detached');
+      }
+      return this.state;
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
+  }
+
+  detach() {
+    this.#retiring ??= Promise.resolve()
+      .then(() => {
+        const sessions = [this.#session, ...this.#peers];
+        return Promise.all(sessions.map((session) => session?.close()));
+      })
+      .finally(() => {
+        this.#peers.clear();
+        this.#retiring = null;
+      });
+    return this.#retiring;
+  }
+
+  async switch(connection, options = {}) {
+    await this.detach();
+    return this.attach(connection, options);
+  }
+
+  sync() {
+    if (!this.#session || this.#session.status !== 'active') {
+      return Promise.reject(codedError('EDETACHED', 'No active uplink'));
+    }
+    return this.#session.run();
+  }
+
+  async recover(options = {}) {
+    const session = this.#session;
+    if (!session) throw codedError('EDETACHED', 'No uplink to recover');
+    await session.recover(options);
+  }
+
+  // Direct authenticated peers are exchange transports, not extra uplinks.
+  // A peer leaves the set when it closes; a lost connection closes it.
+  // A peer suspended for trust stays until it is recovered or closed.
+  async exchange(connection, options = {}) {
+    this.#storage[SYNC_STORAGE].assertOpen();
+    if (this.#retiring) {
+      throw codedError('EDETACHED', 'Synchronization detached');
+    }
+    const forget = (peer) => this.#peers.delete(peer);
+    const session = new SyncSession(this.#storage, connection, options, forget);
+    this.#peers.add(session);
+    try {
+      await session.start(() => session.close());
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
+    if (connection.active === false) await session.close();
+    return session;
+  }
+
+  exportPage(cursor, options) {
+    return exportPage(this.#storage, cursor, options);
+  }
+
+  revisionNodes(offer, cursor, options) {
+    return readRevisionNodes(this.#storage, offer, cursor, options);
+  }
+
+  importPage(records, options) {
+    return importPage(this.#storage, records, options);
+  }
+
+  async confirmed(meta) {
+    return this.#session?.status === 'active' && this.#session.confirmed(meta);
+  }
+
+  #uplink() {
+    if (!this.#session) throw codedError('EDETACHED', 'No uplink');
+    return this.#session;
+  }
+
+  async invokeContract(request) {
+    return this.#uplink().contract('invokeContract', request);
+  }
+
+  async contractEvidence(request) {
+    return this.#uplink().contract('contractEvidence', request);
+  }
+
+  download(reference, options) {
+    return this.#binary('download', reference, options);
+  }
+
+  upload(reference, options) {
+    return this.#binary('upload', reference, options);
+  }
+
+  // An explicit connection gets a binary-only session of its own
+  async #binary(method, reference, options) {
+    if (!options?.connection) return this.#uplink()[method](reference, options);
+    if (this.#retiring) {
+      throw codedError('EDETACHED', 'Synchronization detached');
+    }
+    const session = new SyncSession(this.#storage, options.connection, options);
+    this.#peers.add(session);
+    try {
+      await untilAborted(
+        session.startBinary(),
+        options.signal ?? session.signal,
+      );
+      return await session[method](reference, options);
+    } finally {
+      await session.close();
+      this.#peers.delete(session);
+    }
+  }
+}
+
 // storage.js
 
 // An edit on the frontier can settle a registration after a crash.
@@ -25349,7 +29529,10 @@ class Storage {
   #keys = null;
   #signer = null;
   #auth = null;
+  #sync = null;
+  #internals = null;
   #schema = null;
+  #history = 0;
   #opening = null;
   #ownsFiles = false;
   #closing = null;
@@ -25715,6 +29898,11 @@ class Storage {
     return this.#periods;
   }
 
+  get sync() {
+    this.#assertOpen();
+    return (this.#sync ??= new Synchronization(this));
+  }
+
   #assertOpen() {
     if (!this.#ownsFiles || this.#closing) throw this.#closedError();
   }
@@ -26054,6 +30242,22 @@ class Storage {
       if (row?.meta.encrypted) this.#checkSession(session);
       return value;
     });
+  }
+
+  // Reads and writes for storage routes: they fail with ELOCKED at once
+  // instead of waiting for unlock
+  #immediate() {
+    const now = (id, select) => this.#readIn(this.#keys.session, id, select);
+    const immediate = Object.freeze({
+      readRecord: (id, options = {}) =>
+        now(id, (row) => row && this.#snapshot(row, options.revision)),
+      metadata: (id) => now(id, (row) => (row ? copyJson(row.meta) : null)),
+    });
+    CONTRACT_COMMITS.set(immediate, {
+      result: (request) => this.#commitResult(request),
+      failure: (evidence) => this.#commitFailure(evidence),
+    });
+    return immediate;
   }
 
   readRecord(id, options = {}) {
@@ -26864,6 +31068,18 @@ class Storage {
     }
   }
 
+  // Retention a revision import defers past its commit, in a write of its
+  // own, so a long history is not read again inside the import's lock. A
+  // crash or close before it leaves the record to its next write or to the
+  // next retain() sweep, which compact from the stored history alone
+  async #retainLater(id) {
+    try {
+      await this.#write(() => this.#retainNow(id));
+    } catch (error) {
+      if (!isFilesGone(error)) this.#emit('error', retentionError(id, error));
+    }
+  }
+
   // A record whose history cannot be read is reported and left as it is,
   // so one damaged record does not stop the sweep
   async #retainOne(id) {
@@ -26949,6 +31165,7 @@ class Storage {
     const isComplete = history.missing.size === 0;
     const isPruned = isComplete && !sameMembers(pruned, history.cuts);
     if (remove.length === 0 && !isPruned) return 0;
+    this.#history++;
     await this.#files.protect(async () => {
       const records = this.#records;
       if (remove.length > 0 && isUnion) {
@@ -28022,6 +32239,63 @@ class Storage {
     return outcome.results[0].entries[0];
   }
 
+  // Internal access for the synchronization module
+  get [SYNC_STORAGE]() {
+    if (this.#internals) return this.#internals;
+    this.#internals = Object.freeze({
+      files: this.#files,
+      signal: this.#lifetime.signal,
+      assertOpen: () => this.#assertOpen(),
+      records: this.#records,
+      journal: this.#publication.journal,
+      write: (operation) => this.#write(operation),
+      observe: (operation) => this.#observe(operation),
+      replica: () => this.#publication.replica,
+      sequence: () => this.#publication.sequence,
+      history: () => this.#history,
+      eviction: () => this.#publication.eviction,
+      entities: this.#entities,
+      commit: (plan, entry, previous, data) =>
+        this.#commit(plan, entry, previous, data),
+      retainLater: (id) => this.#retainLater(id),
+      materialize: (envelope, revision) =>
+        this.#materialize(envelope, revision),
+      emit: (name, event) => this.#emit(name, event),
+      hasValidator: this.#validate !== null,
+      validateData: (entity, data, before) =>
+        this.#validateData(entity, data, before),
+      verifyProof: (meta) => this.#verifyProof({ meta }),
+      binarySession: (namespace) => this.#binarySession(namespace),
+      immediate: this.#immediate(),
+      keySession: () => this.#keys.session,
+      checkSession: (session) => this.#checkSession(session),
+      progress: this.#progress,
+      // Edit registrations: the editing route and the uplink session only
+      edits: () => this.#edits,
+      // Unattended reconciliation of imported competing heads
+      reconcile: (entity, record, load) => {
+        const policy = this.#policies.get(entity.name);
+        const onError = (error) =>
+          this.#emit('error', mergeRefusal(record, error));
+        const options = { resolvers: this.#resolvers, onError };
+        return reconcile(policy, record, conflictGraph(entity, load), options);
+      },
+      reconciledNode: (identity, entity, decision, options) =>
+        this.#reconciledNode(identity, entity, decision, {
+          ...options,
+          schema: null,
+        }),
+      hasResolver: (name) => isPlainObject(this.#policies.get(name)),
+    });
+    return this.#internals;
+  }
+
+  // The key session signal of an encrypted binary namespace, or null
+  #binarySession(namespace) {
+    const isProtected = this.#binary[BINARY_PROTECTED](namespace);
+    return isProtected ? this.#keys.session.signal : null;
+  }
+
   // Storage consumption by area, measured on request. Advisory: it holds no
   // lock beyond one directory read, so concurrent writes may be half counted.
   async usage({ signal } = {}) {
@@ -28079,6 +32353,7 @@ class Storage {
       keyAccess(this.#keys).close();
       return;
     }
+    await this.#sync?.detach();
     // Drain writes admitted before close before shutting down binary I/O
     // and dropping keys
     await this.#exclusive(() => {});
@@ -28962,6 +33237,7 @@ export {
   nodeKeyLink,
   endorseNodeKey,
   signRestart,
+  registerStorage,
   canonical,
   compoundId,
   digest,

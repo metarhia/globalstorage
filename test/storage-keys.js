@@ -5,14 +5,18 @@ const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 
 const { open, openFiles, createMemoryFiles } = require('..');
-const { KeyStore, generateKeys } = require('..');
+const { KeyStore, generateKeys, Permissions } = require('..');
 const keyFiles = require('./utils/keys.js');
-const { createUnlockKey } = keyFiles;
+const { plantVersion, readKeyRecord, writeKeyRecord } = keyFiles;
+const { ENDORSEMENT, spkiOf, linkOf, createUnlockKey } = keyFiles;
+const { sign } = require('../lib/crypto.js');
 const { useTemp } = require('./utils/temp.js');
 const { READ_ENTITY_SNAPSHOT } = require('../lib/views.js');
 const { isPending } = require('./utils/owner.js');
 
 const LOCKED = { code: 'ELOCKED' };
+const DENIED = { code: 'EACCESS' };
+const SYNC = Permissions.local([{ read: true, write: true, delete: true }]);
 
 const schema = {
   entities: {
@@ -182,6 +186,110 @@ test('record proofs name their key version across rotation', async (t) => {
   const third = await reopened.insert({ text: 'c' }, { entity: 'Signed' });
   assert.equal((await reopened.metadata(third)).proof.version, 2);
   await reopened.close();
+});
+
+test('a planted authority key version signs no record', async (t) => {
+  const fields = { owner: 'string' };
+  const schema = { entities: { Claim: { fields, authority: 'operator' } } };
+  const planted = await generateKeys('sign');
+  const forging = { keyId: 'operator', version: 2, ...planted };
+  const forger = await open({ memory: true, schema, signer: forging });
+  t.after(() => forger.close());
+  const id = await forger.insert({ owner: 'forged' }, { entity: 'Claim' });
+  const page = await forger.sync.exportPage(null, { access: SYNC });
+  const unlockKey = await createUnlockKey();
+  // The authority itself, and a replica that only holds the authority key
+  for (const signer of [{ keyId: 'operator' }, null]) {
+    for (const isLocked of [false, true]) {
+      const files = createMemoryFiles();
+      const victim = await open({ files, schema, signer, unlockKey });
+      t.after(() => victim.close());
+      await victim.keys.loadOrCreate('operator', 'sign');
+      await plantVersion(files, 'operator', planted);
+      if (isLocked) await victim.keys.lock();
+      const importing = victim.sync.importPage(page.records, { access: SYNC });
+      await assert.rejects(importing, DENIED);
+      assert.equal(await victim.get(id), null);
+    }
+  }
+});
+
+// The first version replaced by the attacker's key, which endorses the
+// second version again
+const replaceFirstVersion = async (files, id, attacker) => {
+  const record = await readKeyRecord(files, id);
+  const publicKey = await spkiOf(attacker.publicKey);
+  const root = { ...record.history[0], publicKey };
+  const link = linkOf(record, root, record);
+  const endorsement = await sign(attacker.privateKey, ENDORSEMENT, link);
+  await writeKeyRecord(files, { ...record, history: [root], endorsement });
+};
+
+test('a replaced first authority key version signs no record', async (t) => {
+  const fields = { owner: 'string' };
+  const schema = { entities: { Claim: { fields, authority: 'operator' } } };
+  const attacker = await generateKeys('sign');
+  const forging = { keyId: 'operator', version: 1, ...attacker };
+  const forger = await open({ memory: true, schema, signer: forging });
+  t.after(() => forger.close());
+  const id = await forger.insert({ owner: 'forged' }, { entity: 'Claim' });
+  const page = await forger.sync.exportPage(null, { access: SYNC });
+  const unlockKey = await createUnlockKey();
+  for (const signer of [{ keyId: 'operator' }, null]) {
+    for (const isLocked of [false, true]) {
+      const files = createMemoryFiles();
+      const victim = await open({ files, schema, signer, unlockKey });
+      t.after(() => victim.close());
+      await victim.keys.loadOrCreate('operator', 'sign');
+      await victim.keys.rotate('operator');
+      await replaceFirstVersion(files, 'operator', attacker);
+      if (isLocked) await victim.keys.lock();
+      const importing = victim.sync.importPage(page.records, { access: SYNC });
+      await assert.rejects(importing, DENIED);
+      assert.equal(await victim.get(id), null);
+    }
+  }
+});
+
+test('a malformed later authority key is no proof', async (t) => {
+  const fields = { owner: 'string' };
+  const schema = { entities: { Claim: { fields, authority: 'operator' } } };
+  const unlockKey = await createUnlockKey();
+  for (const isLocked of [false, true]) {
+    const files = createMemoryFiles();
+    const victim = await open({ files, schema, unlockKey });
+    t.after(() => victim.close());
+    const keys = await victim.keys.loadOrCreate('operator', 'sign');
+    await victim.keys.rotate('operator');
+    // A replica that holds the genuine first version signs a claim
+    const { publicKey, privateKey } = keys;
+    const genuine = { keyId: 'operator', version: 1, publicKey, privateKey };
+    const writer = await open({ memory: true, schema, signer: genuine });
+    t.after(() => writer.close());
+    await writer.insert({ owner: 'genuine' }, { entity: 'Claim' });
+    const page = await writer.sync.exportPage(null, { access: SYNC });
+    const record = await readKeyRecord(files, 'operator');
+    await writeKeyRecord(files, { ...record, publicKey: 'AAAA' });
+    if (isLocked) await victim.keys.lock();
+    const importing = victim.sync.importPage(page.records, { access: SYNC });
+    await assert.rejects(importing, DENIED);
+  }
+});
+
+test('an unknown authority key version is no proof', async (t) => {
+  const fields = { owner: 'string' };
+  const schema = { entities: { Claim: { fields, authority: 'operator' } } };
+  const victim = await open({ memory: true, schema });
+  t.after(() => victim.close());
+  const genuine = await victim.keys.loadOrCreate('operator', 'sign');
+  const { publicKey, privateKey } = genuine;
+  const forging = { keyId: 'operator', version: 5, publicKey, privateKey };
+  const forger = await open({ memory: true, schema, signer: forging });
+  t.after(() => forger.close());
+  await forger.insert({ owner: 'later' }, { entity: 'Claim' });
+  const page = await forger.sync.exportPage(null, { access: SYNC });
+  const importing = victim.sync.importPage(page.records, { access: SYNC });
+  await assert.rejects(importing, DENIED);
 });
 
 test('record proofs of every endorsed version verify locked', async (t) => {

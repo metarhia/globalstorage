@@ -14,6 +14,7 @@ const periods = require('./lib/periods.js');
 const { periodHash, verifyPeriodRecord, verifyEntryProof } = periods;
 const { comparePeriodRecords, compareRecordReference } = periods;
 const { verifyNodeKeys, nodeKeyLink, endorseNodeKey, signRestart } = periods;
+const { registerStorage } = require('./lib/sync.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { compoundId } = require('./lib/format.js');
 const { createMemoryFiles } = require('./lib/fsi-memory.js');
@@ -56,6 +57,7 @@ module.exports = {
   nodeKeyLink,
   endorseNodeKey,
   signRestart,
+  registerStorage,
   canonical,
   compoundId,
   digest,

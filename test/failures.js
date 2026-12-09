@@ -3,11 +3,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, createMemoryFiles } = require('..');
-const { comparePeriodRecords } = require('..');
+const { open, createMemoryFiles, Permissions } = require('..');
+const { registerStorage, comparePeriodRecords } = require('..');
 const { installOwner } = require('../lib/owner.js');
 const { openOwnerFiles } = require('../lib/fsi-browser.js');
 const { installMockOpfs } = require('./utils/mock-opfs.js');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+
+const rules = [{ read: true, write: true, delete: true }];
+const access = Permissions.local(rules);
 const stop = new Error('stop');
 const quick = { timeout: 20000 };
 
@@ -32,6 +36,69 @@ test('appends go on after a failed write', quick, async (t) => {
   await storage.close();
   await assert.rejects(log.append(first), { code: 'ECLOSED' });
   await assert.rejects(log.append(first), { code: 'ECLOSED' });
+});
+
+test('a malformed record does not stop its page', async (t) => {
+  const entities = {
+    Note: {},
+    Fixed: { strategy: 'immutable' },
+    Doc: { strategy: 'versioned', sync: 'history' },
+  };
+  const options = { memory: true, schema: { entities } };
+  const source = await open(options);
+  t.after(() => source.close());
+  const evil = { title: '\ud800' };
+  const forgeries = {
+    Note: (record) => ({ ...record, state: evil }),
+    Fixed: ({ state, ...record }) => (state ? record : null),
+    Doc: (record) => record,
+  };
+  for (const [entity, forge] of Object.entries(forgeries)) {
+    const target = await open(options);
+    t.after(() => target.close());
+    const bad = await source.insert({ title: 'bad' }, { entity });
+    const good = await source.insert({ title: 'good' }, { entity: 'Note' });
+    const { records } = await source.sync.exportPage(null, { access });
+    const pick = (id) => records.find((record) => record.id === id);
+    const refused = [];
+    await target.sync.importPage([forge(pick(bad)), pick(good)], {
+      access,
+      async revisionNodes(offer, cursor, request) {
+        const settings = { access, ...request };
+        const page = await source.sync.revisionNodes(offer, cursor, settings);
+        const nodes = page.nodes.map((item) => ({
+          ...item,
+          node: { ...item.node, data: 5 },
+        }));
+        return { ...page, nodes };
+      },
+      refuse: (record, error) => void refused.push([record.id, error.code]),
+    });
+    assert.deepEqual(refused, [[bad, 'EPROTOCOL']]);
+    assert.equal(await target.has(bad), false);
+    assert.deepEqual(await target.get(good), { title: 'good' });
+  }
+});
+
+test('a detach during a cycle is no error', async () => {
+  const remote = await open({ memory: true });
+  const local = await open({ memory: true });
+  const errors = [];
+  local.on('error', (error) => errors.push(error));
+  const units = {};
+  const permissions = new Permissions();
+  const settings = { permissions, methods: ROUTES };
+  const service = registerStorage(createHost(units), remote, settings);
+  const socket = new Connection(units);
+  const token = permissions.grant(rules);
+  socket.open();
+  await local.sync.attach(socket, { token, peer: 'peer', access });
+  await local.insert({ a: 1 });
+  await local.sync.detach();
+  assert.deepEqual(errors, []);
+  await service.close();
+  await local.close();
+  await remote.close();
 });
 
 test('a malformed period path is unverifiable', async () => {

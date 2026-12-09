@@ -3,11 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, generateKeys, verifyEntryProof } = require('..');
-const { recordSlot } = require('../lib/records.js');
+const { open, generateKeys, verifyEntryProof, Permissions } = require('..');
+const { recordSlot, recordRevision } = require('../lib/records.js');
 const { crashable } = require('./utils/crash.js');
 
 const FIVE = 300000;
+const HOUR = 3600000;
+const DAY = 86400000;
 const T0 = Date.UTC(2026, 0, 1);
 const TEXT = { text: 'string' };
 const SCHEMA = {
@@ -234,6 +236,163 @@ test('a check step reads a change list a part at a time', async () => {
   assert.ok(steps > 80, `${steps}`);
   assert.ok(most <= 2, `${most}`);
   await storage.close();
+});
+
+// D2: replicas that join the same writes, in any order and in any
+// groups, hold one state and one revision. Writers stamp from clocks a
+// month apart, records are deleted and made again, and more creations
+// than a generation keeps arrive after a deletion
+const NOTES = {
+  entities: {
+    note: {
+      fields: {
+        title: { type: 'string', required: true },
+        body: '?string',
+        tags: { type: 'array', crdt: 'or-set', required: false },
+        count: { type: 'number', crdt: 'counter', required: false },
+      },
+    },
+  },
+};
+const NOTE = { entity: 'note' };
+const ID = 'n1';
+const access = Permissions.local([{ read: true, write: true, delete: true }]);
+
+// A deterministic generator, so that a failing run can be found again
+const prng = (seed) => {
+  let state = seed;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+const shuffled = (items, random) => {
+  const list = items.slice();
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+};
+
+const realNow = Date.now;
+
+// A writer whose clock is `offset` away from the others
+const at = async (offset, task) => {
+  Date.now = () => realNow() + offset;
+  try {
+    return await task();
+  } finally {
+    Date.now = realNow;
+  }
+};
+
+const messageOf = async (storage) => {
+  const page = await storage.sync.exportPage(null, { access });
+  return page.records.find((message) => message.id === ID) ?? null;
+};
+
+const stateOf = async (storage) => ({
+  value: await storage.get(ID),
+  revision: (await storage.metadata(ID))?.revision ?? null,
+});
+
+const writeAt = async (storage, random) => {
+  const pick = Math.floor(random() * 6);
+  const meta = await storage.metadata(ID);
+  const isLive = meta !== null && !meta.deleted;
+  const tag = `t${Math.floor(random() * 4)}`;
+  if (!isLive || pick === 0) {
+    const title = `title ${Math.floor(random() * 100)}`;
+    await storage.set(ID, { title, tags: [tag] }, NOTE);
+  } else if (pick === 1) {
+    await storage.delete(ID, NOTE);
+  } else if (pick === 2) {
+    await storage.update(ID, { body: `body ${random()}` }, NOTE);
+  } else if (pick === 3) {
+    await storage.increment(ID, 'count', 1, NOTE);
+  } else {
+    const value = await storage.get(ID);
+    const tags = value.tags ?? [];
+    const next = tags.includes(tag)
+      ? tags.filter((item) => item !== tag)
+      : [...tags, tag];
+    await storage.update(ID, { tags: next }, NOTE);
+  }
+};
+
+// Creations born after every deletion above, from 384 writers: more than
+// the 256 a generation keeps, in groups of 128
+const creationsAfter = (message, time) => {
+  const groups = [];
+  for (let start = 0; start < 384; start += 128) {
+    const parts = {};
+    for (let i = start; i < start + 128; i++) {
+      const stamp = time + i * 1000;
+      const title = { $lww: { value: `p${i}`, time: stamp, replica: `p${i}` } };
+      parts[`${stamp}:p${i}`] = { title };
+    }
+    const fields = { $gen: { removed: null, parts } };
+    groups.push({ ...message, kind: 'delta', state: { fields } });
+  }
+  return groups;
+};
+
+test('replicas that join the same writes hold one revision', async (t) => {
+  const random = prng(20261217);
+  const offsets = [0, -30 * DAY, 12 * HOUR];
+  const writers = [];
+  for (let i = 0; i < offsets.length; i++) {
+    writers.push(await open({ memory: true, schema: NOTES, replica: `w${i}` }));
+  }
+  const fresh = [];
+  t.after(() => Promise.all([...writers, ...fresh].map((db) => db.close())));
+  const pool = [];
+  await writers[0].set(ID, { title: 'first' }, NOTE);
+  const base = await messageOf(writers[0]);
+  for (let step = 0; step < 60; step++) {
+    const index = Math.floor(random() * writers.length);
+    const writer = writers[index];
+    if (random() < 0.3) {
+      const from = writers[Math.floor(random() * writers.length)];
+      const message = await messageOf(from);
+      if (message !== null && from !== writer) {
+        await writer.sync.importPage([message], { access });
+      }
+    }
+    await at(offsets[index], () => writeAt(writer, random));
+    pool.push(await messageOf(writer));
+  }
+  pool.push(...creationsAfter(base, realNow() + 13 * HOUR));
+  // Every replica joins the whole pool in its own order
+  const states = [];
+  for (let run = 0; run < 4; run++) {
+    const db = await open({ memory: true, schema: NOTES, replica: `j${run}` });
+    fresh.push(db);
+    await db.sync.importPage([base], { access });
+    for (const message of shuffled(pool, random)) {
+      await db.sync.importPage([message], { access });
+    }
+    states.push(await stateOf(db));
+  }
+  for (let i = 1; i < states.length; i++) {
+    assert.deepEqual(states[i], states[0], `order ${i}`);
+  }
+  // The generation kept the latest creations after a deletion
+  const { state } = await messageOf(fresh[0]);
+  const { removed, parts } = state.fields.$gen;
+  assert.notEqual(removed, null);
+  assert.equal(Object.keys(parts).length, 256);
+  // The revision is the state's and the record's identity, schema
+  // included: replicas on two versions of a schema differ
+  const meta = await fresh[0].metadata(ID);
+  const fields = { ...meta, schema: 1 };
+  assert.equal((await recordRevision(fields, state)).revision, meta.revision);
+  const upgraded = await recordRevision({ ...fields, schema: 2 }, state);
+  assert.notEqual(upgraded.revision, meta.revision);
 });
 
 test('a list a cut first append left empty passes a check', async () => {

@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { open, createMemoryFiles } = require('..');
+const { open, Storage, createMemoryFiles, Permissions } = require('..');
 const { useTemp } = require('./utils/temp.js');
 const { recordFolder, recordName } = require('./utils/layout.js');
 
@@ -258,6 +258,59 @@ test(
   },
 );
 
+test('schema upgrades publish equal values and retain history', async (t) => {
+  const root = await useTemp(t);
+  const strategies = ['mutable', 'versioned', 'immutable'];
+  const schema = (version) => ({
+    entities: Object.fromEntries(
+      strategies.map((strategy) => [strategy, { version, strategy }]),
+    ),
+  });
+  const source = await open({ path: root, schema: schema(1) });
+  const ids = new Map();
+  for (const entity of strategies) {
+    ids.set(entity, await source.insert({ value: 1 }, { entity }));
+  }
+  const draft = ids.get('versioned');
+  const [oldHead] = await source.heads(draft);
+  await source.close();
+  const store = await open({ path: root, schema: schema(2) });
+  const peer = await open({ memory: true, schema: schema(2) });
+  t.after(() => Promise.all([store.close(), peer.close()]));
+  for (const [entity, id] of ids) {
+    await assert.rejects(store.set(id, { value: 1 }), { code: 'ESCHEMA' });
+    const previous = await store.metadata(id);
+    const migration = { from: 1, to: 2, transform: (data) => data };
+    assert.equal(await store.upgrade(entity, migration), 1);
+    assert.equal(await store.upgrade(entity, migration), 0);
+    const current = await store.metadata(id);
+    assert.equal(current.schema, 2);
+    assert.notEqual(current.revision, previous.revision);
+  }
+  const [head] = await store.heads(draft);
+  assert.notEqual(head, oldHead);
+  const access = Permissions.local([{ read: true, write: true }]);
+  let cursor = null;
+  for (;;) {
+    const page = await store.sync.exportPage(cursor, { access });
+    await peer.sync.importPage(page.records, {
+      access,
+      revisionNodes: (offer, cursor, request) =>
+        store.sync.revisionNodes(offer, cursor, { access, ...request }),
+    });
+    if (!page.more) break;
+    cursor = page.cursor;
+  }
+  for (const db of [store, peer]) {
+    const old = await db.readRecord(draft, { revision: oldHead });
+    assert.deepEqual(old.data, { value: 1 });
+    assert.equal(old.schema, 1);
+    for (const id of ids.values()) {
+      assert.equal((await db.readRecord(id)).schema, 2);
+    }
+  }
+});
+
 test('writes reuse unique keys when IndexedDB cannot open', async (t) => {
   const fail = () => {
     const request = { error: new Error('IndexedDB unavailable') };
@@ -299,6 +352,36 @@ test('writes reuse unique keys when IndexedDB cannot open', async (t) => {
     code: 'EUNIQUE',
   });
   assert.equal(lists, initial);
+});
+
+test('storage owns a supplied filesystem until it closes', async () => {
+  let closed = 0;
+  const files = {
+    ...createMemoryFiles(),
+    close: async () => {
+      closed++;
+    },
+  };
+  const owner = await open({ files });
+  const other = new Storage(files, {});
+  const controller = owner.sync;
+  assert.equal(controller, owner.sync);
+  assert.throws(() => other.sync, /closed/);
+  assert.equal(await owner.open(), owner);
+  await assert.rejects(open({ files }), { code: 'EBUSY' });
+  await assert.rejects(other.open(), { code: 'EBUSY' });
+  assert.throws(() => other.sync, /closed/);
+  await other.close();
+  assert.equal(closed, 0);
+  const id = await owner.insert({ owned: true });
+  assert.deepEqual(await owner.get(id), { owned: true });
+  await owner.close();
+  await assert.rejects(controller.attach({}), /closed/);
+  await assert.rejects(controller.exchange({}), /closed/);
+  const next = await open({ files });
+  assert.deepEqual(await next.get(id), { owned: true });
+  await next.close();
+  assert.equal(closed, 2);
 });
 
 test('concurrent close waits for an active native reader', async () => {
@@ -475,6 +558,27 @@ test('delayed refresh preserves newer view changes', async (t) => {
     assert.deepEqual(view.data(), data ?? {});
   }
   assert.equal(view.isDeleted, true);
+});
+
+test('a re-created mutable record starts without deleted fields', async (t) => {
+  const storage = await memoryStorage(t);
+  const peer = await memoryStorage(t);
+  const access = Permissions.local([{ read: true, write: true }]);
+  const id = await storage.insert({ a: 1, b: 2 });
+  await storage.increment(id, 'n', 5);
+  await storage.delete(id);
+  await storage.set(id, { a: 5 });
+  assert.deepEqual(await storage.get(id), { a: 5 });
+  await storage.delete(id);
+  await storage.insert({ c: 3 }, { id });
+  await storage.increment(id, 'n', 2);
+  assert.deepEqual(await storage.get(id), { c: 3, n: 2 });
+  await storage.delete(id);
+  await storage.set(id, { d: 4 });
+  assert.deepEqual(await storage.get(id), { d: 4 });
+  const page = await storage.sync.exportPage(null, { access });
+  await peer.sync.importPage(page.records, { access });
+  assert.deepEqual(await peer.get(id), { d: 4 });
 });
 
 test('undeclared fields keep the CRDT kind they have', async (t) => {

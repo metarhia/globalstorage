@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, createMemoryFiles, createUuid } = require('..');
+const { SYNC_STORAGE } = require('../lib/sync.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { crashed, crashable } = require('./utils/crash.js');
 
@@ -53,6 +54,23 @@ test('updates reuse the revisions checked by earlier ones', async (t) => {
   // Each update reads the head before it, and probes its own new file
   assert.ok(cached <= 40 * 3, `${cached} reads`);
   assert.ok(uncached > cached * 2, `${uncached} reads`);
+});
+
+test('a removed revision leaves the record cache', async (t) => {
+  const schema = { entities: { Note: { strategy: 'versioned' } } };
+  const db = await open({ memory: true, schema });
+  t.after(() => db.close());
+  const id = 'note';
+  await db.insert({ n: 0 }, { entity: 'Note', id });
+  const [first] = await db.heads(id);
+  const { records } = db[SYNC_STORAGE];
+  const meta = await records.meta(id);
+  const node = await records.recentNode(id, first, meta);
+  await db.update(id, { n: 1 });
+  assert.equal(await records.recentNode(id, first, meta), node);
+  assert.ok(Object.isFrozen(node));
+  await records.removeNode(id, first);
+  assert.equal(await records.recentNode(id, first, meta), null);
 });
 
 test('an update survives a crash after any write', async () => {

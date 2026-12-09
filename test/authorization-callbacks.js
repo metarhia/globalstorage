@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { BinaryStore, createMemoryFiles, serveMedia } = require('..');
+const { open, Permissions } = require('..');
+const { Connection } = require('./utils/metacom.js');
 
 const namespace = 'media';
 const bytes = Uint8Array.of(1, 2, 3);
@@ -86,4 +88,46 @@ test('draft.seal publishes only when authorize returns true', async (t) => {
   assert.deepEqual(published, [expected]);
   assert.deepEqual((await sealWith(draft, allow)).value, expected);
   assert.deepEqual(published, [expected, expected]);
+});
+
+const boundaryUnit = () => {
+  const boundary = {
+    replica: crypto.randomUUID(),
+    epoch: crypto.randomUUID(),
+    seq: 0,
+  };
+  return {
+    globalstorage: {
+      boundary: async () => boundary,
+      release: async () => true,
+    },
+  };
+};
+
+const attachWith = async (t, options) => {
+  const storage = await open({ memory: true });
+  const socket = new Connection(boundaryUnit());
+  socket.open();
+  t.after(async () => {
+    await storage.sync.detach();
+    socket.close();
+    await storage.close();
+  });
+  const access = Permissions.local([{ read: true, write: true }]);
+  const base = { token: 'token', peer: 'peer', mode: 'manual', access };
+  const attached = await settle(
+    storage.sync.attach(socket, { ...base, ...options }),
+  );
+  return { storage, attached };
+};
+
+test('sync trusts a peer only when verify returns true', async (t) => {
+  for (const { name, verdict } of DENIALS) {
+    const { attached } = await attachWith(t, { verify: verdict });
+    const { value, error } = attached;
+    const isSuspended = value?.reason === 'identity';
+    assert.ok(error === rejection || isSuspended, name);
+  }
+  const { attached } = await attachWith(t, { verify: allow });
+  assert.equal(attached.value.status, 'active');
 });

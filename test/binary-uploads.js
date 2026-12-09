@@ -2,10 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { open, createMemoryFiles } = require('..');
+const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 
 const namespace = 'media';
 const root = `binaries/${namespace}`;
+const rules = [{ namespace, read: true, write: true, delete: true }];
 const bytes = Uint8Array.from({ length: 10 }, (_, i) => i + 1);
 const other = Uint8Array.from({ length: 10 }, (_, i) => 20 - i);
 
@@ -168,4 +170,145 @@ test('a reusing seal keeps an encrypted body', async (t) => {
   await draft.close();
   assert.deepEqual(await stored(files, 'ciphertext'), before);
   assert.deepEqual(await readAll(storage, ref), bytes);
+});
+
+// A storage service and grants on it: peers upload through sync, `api`
+// calls the routes of its own grant directly
+const serve = async (t) => {
+  const { storage, files } = await openMemory(t);
+  const units = {};
+  const permissions = new Permissions();
+  const service = registerStorage(createHost(units), storage, {
+    permissions,
+    methods: ROUTES,
+  });
+  t.after(() => service.close());
+  const connect = () => {
+    const connection = new Connection(units);
+    connection.open();
+    t.after(() => connection.close());
+    return connection;
+  };
+  const peer = (options = {}) => {
+    const token = permissions.grant(rules, options);
+    const connection = connect();
+    return { connection, token, access: Permissions.local(rules) };
+  };
+  const api = async (options = {}) => {
+    const socket = connect();
+    await socket.load('globalstorage');
+    const token = permissions.grant(rules, options);
+    const unit = socket.api.globalstorage;
+    return (method, args) => unit[method]({ token, ...args });
+  };
+  return { storage, files, peer, api };
+};
+
+const requireUpload = true;
+
+test('a grant that requires an upload finishes only its own', async (t) => {
+  const server = await serve(t);
+  const source = await openMemory(t);
+  const ref = await sealed(source.storage, bytes);
+  const absent = await sealed(source.storage, other);
+  await sealed(server.storage, bytes);
+  const manifest = await source.storage.binary.manifest(ref);
+  const missing = await source.storage.binary.manifest(absent);
+  // Nothing tells whether the binary is there
+  const call = await server.api({ requireUpload });
+  const failures = [];
+  for (const reference of [ref, absent]) {
+    const failure = await call('finish', { reference }).catch((error) => error);
+    failures.push([failure.code, failure.message]);
+  }
+  assert.equal(failures[0][0], 404);
+  assert.deepEqual(failures[1], failures[0]);
+  assert.deepEqual(await call('prepare', { reference: ref, manifest }), [
+    [0, 10],
+  ]);
+  assert.deepEqual(
+    await call('prepare', { reference: absent, manifest: missing }),
+    [[0, 10]],
+  );
+  // A draft without bytes fails the same way present or not
+  const unwritten = [];
+  for (const reference of [ref, absent]) {
+    const failure = await call('finish', { reference }).catch((error) => error);
+    unwritten.push([failure.code, failure.message]);
+  }
+  assert.equal(unwritten[0][0], 409);
+  assert.deepEqual(unwritten[1], unwritten[0]);
+  // Without the option a grant publishes what is there
+  const shared = await server.api();
+  assert.deepEqual(await shared('prepare', { reference: ref, manifest }), []);
+  assert.deepEqual(await shared('finish', { reference: ref }), ref);
+  await assert.rejects(server.api({ requireUpload: 'yes' }), {
+    name: 'TypeError',
+  });
+});
+
+test('uploads by two grants at once keep one copy', async (t) => {
+  const server = await serve(t);
+  const source = await openMemory(t);
+  const ref = await sealed(source.storage, bytes);
+  const seen = [];
+  const verified = [];
+  const options = {
+    requireUpload,
+    async verifyBinary(sealedRef, read) {
+      verified.push(await read(0, sealedRef.size));
+      return true;
+    },
+    publishedBinary: (published) => seen.push(published),
+  };
+  const uploads = [server.peer(options), server.peer(options)].map((peer) =>
+    source.storage.sync.upload(ref, peer),
+  );
+  assert.deepEqual(await Promise.all(uploads), [ref, ref]);
+  assert.deepEqual(seen, [ref, ref]);
+  assert.deepEqual(verified, [bytes, bytes]);
+  const after = await stored(server.files);
+  assert.deepEqual([after.pending, after.manifests], [[], []]);
+  assert.equal(after.bodies.length, 1);
+  // A third grant uploads again and finds the same single body
+  const third = server.peer(options);
+  assert.deepEqual(await source.storage.sync.upload(ref, third), ref);
+  const writes = third.connection.calls.filter((item) =>
+    item.method.endsWith('/writeRanges'),
+  );
+  assert.equal(writes.length, 1);
+  assert.deepEqual(await stored(server.files), after);
+  // One that only finishes after the others gets nothing
+  const late = await server.api({ requireUpload });
+  await assert.rejects(late('finish', { reference: ref }), { code: 404 });
+  assert.deepEqual(await readAll(server.storage, ref), bytes);
+});
+
+test('a grant resumes its own draft and no other', async (t) => {
+  const server = await serve(t);
+  const source = await openMemory(t);
+  const ref = await sealed(source.storage, bytes);
+  let allow = false;
+  const options = { requireUpload, verifyBinary: () => allow };
+  const peer = server.peer(options);
+  await assert.rejects(source.storage.sync.upload(ref, peer), { code: 403 });
+  // A draft of a grant without the option is not this grant's either
+  const shared = server.peer({ verifyBinary: () => false });
+  await assert.rejects(source.storage.sync.upload(ref, shared), {
+    code: 403,
+  });
+  const writesOf = (connection) =>
+    connection.calls.filter((item) => item.method.endsWith('/writeRanges'));
+  allow = true;
+  const fresh = server.peer(options);
+  assert.deepEqual(await source.storage.sync.upload(ref, fresh), ref);
+  assert.equal(writesOf(fresh.connection).length, 1);
+  // The first grant's draft is whole: it seals without new bytes, keeps
+  // the body the fresh grant published and goes
+  const before = writesOf(peer.connection).length;
+  assert.deepEqual(await source.storage.sync.upload(ref, peer), ref);
+  assert.equal(writesOf(peer.connection).length, before);
+  const { bodies, pending } = await stored(server.files);
+  assert.equal(bodies.length, 2);
+  assert.equal(pending.length, 1);
 });

@@ -8,7 +8,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 const { open, createMemoryFiles } = require('..');
-const { EditRegistry } = require('../lib/editing.js');
+const { SYNC_STORAGE } = require('../lib/sync.js');
+const { EditRegistry, EDIT_REPLICA_LIMIT } = require('../lib/editing.js');
 const { useTemp } = require('./utils/temp.js');
 const { installStorageBrowser, openOwner } = require('./utils/owner.js');
 const { takeOver, within, until } = require('./utils/owner.js');
@@ -231,6 +232,135 @@ test('sessions outlive an owner takeover, fencing the old one', async (t) => {
   assert.deepEqual((await second.metadata(id)).heads, [revision]);
   const after = await second.edit(id);
   assert.deepEqual(after.base, [revision]);
+});
+
+// Each reference to the registry in a library file, by the function or
+// route around it
+const HEADER = new RegExp(
+  [
+    '^(?:const (\\w+) =',
+    ' {2}(?:async |get |static )?(#?[\\w[\\]]+)\\(',
+    ' {4}(\\w+): route\\()',
+  ].join('|'),
+);
+
+const registryUses = async (name, pattern) => {
+  const file = path.join(__dirname, '..', 'lib', name);
+  const lines = (await fs.readFile(file, 'utf8')).split('\n');
+  const uses = [];
+  let scope = '';
+  for (const line of lines) {
+    const found = HEADER.exec(line);
+    if (found) scope = found[1] ?? found[2] ?? found[3];
+    for (const call of line.matchAll(pattern)) {
+      uses.push(`${scope}:${call[1] ?? 'registry'}`);
+    }
+  }
+  return uses;
+};
+
+test('write paths reach the registry only by their session', async () => {
+  const allowed = new Set([
+    // Opening loads the registry and its files
+    '#open:registry',
+    '#open:load',
+    // A write: its own session, then the move of that session's base
+    '#editCommand:own',
+    '#advanceEdit:advance',
+    '#parentsOf:registry',
+    // Recovery: the move a committed write's frontier names
+    '#settleEdit:registry',
+    '#settleEdit:settle',
+    // Retention only keeps more
+    '#editBases:bases',
+    '#purgeEdits:purge',
+    // The edit API itself
+    '#openEdit:open',
+    '[OPEN_VIEW_EDIT]:advance',
+    'editing:editing',
+    '#editingChanged:editing',
+    // Handed to the editing route and the uplink session only
+    '[SYNC_STORAGE]:registry',
+  ]);
+  const uses = await registryUses('storage.js', /this\.#edits(?:\.(\w+)|\b)/g);
+  assert.ok(uses.length >= allowed.size);
+  for (const use of uses) assert.ok(allowed.has(use), use);
+  // Sync imports never see it: only the route and the uplink session do
+  const routes = new Set([
+    'editing:registry',
+    '#attachEdits:registry',
+    '#refreshEditing:registry',
+  ]);
+  const served = await registryUses('sync-routes.js', /\.edits\(\)/g);
+  const session = await registryUses('sync.js', /\.edits\(\)/g);
+  assert.deepEqual(new Set([...served, ...session]), routes);
+});
+
+test('a purge holds the edits lock for one removal at a time', async (t) => {
+  const START = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ['Date'], now: START });
+  const files = createMemoryFiles();
+  // Probe: edit files removed within one hold of the edits lock
+  let held = 0;
+  let heldRemovals = 0;
+  let mostPerHold = 0;
+  let removed = 0;
+  const firstRemoval = Promise.withResolvers();
+  const { lock, remove } = files;
+  files.lock = (name, mode, task) => {
+    if (name !== 'edits') return lock(name, mode, task);
+    return lock(name, mode, async () => {
+      held++;
+      heldRemovals = 0;
+      try {
+        return await task();
+      } finally {
+        held--;
+        mostPerHold = Math.max(mostPerHold, heldRemovals);
+      }
+    });
+  };
+  // A removal takes a turn of the event loop, as a disk would
+  files.remove = async (folder, name) => {
+    if (folder === 'edits') {
+      if (held > 0) heldRemovals++;
+      firstRemoval.resolve();
+      await new Promise(setImmediate);
+      removed++;
+    }
+    return remove(folder, name);
+  };
+  const db = await openStorage(t, { files });
+  const id = await db.insert({ title: 'a' }, { entity: 'Page' });
+  const session = await db.edit(id);
+  const registry = db[SYNC_STORAGE].edits();
+  for (let replica = 0; replica < 64; replica++) {
+    for (let i = 0; i < EDIT_REPLICA_LIMIT; i++) {
+      await registry.registerRemote(`device-${replica}`, {
+        session: crypto.randomUUID(),
+        id: crypto.randomUUID(),
+        entity: 'Page',
+        scope: 'default',
+        base: [],
+        duration: 1000,
+        reserve: true,
+      });
+    }
+  }
+  const total = 64 * EDIT_REPLICA_LIMIT;
+  t.mock.timers.setTime(START + 1000);
+  const sweep = db.retain();
+  await firstRemoval.promise;
+  // An edit write, an unrelated write and a read while files go
+  await db.update(id, { title: 'b' }, { edit: session.session });
+  await db.insert({ title: 'c' }, { entity: 'Page' });
+  assert.deepEqual(await db.get(id), { title: 'b' });
+  const removedMeanwhile = removed;
+  await sweep;
+  assert.equal(mostPerHold, 1);
+  assert.ok(removedMeanwhile < total);
+  assert.equal(removed, total);
+  assert.deepEqual(await files.list('edits'), [`${session.session}.json`]);
 });
 
 test('a purge never removes a file stored again meanwhile', async () => {

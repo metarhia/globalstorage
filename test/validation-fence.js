@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, Permissions, SmartContract, generateKeys } = require('..');
+const { registerStorage } = require('..');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 
@@ -268,6 +270,51 @@ test('a grant callback reading another record fences a contract', async (t) => {
     assert.deepEqual(await db.get(target), { count: 0 }, callback);
     await db.update(other, { count: 0 });
   }
+});
+
+// The approval of a remote call is a callback like a grant's own: it may
+// read any record, so a write during it fails the call
+test('a contract approval reading another record fences it', async (t) => {
+  const { db, target, source, other, contract } = await contractSetup(t);
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  let held = 0;
+  const authorizeContract = async () => {
+    const { count } = await db.get(other);
+    if (++calls === held) {
+      entered.resolve();
+      await gate.promise;
+    }
+    return count === 0;
+  };
+  const units = {};
+  const permissions = new Permissions();
+  const methods = { ...ROUTES, invokeContract: 'public' };
+  const options = { permissions, methods, authorizeContract };
+  registerStorage(createHost(units), db, options);
+  const local = await open({ memory: true });
+  t.after(() => local.close());
+  const { secretKey: key } = await generateKeys('data');
+  const connection = new Connection(units);
+  connection.open();
+  t.after(() => connection.close());
+  const token = permissions.grant(rules, { cipher: key });
+  const access = Permissions.local(rules);
+  const peer = { token, key, peer: 'remote', mode: 'manual', access };
+  await local.sync.attach(connection, peer);
+  const request = { contract: contract.hash, target, input: { source } };
+  await local.sync.invokeContract(request);
+  assert.deepEqual(await db.get(target), { count: 5 });
+  await db.set(target, { count: 0 });
+  // Hold the last call: the one that authorizes the commit
+  held = calls * 2;
+  const run = local.sync.invokeContract(request);
+  await entered.promise;
+  await db.update(other, { count: 1 });
+  gate.resolve();
+  await assert.rejects(run, { code: 409 });
+  assert.deepEqual(await db.get(target), { count: 0 });
 });
 
 test('a revocation during contract validation rejects it', async (t) => {

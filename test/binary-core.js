@@ -4,11 +4,240 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { createHash } = require('node:crypto');
 const { BinaryStore, createMemoryFiles, openFiles, serveMedia } = require('..');
-const { open } = require('..');
+const { open, Permissions } = require('..');
 const { createHash: browserHash } = require('../lib/sha256-browser.js');
+const { Connection, tick } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+test('concurrent downloads share a completed destination', async (t) => {
+  const store = await open({ memory: true });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const digest = hash(new Uint8Array());
+  const ref = { namespace: 'media', hash: 'sha256', digest, size: 0 };
+  const manifest = {
+    hash: 'sha256',
+    chunkSize: 4,
+    chunks: [],
+    digest,
+    size: 0,
+  };
+  const connection = new Connection({
+    globalstorage: {
+      async manifest() {
+        entered.resolve();
+        await release.promise;
+        return manifest;
+      },
+    },
+  });
+  connection.open();
+  t.after(async () => {
+    release.resolve();
+    connection.close();
+    await store.close();
+  });
+  const rules = [{ namespace: 'media', write: true }];
+  const options = { connection, access: Permissions.local(rules) };
+  const first = store.sync.download(ref, options);
+  await entered.promise;
+  const second = store.sync.download(ref, options);
+  const controller = new AbortController();
+  const cancelled = store.sync.download(ref, {
+    ...options,
+    signal: controller.signal,
+  });
+  const stopped = assert.rejects(cancelled, /cancel one waiting transfer/);
+  await tick();
+  controller.abort(new Error('cancel one waiting transfer'));
+  await stopped;
+  release.resolve();
+  assert.deepEqual(await Promise.all([first, second]), [ref, ref]);
+  assert.equal(connection.calls.length, 1);
+});
+
+test('aborting a range request during startup drains the stream', async (t) => {
+  const files = createMemoryFiles();
+  const store = await open({ files });
+  const namespace = 'media';
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  const digest = hash(bytes);
+  const ref = { namespace, hash: 'sha256', digest, size: bytes.length };
+  const manifest = { ...ref, chunkSize: 4, chunks: [digest] };
+  const connection = new Connection({
+    globalstorage: { manifest: () => manifest },
+  });
+  connection.open();
+  t.after(async () => {
+    connection.close();
+    await store.close();
+  });
+  await connection.load('globalstorage');
+  const controller = new AbortController();
+  connection.api.globalstorage.readRanges = async () => {
+    controller.abort(new Error('transfer canceled during startup'));
+    throw new Error('peer failed during startup');
+  };
+  let terminated = 0;
+  const create = connection.createReadable.bind(connection);
+  connection.createReadable = () => {
+    const stream = create();
+    const terminate = stream.terminate.bind(stream);
+    stream.terminate = async () => {
+      terminated++;
+      await terminate();
+    };
+    return stream;
+  };
+  const access = Permissions.local([{ namespace, write: true }]);
+  await assert.rejects(
+    store.sync.download(ref, {
+      connection,
+      access,
+      signal: controller.signal,
+      retainPartial: false,
+    }),
+    /transfer canceled during startup/,
+  );
+  assert.equal(terminated, 1);
+  assert.deepEqual(await files.list(`binaries/${namespace}/pending`), []);
+});
+
+test('temporary downloads discard interrupted ranges', async (t) => {
+  const files = createMemoryFiles();
+  const store = await open({ files });
+  t.after(() => store.close());
+  const bytes = Uint8Array.of(1, 2, 3, 4, 5, 6);
+  const digest = hash(bytes);
+  const ref = { namespace: 'source', hash: 'sha256', digest, size: 6 };
+  const manifest = {
+    hash: 'sha256',
+    chunkSize: 4,
+    size: bytes.length,
+    digest,
+    chunks: [hash(bytes.subarray(0, 4)), hash(bytes.subarray(4))],
+  };
+  let interrupted = true;
+  let rejected = false;
+  let stop = null;
+  let confirmed = Promise.withResolvers();
+  const write = files.write;
+  files.write = async (folder, name, text, options) => {
+    await write(folder, name, text, options);
+    if (!folder.endsWith('/pending')) return;
+    const { ranges } = JSON.parse(text);
+    if (ranges[0]?.[1] === 4) confirmed.resolve();
+  };
+  const readers = new Map();
+  const connection = new Connection({
+    globalstorage: {
+      manifest: () => manifest,
+      readRanges({ ranges, streamId }) {
+        if (rejected) throw new Error('Range request rejected');
+        const stream = readers.get(streamId);
+        stream.requested.resolve(ranges);
+        return stream.done.promise;
+      },
+    },
+  });
+  connection.createReadable = () => {
+    const id = crypto.randomUUID();
+    const requested = Promise.withResolvers();
+    const done = Promise.withResolvers();
+    done.promise.catch(() => {});
+    const stream = {
+      id,
+      requested,
+      done,
+      async *[Symbol.asyncIterator]() {
+        try {
+          const ranges = await requested.promise;
+          let length = 0;
+          for (const [start, end] of ranges) {
+            if (interrupted) {
+              yield bytes.subarray(start, start + 4);
+              await confirmed.promise;
+              throw new Error('Interrupted range');
+            }
+            yield bytes.subarray(start, end);
+            length += end - start;
+          }
+          done.resolve({ length });
+        } catch (error) {
+          done.reject(error);
+          throw error;
+        } finally {
+          readers.delete(id);
+        }
+      },
+      async terminate() {
+        requested.resolve([]);
+        readers.delete(id);
+        if (stop) {
+          stop.started.resolve();
+          await stop.release.promise;
+        }
+      },
+    };
+    readers.set(id, stream);
+    return stream;
+  };
+  connection.open();
+  t.after(() => connection.close());
+  for (const retainPartial of [true, false]) {
+    const namespace = retainPartial ? 'resumable' : 'transit';
+    const access = Permissions.local([{ namespace, write: true }]);
+    const destination = { ...ref, namespace };
+    const options = { connection, access, destination, retainPartial };
+    interrupted = true;
+    confirmed = Promise.withResolvers();
+    await assert.rejects(
+      store.sync.download(ref, options),
+      /Interrupted range/,
+    );
+    const receipts = await files.list(`binaries/${namespace}/pending`);
+    assert.equal(receipts.length, retainPartial ? 1 : 0);
+    connection.calls.length = 0;
+    interrupted = false;
+    assert.deepEqual(await store.sync.download(ref, options), destination);
+    const transfers = connection.calls
+      .filter(({ method }) => method === 'globalstorage/readRanges')
+      .map(({ args }) => args.ranges);
+    assert.deepEqual(transfers, retainPartial ? [[[4, 6]]] : [[[0, 6]]]);
+  }
+  const namespace = 'rejected';
+  const destination = { ...ref, namespace };
+  const access = Permissions.local([{ namespace, write: true }]);
+  const options = { connection, access, destination, retainPartial: false };
+  for (const synchronous of [false, true]) {
+    if (synchronous) {
+      connection.api.globalstorage.readRanges = () => {
+        throw new Error('Range request rejected');
+      };
+    } else {
+      rejected = true;
+    }
+    stop = {
+      started: Promise.withResolvers(),
+      release: Promise.withResolvers(),
+    };
+    const download = store.sync.download(ref, options);
+    const error = assert.rejects(download, /Range request rejected/);
+    try {
+      await stop.started.promise;
+      const pending = await files.list(`binaries/${namespace}/pending`);
+      assert.equal(pending.length, 1);
+    } finally {
+      stop.release.resolve();
+    }
+    await error;
+    assert.equal(readers.size, 0);
+    const pending = await files.list(`binaries/${namespace}/pending`);
+    assert.deepEqual(pending, []);
+  }
+});
 
 test('sparse transfers expose only verified chunks', async (t) => {
   const store = await open({
@@ -230,6 +459,68 @@ test('sealing checks durable chunks after reopening', async (t) => {
     await reopenedFiles.list(`binaries/${namespace}/sealed`),
     [],
   );
+});
+
+test('seal drains an outstanding read and releases its budget', async (t) => {
+  const chunkSize = 4 * 1024 * 1024;
+  const size = 2 * chunkSize;
+  const files = createMemoryFiles();
+  const binary = new BinaryStore(files, { chunkSize, maxInflightBytes: size });
+  t.after(() => binary.close());
+  const namespace = 'media';
+  const draft = await binary.open({ namespace });
+  const { id } = draft;
+  await draft.write(new Uint8Array(size));
+  await draft.close();
+
+  const started = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  let isClosed = false;
+  const { open } = files.binary;
+  files.binary.open = (folder, body) => ({
+    read(offset, length) {
+      if (offset === 0) return files.binary.read(folder, body, offset, length);
+      started.resolve();
+      return finish.promise;
+    },
+    close() {
+      isClosed = true;
+    },
+  });
+  const pending = await binary.open({ namespace, id, existing: true });
+  const controller = new AbortController();
+  const sealed = assert.rejects(
+    pending.seal({ signal: controller.signal }),
+    /seal canceled/,
+  );
+  try {
+    await started.promise;
+    controller.abort(new Error('seal canceled'));
+    await tick();
+    assert.equal(isClosed, false);
+  } finally {
+    finish.resolve(new Uint8Array(chunkSize));
+  }
+  await sealed;
+  assert.equal(isClosed, true);
+
+  let fail = () => new Uint8Array(0);
+  files.binary.open = (folder, body) => ({
+    read(offset, length) {
+      if (offset === 0) return files.binary.read(folder, body, offset, length);
+      return fail();
+    },
+  });
+  await assert.rejects(pending.seal(), {
+    code: 'ECORRUPT',
+    message: /Incomplete binary read/,
+  });
+  fail = () => {
+    throw new Error('prefetch failed');
+  };
+  await assert.rejects(pending.seal(), /prefetch failed/);
+  files.binary.open = open;
+  assert.equal((await pending.seal()).size, size);
 });
 
 test('seal scans within a one-chunk budget', async (t) => {
@@ -590,6 +881,72 @@ test('media reuses a caller reader and readers make blobs', async (t) => {
   await assert.rejects(binary.remove(ref), { code: 'EBUSY' });
   await reader.close();
   assert.equal(await binary.remove(ref), true);
+});
+
+test('hash schemes name different binaries', async (t) => {
+  const files = createMemoryFiles();
+  const binary = new BinaryStore(files, { chunkSize: LEAF });
+  const store = await open({ memory: true });
+  t.after(() => Promise.all([binary.close(), store.close()]));
+  const namespace = 'media';
+  const bytes = patterned(100);
+  const prefixed = new Uint8Array(101);
+  prefixed.set(bytes, 1);
+  const seal = async (data, options) => {
+    const draft = await binary.open({ namespace, ...options });
+    await draft.write(data, 0);
+    const ref = await draft.seal();
+    await draft.close();
+    return ref;
+  };
+  const tree = await seal(bytes, { hash: 'tree' });
+  const plain = await seal(prefixed, {});
+  assert.equal(tree.digest, plain.digest);
+  assert.deepEqual([tree.hash, plain.hash], ['tree', 'sha256']);
+  const allowed = Permissions.local([
+    { namespace, read: true, ids: [`tree-${tree.digest}`] },
+  ]);
+  await allowed.binary('read', tree);
+  await assert.rejects(allowed.binary('read', plain), { code: 'EACCESS' });
+  const unqualified = { namespace, digest: tree.digest };
+  await assert.rejects(
+    binary.openSealed(unqualified),
+    /Invalid binary reference/,
+  );
+  await assert.rejects(allowed.binary('read', unqualified), {
+    code: 'EACCESS',
+  });
+  const reader = await binary.openSealed(plain);
+  assert.deepEqual(await reader.read(0, 101), prefixed);
+  await assert.rejects(
+    serveMedia(binary, new Request('http://localhost/'), tree, { reader }),
+    /does not match/,
+  );
+  await reader.close();
+
+  const manifest = await binary.manifest(tree);
+  await assert.rejects(
+    binary.open({ namespace, manifest: { ...manifest, hash: undefined } }),
+    /Invalid binary manifest/,
+  );
+  const wrongRoot = { ...manifest, digest: hash(bytes) };
+  await assert.rejects(
+    binary.open({ namespace, manifest: wrongRoot }),
+    /do not match its root/,
+  );
+  const remote = { ...manifest, hash: 'sha256' };
+  const connection = new Connection({
+    globalstorage: { manifest: () => remote },
+  });
+  connection.open();
+  t.after(() => connection.close());
+  const access = Permissions.local([{ namespace, write: true }]);
+  await assert.rejects(
+    store.sync.download(tree, { connection, access }),
+    /Manifest does not match/,
+  );
+  assert.equal(await binary.remove(plain), true);
+  assert.equal(await binary.has(tree), true);
 });
 
 test('a media reader serves only its own resource', async (t) => {

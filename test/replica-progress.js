@@ -2,9 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { setTimeout: sleep } = require('node:timers/promises');
 
-const { createMemoryFiles } = require('..');
+const { open, Permissions, registerStorage, createMemoryFiles } = require('..');
 const { ReplicaProgress } = require('../lib/replicas.js');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -12,6 +14,7 @@ const ABSENCE = 30 * DAY;
 const KEY_A = 'a'.repeat(64);
 const KEY_B = 'b'.repeat(64);
 const KEY_C = 'c'.repeat(64);
+const rules = [{ read: true, write: true, delete: true }];
 
 test('liveness needs a recent ack past where the storage was', async () => {
   const files = createMemoryFiles();
@@ -77,6 +80,34 @@ test('progress files keep new entries, moved positions and marks', async () => {
   assert.equal(empty.entry(KEY_A), null);
 });
 
+test('damaged progress files open with an error', async (t) => {
+  const files = createMemoryFiles();
+  const first = await open({ files });
+  await first.insert({ n: 1 });
+  await first.close();
+  await files.write('replicas', `${KEY_A}.json`, '{"format":1}');
+  await files.write('replicas', `${KEY_B}.json`, 'not json');
+  await files.write('replicas', 'marks.json', '{"format":1,"marks":7}');
+  const db = await open({ files });
+  t.after(() => db.close());
+  const errors = [];
+  db.on('error', (error) => errors.push(error));
+  await sleep(10);
+  assert.deepEqual(
+    errors.map(({ code, message }) => [code, message]),
+    [
+      ['ECORRUPT', `Invalid replica progress: ${KEY_A}.json`],
+      ['ECORRUPT', `Invalid replica progress: ${KEY_B}.json`],
+      ['ECORRUPT', 'Invalid replica progress: marks.json'],
+    ],
+  );
+  assert.deepEqual(db.sync.replicas(), []);
+  assert.deepEqual(await files.list('replicas'), ['marks.json']);
+  // Writes go on, and the next mark replaces the damaged ones
+  await db.insert({ n: 2 });
+  assert.ok(JSON.parse(await files.read('replicas', 'marks.json')).marks);
+});
+
 test('loading stops at the table size', async () => {
   const files = createMemoryFiles();
   const entry = (i) => ({
@@ -94,6 +125,82 @@ test('loading stops at the table size', async () => {
   const progress = new ReplicaProgress(files, ABSENCE);
   assert.deepEqual(await progress.load(), []);
   assert.equal(progress.list(Date.now()).length, 4096);
+});
+
+const serve = async (t) => {
+  const db = await open({ memory: true });
+  const units = {};
+  const permissions = new Permissions();
+  const service = registerStorage(createHost(units), db, {
+    permissions,
+    methods: ROUTES,
+  });
+  t.after(async () => {
+    service.close();
+    await db.close();
+  });
+  const client = async (options = {}) => {
+    const socket = new Connection(units);
+    socket.open();
+    t.after(() => socket.close());
+    await socket.load('globalstorage');
+    const token = permissions.grant(rules, options);
+    const api = socket.api.globalstorage;
+    return (cursor, selection = {}) =>
+      api.exportPage({ token, cursor, selection });
+  };
+  return { db, client };
+};
+
+test('a presented journal cursor acks an attested replica', async (t) => {
+  const { db, client } = await serve(t);
+  await db.insert({ n: 1 });
+  await db.insert({ n: 2 });
+  const { epoch, seq } = await db.sync
+    .exportPage(null, {
+      access: Permissions.local(rules),
+    })
+    .then((page) => page.cursor);
+  const anonymous = await client();
+  await anonymous({ epoch, seq });
+  assert.deepEqual(db.sync.replicas(), []);
+  const phone = await client({ replica: 'phone' });
+  await phone({ epoch, seq: seq + 1 });
+  await phone({ epoch: '00000000-0000-4000-8000-000000000001', seq });
+  await phone(null);
+  await phone({ continuation: 'sealed' });
+  assert.deepEqual(db.sync.replicas(), []);
+  await phone({ epoch, seq: 1 }, { scope: 'one' });
+  await phone({ epoch, seq }, { scope: 'two' });
+  const entries = db.sync.replicas();
+  assert.deepEqual(
+    entries
+      .map(({ kind, replica, seq: at, live }) => [kind, replica, at, live])
+      .sort(),
+    [
+      ['client', 'phone', 1, true],
+      ['client', 'phone', seq, true],
+    ],
+  );
+  assert.equal(await db.sync.forget(entries[0].key), true);
+  assert.equal(db.sync.replicas().length, 1);
+});
+
+test('one replica with many selections never evicts another', async (t) => {
+  const { db, client } = await serve(t);
+  await db.insert({ n: 1 });
+  const cursor = await db.sync
+    .exportPage(null, { access: Permissions.local(rules) })
+    .then((page) => page.cursor);
+  const phone = await client({ replica: 'phone' });
+  await phone(cursor);
+  const greedy = await client({ replica: 'greedy' });
+  for (let i = 0; i < 100; i++) await greedy(cursor, { prefix: `p${i}` });
+  const entries = db.sync.replicas();
+  const count = (replica) =>
+    entries.filter((entry) => entry.replica === replica).length;
+  assert.equal(count('phone'), 1);
+  assert.equal(count('greedy'), 16);
 });
 
 test('a shorter absence keeps the newest marks', async () => {

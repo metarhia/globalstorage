@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 
 const crdt = require('../lib/crdt.js');
 const { canonical } = require('../lib/format.js');
+const { open, Permissions } = require('..');
+
+const access = Permissions.local([{ read: true, write: true, delete: true }]);
 
 const REPLICAS = ['r1', 'r2', 'r3'];
 const same = (a, b) => canonical(a) === canonical(b);
@@ -229,6 +232,92 @@ test('record generations converge over random deliveries', () => {
       if (data !== null) assert.equal(typeof data.title, 'string', context);
     }
   }
+});
+
+const schema = {
+  entities: {
+    Note: {
+      fields: {
+        text: 'string',
+        tags: { type: 'array', crdt: 'or-set' },
+      },
+    },
+  },
+};
+
+const pageAfter = (db, cursor) => db.sync.exportPage(cursor, { access });
+
+test('edits between pulls leave as one joined delta per record', async (t) => {
+  const a = await open({ memory: true, schema });
+  const b = await open({ memory: true, schema });
+  t.after(() => Promise.all([a.close(), b.close()]));
+  const id = await a.insert({ text: 'x', tags: ['a'] }, { entity: 'Note' });
+  const other = await a.insert({ text: 'y', tags: [] }, { entity: 'Note' });
+  const first = await pageAfter(a, null);
+  await b.sync.importPage(first.records, { access });
+  for (let i = 0; i < 5; i++) {
+    await a.update(id, { text: `t${i}`, tags: ['a', `b${i}`] });
+    await a.update(other, { text: `u${i}` });
+  }
+  const page = await pageAfter(a, first.cursor);
+  assert.deepEqual(
+    page.records.map((message) => [message.id, message.kind]),
+    [
+      [id, 'delta'],
+      [other, 'delta'],
+    ],
+  );
+  await b.sync.importPage(page.records, { access });
+  assert.deepEqual(await b.get(id), await a.get(id));
+  assert.deepEqual(await b.get(other), await a.get(other));
+  assert.equal(
+    (await b.metadata(id)).revision,
+    (await a.metadata(id)).revision,
+  );
+});
+
+test('an entry without a delta sends the record state', async (t) => {
+  const options = { memory: true, schema, journalBytes: 64 * 1024 };
+  const a = await open(options);
+  const b = await open(options);
+  t.after(() => Promise.all([a.close(), b.close()]));
+  const id = await a.insert({ text: 'x', tags: [] }, { entity: 'Note' });
+  const first = await pageAfter(a, null);
+  await b.sync.importPage(first.records, { access });
+  await a.update(id, { text: 'one' });
+  await a.update(id, { text: 'x'.repeat(4096) });
+  await a.update(id, { tags: ['z'] });
+  const page = await pageAfter(a, first.cursor);
+  assert.deepEqual(
+    page.records.map((message) => message.kind),
+    ['state'],
+  );
+  await b.sync.importPage(page.records, { access });
+  assert.deepEqual(await b.get(id), await a.get(id));
+});
+
+test('a page cut inside a batch never skips a change', async (t) => {
+  const a = await open({ memory: true, schema });
+  const b = await open({ memory: true, schema });
+  t.after(() => Promise.all([a.close(), b.close()]));
+  const ids = [];
+  for (let i = 0; i < 4; i++) {
+    ids.push(await a.insert({ text: `n${i}`, tags: [] }, { entity: 'Note' }));
+  }
+  let cursor = (await pageAfter(a, null)).cursor;
+  for (let i = 0; i < 3; i++) {
+    for (const id of ids) await a.update(id, { tags: [`r${i}`] });
+  }
+  const all = await a.sync.exportPage(null, { access });
+  await b.sync.importPage(all.records, { access });
+  for (const id of ids) await a.update(id, { text: `last ${id}` });
+  for (;;) {
+    const page = await a.sync.exportPage(cursor, { access, limit: 1 });
+    await b.sync.importPage(page.records, { access });
+    cursor = page.cursor;
+    if (!page.more) break;
+  }
+  for (const id of ids) assert.deepEqual(await b.get(id), await a.get(id));
 });
 
 // A generation near its bound of parts, born at random from a shared pool

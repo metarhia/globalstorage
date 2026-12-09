@@ -1,6 +1,7 @@
 # Manual checks and browser build
 
-Run these commands from the GlobalStorage repository root.
+Run these commands from the GlobalStorage repository root. The integration
+checks use a temporary port on `127.0.0.1`.
 
 ## Browser storage
 
@@ -34,6 +35,21 @@ one. `entryFiles` and `entryBytes` give the size of the list with its
 operation index. The copy part stores the newest 200 pages of 50 entries
 into a copy on another storage, newest first; its first and last pages
 should cost the same.
+
+## Metacom WebSocket
+
+Use a Metacom checkout supporting [registration cleanup and call
+cancellation](https://github.com/metarhia/metacom/pull/573). The server's
+`register()` must return a removal function. Set `METACOM_PATH` to the checkout
+directory or omit it to use a locally installed `metacom` package.
+
+```sh
+METACOM_PATH=/path/to/metacom node --test bench/metacom.js
+```
+
+The test synchronizes records in both directions and uploads and downloads
+an encrypted binary across several chunks. It checks the bytes and closes
+the service. The last call must receive a 404 for the removed route.
 
 ## Browser SHA-256 build
 

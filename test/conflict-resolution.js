@@ -4,7 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 
-const { open, generateKeys, createMemoryFiles } = require('..');
+const { open, generateKeys, createMemoryFiles, Permissions } = require('..');
+const { SYNC_STORAGE } = require('../lib/sync.js');
 
 const CHANGED = { code: 'ECONFLICT', message: 'Conflict changed' };
 const NOT_APPLICABLE = { code: 'EINVALID' };
@@ -327,6 +328,20 @@ test('snapshot conflicts resolve into authored versions', async (t) => {
   assert.deepEqual(await db.get(id), { title: 'd' });
 });
 
+test('identical snapshot branches converge without a dot', async (t) => {
+  const db = await openStorage(t);
+  const { records } = db[SYNC_STORAGE];
+  const clockOf = async (id) => {
+    const [head] = (await db.metadata(id)).heads;
+    return (await records.readNode(id, head)).clock;
+  };
+  const same = await branch(db, 'Doc', { title: 'b' }, { title: 'b' });
+  assert.equal((await clockOf(same.id)).dot, null);
+  const merged = await branch(db, 'Doc', { title: 'b' }, { body: 'y' });
+  const { dot } = await clockOf(merged.id);
+  assert.deepEqual(dot, [db.replica, 4]);
+});
+
 test('protected conflicts wait for unlock, listing does not', async (t) => {
   const unlockKey = (await generateKeys('data')).secretKey;
   const db = await openStorage(t, { unlockKey });
@@ -403,4 +418,34 @@ test('an unrelated write never fails an edit being resolved', async (t) => {
   assert.equal((await db.heads(id)).length, 1);
   assert.deepEqual(await db.get(id), { title: 'ccc', body: 'y' });
   assert.deepEqual(session.base, await db.heads(id));
+});
+
+test('a refused merge of an import names its record', async (t) => {
+  const rules = [{ read: true, write: true, delete: true }];
+  const plain = Permissions.local(rules);
+  const move = async (from, to, access) => {
+    const page = await from.sync.exportPage(null, { access: plain });
+    const revisionNodes = (offer, cursor, request) =>
+      from.sync.revisionNodes(offer, cursor, { access: plain, ...request });
+    await to.sync.importPage(page.records, { access, revisionNodes });
+  };
+  // The grant refuses only the merged state
+  const validate = (meta, data) => data?.title !== 'b' || data.body !== 'y';
+  const refusing = Permissions.local(rules, { validate });
+  for (const entity of ['Page', 'Doc']) {
+    const a = await openStorage(t);
+    const b = await openStorage(t);
+    const errors = [];
+    b.on('error', (error) => errors.push(error));
+    const id = await a.insert({ title: 'a', body: 'x' }, { entity });
+    await move(a, b, plain);
+    await a.update(id, { title: 'b' });
+    await b.update(id, { body: 'y' });
+    await move(a, b, refusing);
+    assert.equal((await b.metadata(id)).heads.length, 2, entity);
+    assert.equal(errors.length, 1, entity);
+    assert.equal(errors[0].code, 'EACCESS', entity);
+    assert.equal(errors[0].id, id, entity);
+    assert.equal(errors[0].entity, entity, entity);
+  }
 });

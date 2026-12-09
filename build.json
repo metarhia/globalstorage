@@ -37,6 +37,12 @@
     "record-auth.js",
     "replicas.js",
     "publication.js",
+    "sync-common.js",
+    "sync-transfer.js",
+    "sync-export.js",
+    "sync-import.js",
+    "sync-routes.js",
+    "sync.js",
     "storage.js",
     "owner.js"
   ]

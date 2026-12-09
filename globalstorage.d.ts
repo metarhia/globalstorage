@@ -455,6 +455,7 @@ export class Storage {
   readonly keys: KeyStore;
   /** Null unless opened with `periods`. */
   readonly periods: PeriodChain | null;
+  readonly sync: Synchronization;
   /** Refuses a `log` entity with `ESCHEMA`. */
   collection<T extends RecordFields = RecordFields>(
     name: string,
@@ -555,8 +556,14 @@ export class Storage {
     },
   ): Promise<boolean>;
   on(name: 'change', listener: (event: StorageEvent) => void): this;
+  on(name: 'stale', listener: (event: StaleEvent) => void): this;
+  on(name: 'recovered', listener: (event: RecoveredEvent) => void): this;
   on(name: 'editing', listener: (event: EditingEvent) => void): this;
   on(name: 'conflict', listener: (event: ConflictEvent) => void): this;
+  on(
+    name: 'refused',
+    listener: (event: import('./lib/conflicts').RefusedRecord) => void,
+  ): this;
   /** Records made by a pass that closed periods. */
   on(name: 'periods', listener: (records: PeriodRecord[]) => void): this;
   /** The clock jumped ahead: periods wait for confirm. */
@@ -725,6 +732,7 @@ export class Storage {
    */
   close(): Promise<void>;
 }
+
 export interface GrantRule {
   scope?: string;
   entity?: string;
@@ -801,6 +809,114 @@ export class Permissions {
   use(token: string, context: { client?: object; peer?: object }): Access;
   static local(rules: readonly GrantRule[], options?: GrantOptions): Access;
 }
+export interface Selection {
+  scope?: string;
+  entity?: string;
+  ids?: string[];
+  prefix?: string;
+}
+export interface RevisionOffer {
+  readonly id: string;
+  readonly revision: string;
+}
+export interface RevisionBatch {
+  readonly nodes: readonly {
+    readonly hash: string;
+    readonly node: unknown;
+    readonly cut: string | null;
+  }[];
+  readonly cursor: string | null;
+  readonly depth: number | null;
+}
+export interface RevisionRequest {
+  readonly known: readonly string[];
+  readonly floor: number;
+}
+export type FetchRevisionNodes = (
+  offer: RevisionOffer,
+  cursor: string | null,
+  request: RevisionRequest,
+) => Promise<RevisionBatch>;
+export interface SyncPage {
+  /** Can be empty while `more` is true: a page reads at most 256 headers. */
+  records: unknown[];
+  cursor: object;
+  more: boolean;
+}
+/** Durable remote journal position returned by a successful import RPC. */
+export interface SyncWatermark {
+  epoch: string;
+  seq: number;
+}
+export interface SyncBoundary extends SyncWatermark {
+  replica: string;
+}
+export interface SyncRecovery {
+  approve: true;
+  replica?: string;
+}
+export interface SyncOptions {
+  access: Access;
+  token: string;
+  selection?: Selection;
+  peer?: string;
+  policyId?: string;
+  unit?: string;
+  /**
+   * Seals each request and reply, the grant's `cipher` on the other side.
+   * A reply is sealed with the fresh `nonce` of its request, so a relay
+   * cannot answer a call with an older reply.
+   */
+  key?: CryptoKey;
+  direction?: 'push' | 'pull' | 'both';
+  mode?: 'manual' | 'live';
+  interval?: number;
+  verify?(boundary: SyncBoundary): Awaitable<boolean>;
+  allowReset?: boolean;
+}
+export interface SyncState {
+  status: 'detached' | 'attaching' | 'active' | 'suspended' | 'closing';
+  reason: string;
+}
+export interface PeerSession extends SyncState {
+  readonly signal: AbortSignal;
+  run(): Promise<void>;
+  /**
+   * Asks again for what this session refused, offers again what the
+   * uplink refused, then synchronizes: up to 1,024 kept refusals of each
+   * direction, from where the last retry or session stopped.
+   */
+  retry(): Promise<void>;
+  close(): Promise<void>;
+}
+type BinaryTransferConnection =
+  | { connection?: undefined }
+  | {
+      connection: object;
+      access: Access;
+      token: string;
+      unit?: string;
+      key?: CryptoKey;
+    };
+/**
+ * An uplink session found this replica stale (D11.4): away longer than
+ * `absence`, or its pull cursor behind the remote journal. The cycle
+ * recovers as usual, pull before push; `unsent` says this replica holds
+ * changes the uplink has not acknowledged.
+ */
+export interface StaleEvent {
+  replica: string;
+  /** End of the last completed cycle, or null when never synced. */
+  since: number | null;
+  reason: 'absence' | 'horizon';
+  unsent: boolean;
+}
+/** The stale cycle completed; `conflicts` lists versioned records it left
+ * with competing heads. */
+export interface RecoveredEvent {
+  replica: string;
+  conflicts: string[];
+}
 export interface ConflictEvent {
   id: string;
   entity: string;
@@ -840,6 +956,183 @@ export interface RetainResult {
   /** Records not settled yet, or encrypted while keys are locked. */
   deferred: number;
 }
+/**
+ * A replica's acknowledged position in this storage's sequence: a client
+ * acks the journal cursor it presents, an uplink acks this replica's pushes.
+ */
+export interface ReplicaProgressEntry {
+  readonly key: string;
+  readonly kind: 'client' | 'uplink';
+  readonly replica: string;
+  readonly seq: number;
+  readonly acked: number;
+  /** Acked within `absence`, and past where this storage was then. */
+  readonly live: boolean;
+}
+export interface Synchronization {
+  replicas(): ReplicaProgressEntry[];
+  /** Drops an entry, so retention stops keeping history for it. */
+  forget(key: string): Promise<boolean>;
+  /** Records a pull or a push did not apply; reads the entries only. */
+  refused(
+    query?: import('./lib/conflicts').RefusedQuery,
+  ): Promise<import('./lib/conflicts').RefusedPage>;
+  /**
+   * Removes an entry: the record stays as this replica has it, or absent.
+   * A dismissed push refusal lets retention compact the record's history.
+   */
+  dismiss(
+    id: string,
+    direction: import('./lib/conflicts').RefusalDirection,
+  ): Promise<void>;
+  /**
+   * Asks the uplink again for the records this replica refused, offers it
+   * again those it refused, then synchronizes. A new session does that by
+   * itself. `EDETACHED` without an uplink.
+   */
+  retry(): Promise<void>;
+  invokeContract(
+    request: import('./lib/contract').InvokeContract,
+  ): Promise<import('./lib/contract').InvocationReference>;
+  contractEvidence(
+    request: import('./lib/contract').InvocationReference,
+  ): Promise<import('./lib/contract').EvidenceResponse>;
+  readonly state: SyncState;
+  attach(connection: object, options: SyncOptions): Promise<SyncState>;
+  switch(connection: object, options: SyncOptions): Promise<SyncState>;
+  detach(): Promise<void>;
+  sync(): Promise<void>;
+  recover(options: SyncRecovery): Promise<void>;
+  exchange(connection: object, options: SyncOptions): Promise<PeerSession>;
+  exportPage(
+    cursor: object | null,
+    options: {
+      access: Access;
+      selection?: Selection;
+      snapshots?: boolean;
+      limit?: number;
+    },
+  ): Promise<SyncPage>;
+  revisionNodes(
+    offer: RevisionOffer,
+    cursor: string | null,
+    options: {
+      access: Access;
+      known?: readonly string[];
+      floor?: number;
+    },
+  ): Promise<RevisionBatch>;
+  /**
+   * Imports a page in order. A revision history of any length imports: its
+   * bodies are staged in `staging/` (the `temporary` usage area) until one
+   * commit moves the validated ones into `revisions/`. A record that changes
+   * during its transfer is followed, up to 8 times before `ECONFLICT`. Any
+   * failure, a quota error while staging included, rejects the page with
+   * nothing of the failed record stored and its staging removed; the
+   * transfer starts over in a later call.
+   */
+  importPage(
+    records: unknown[],
+    options: {
+      access: Access;
+      signal?: AbortSignal;
+      selection?: Selection;
+      revisionNodes?: FetchRevisionNodes;
+      /**
+       * Called for a record refused for what it carries (the codes of
+       * `RefusedRecord`); the page goes on. Without it the page rejects.
+       */
+      refuse?: (record: unknown, error: Error) => Awaitable<void>;
+    },
+  ): Promise<boolean>;
+  confirmed(
+    record: Pick<RecordMeta, 'id' | 'entity' | 'scope' | 'revision'>,
+  ): Promise<boolean>;
+  download(
+    reference: BinaryReference,
+    options?: BinaryTransferConnection & {
+      destination?: BinaryReference;
+      /** Keep incomplete receipt ranges for a retry. Defaults to true. */
+      retainPartial?: boolean;
+      signal?: AbortSignal;
+      published?(ref: SealedBinaryReference): Awaitable<void>;
+    },
+  ): Promise<SealedBinaryReference>;
+  upload(
+    reference: BinaryReference,
+    options?: BinaryTransferConnection & {
+      source?: BinaryReference;
+      signal?: AbortSignal;
+    },
+  ): Promise<SealedBinaryReference>;
+}
+/**
+ * Binary routes serve byte ranges, record routes serve synchronization and
+ * contract routes serve contract requests.
+ */
+export type StorageRoute =
+  | 'release'
+  | 'manifest'
+  | 'prepare'
+  | 'readRanges'
+  | 'writeRanges'
+  | 'finish'
+  | 'boundary'
+  | 'confirmed'
+  | 'exportPage'
+  | 'revisionNodes'
+  | 'importPage'
+  | 'editing'
+  | 'invokeContract'
+  | 'contractEvidence';
+export interface StorageHost {
+  /** Returns a function that removes what this call registered. */
+  register(
+    unit: string,
+    methods: object,
+    options?: { access?: string },
+  ): () => void;
+}
+export function registerStorage(
+  host: StorageHost,
+  storage: Storage,
+  options: {
+    /**
+     * Allow only the binary routes in `methods` and skip the change
+     * subscription: the unit serves grants and shared byte ranges.
+     */
+    binaryOnly?: boolean;
+    permissions: Permissions;
+    /**
+     * Routes to expose, each with the host access value passed to
+     * `host.register` as `options.access`. A route that is not listed is
+     * never registered. `contractEvidence` and `invokeContract` need
+     * `authorizeContract`; with `binaryOnly` only binary routes are allowed.
+     */
+    methods: { [route in StorageRoute]?: string };
+    unit?: string;
+    authorizeContract?(
+      request: import('./lib/contract').ContractAuthorization,
+      context: object,
+      access: Access,
+    ): Awaitable<boolean>;
+    publishBinary?(
+      ref: BinaryReference,
+      context: object,
+      read: (offset: number, length: number) => Promise<Uint8Array>,
+    ): Awaitable<boolean>;
+  },
+): {
+  unit: string;
+  /**
+   * Refuses new calls (`EDETACHED`, status 503), waits up to `grace`
+   * milliseconds (default 0) for active calls, cancels the rest, waits for
+   * every call to settle, then removes the registered routes. `release` is
+   * still served during the grace. An invalid `grace` rejects with
+   * `TypeError`. Closing twice returns the same promise.
+   */
+  close(options?: { grace?: number }): Promise<void>;
+};
 export type CrdtState = Record<string, unknown>;
 export interface CrdtStamp {
   time: number;
