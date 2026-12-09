@@ -39,7 +39,6 @@ class Connection extends Emitter {
   #client = null;
   api = {};
   active = false;
-  isDropping = false;
   calls = [];
 
   constructor(units) {
@@ -81,6 +80,7 @@ class Connection extends Emitter {
     const context = { client: this.#client };
     await tick();
     const result = await handler(copy(args), context);
+    if (result instanceof Error) throw result;
     if (!this.active) throw new Error('Connection closed');
     return copy(result);
   }
@@ -88,7 +88,7 @@ class Connection extends Emitter {
   deliver(name, data) {
     const packet = copy(data);
     setImmediate(() => {
-      if (!this.active || this.isDropping) return;
+      if (!this.active) return;
       const index = name.indexOf('/');
       const unit = name.slice(0, index);
       const event = name.slice(index + 1);
