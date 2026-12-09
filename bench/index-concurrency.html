@@ -1,0 +1,298 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Globalstorage browser index concurrency</title>
+<pre id="result">Running</pre>
+<script type="module">
+  import { open, openFiles } from '../globalstorage.mjs';
+
+  const schema = {
+    entities: {
+      Note: { indexes: [{ fields: ['kind'] }] },
+      Tag: { indexes: [{ fields: ['label'], unique: true }] },
+    },
+  };
+  const note = { entity: 'Note' };
+  const tag = { entity: 'Tag' };
+  const id = (n) =>
+    `${n.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`;
+  const listed = { ...note, where: { kind: 'listed' }, limit: 96 };
+  const expect = (value, label) => {
+    if (!value) throw new Error(label);
+  };
+  const request = (operation) =>
+    new Promise((resolve, reject) => {
+      operation.onsuccess = () => resolve(operation.result);
+      operation.onerror = () => reject(operation.error);
+    });
+
+  async function createOwner(name, journalEntries) {
+    const raw = await openFiles(name);
+    const metrics = { builds: 0, batches: 0 };
+    let pause = null;
+    const files = {
+      ...raw,
+      async lock(key, mode, run, options) {
+        const value = await raw.lock(key, mode, run, options);
+        if (key === 'records' && value?.rows?.length && mode === 'shared') {
+          metrics.batches++;
+          if (pause) {
+            const { reached, release } = pause;
+            pause = null;
+            reached.resolve();
+            await release.promise;
+          }
+        }
+        return value;
+      },
+    };
+    const nativeClear = IDBObjectStore.prototype.clear;
+    IDBObjectStore.prototype.clear = function () {
+      if (this.name === 'entries') metrics.builds++;
+      return nativeClear.call(this);
+    };
+    const storage = await open({ files, schema, journalEntries });
+    return {
+      storage,
+      metrics,
+      database: 'globalstorage-index-' + raw.root,
+      pause() {
+        pause = {
+          reached: Promise.withResolvers(),
+          release: Promise.withResolvers(),
+        };
+        return pause;
+      },
+      async close() {
+        await storage.close();
+        IDBObjectStore.prototype.clear = nativeClear;
+      },
+    };
+  }
+  window.createOwner = createOwner;
+
+  async function ownerFrame() {
+    const frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.src = '?owner';
+    const loaded = new Promise((resolve) => {
+      frame.onload = resolve;
+    });
+    document.body.append(frame);
+    await loaded;
+    return frame;
+  }
+
+  async function updateMetadata(name, change) {
+    const db = await request(indexedDB.open(name));
+    try {
+      const tx = db.transaction(['meta', 'entries'], 'readwrite');
+      const done = new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
+      const meta = tx.objectStore('meta');
+      const state = await request(meta.get('state'));
+      const wrong = change(state);
+      meta.put(wrong);
+      tx.objectStore('entries').clear();
+      await done;
+    } finally {
+      db.close();
+    }
+  }
+
+  async function run(overflow) {
+    const name = 'probe-' + crypto.randomUUID();
+    const journal = overflow ? 2 : 24;
+    const [af, bf] = await Promise.all([ownerFrame(), ownerFrame()]);
+    const connect = (frame) => frame.contentWindow.createOwner(name, journal);
+    let a = await connect(af);
+    let b = await connect(bf);
+    const expected = new Set();
+    const started = performance.now();
+    const query = (owner) => owner.storage.query(listed);
+    const idsOf = (page) =>
+      page.items
+        .map((row) => row.id)
+        .sort()
+        .join();
+    const pageOk = (page) =>
+      expect(
+        !page.truncated &&
+          page.total === expected.size &&
+          idsOf(page) === [...expected].sort().join(),
+        'stale or incomplete index page',
+      );
+    try {
+      const commands = Array.from({ length: 48 }, (_, i) => {
+        expected.add(id(i + 1));
+        return {
+          op: 'insert',
+          id: id(i + 1),
+          data: { kind: 'listed', guard: 'body-only' },
+          options: note,
+        };
+      });
+      await b.storage.mutate(commands);
+      const gate = a.pause();
+      const readA = query(a);
+      await gate.reached.promise;
+      const readB = query(b);
+      expect(
+        (await b.storage.get(id(3))).guard === 'body-only',
+        'point read blocked or changed',
+      );
+      await b.storage.update(id(1), { kind: 'removed' });
+      await b.storage.delete(id(2));
+      expected.delete(id(1));
+      expected.delete(id(2));
+      await b.storage.insert({ kind: 'listed' }, { ...note, id: id(0) });
+      expected.add(id(0));
+      await b.storage.mutate([
+        {
+          op: 'increment',
+          id: id(3),
+          data: { field: 'count', amount: 1 },
+          options: note,
+        },
+        { op: 'insert', id: id(100), data: { label: 'claimed' }, options: tag },
+      ]);
+      expect(
+        (await b.storage.get(id(3))).count === 1,
+        'committed batch prefix was replayed',
+      );
+      let conflict = false;
+      try {
+        await b.storage.insert({ label: 'claimed' }, tag);
+      } catch (e) {
+        conflict = e.code === 'EUNIQUE';
+      }
+      expect(conflict, 'cold writer admitted duplicate key while scan paused');
+      gate.release.resolve();
+      const [one, two] = await Promise.all([readA, readB]);
+      pageOk(one);
+      pageOk(two);
+      const builds = a.metrics.builds + b.metrics.builds;
+      expect(
+        builds === (overflow ? 2 : 1),
+        'unexpected complete scans: ' + builds,
+      );
+      const batches = a.metrics.batches + b.metrics.batches;
+      const dbName = a.database;
+      await Promise.all([a.close(), b.close()]);
+      a = b = null;
+      for (const mutate of [
+        (state) => ({ ...state, generation: state.generation + 100 }),
+        (state) => ({ ...state, format: -1 }),
+        (state) => ({ ...state, build: 'abandoned' }),
+      ]) {
+        await updateMetadata(dbName, mutate);
+        a = await connect(af);
+        expect(
+          (await a.storage.get(id(3))).count === 1,
+          'restart damaged authoritative data',
+        );
+        pageOk(await query(a));
+        expect(
+          a.metrics.builds === 1,
+          'restart did not rebuild invalid watermark',
+        );
+        await a.close();
+        a = null;
+      }
+      // Opening another owner while an index scan is paused cannot pin close.
+      await updateMetadata(dbName, (state) => ({ ...state, generation: -1 }));
+      a = await connect(af);
+      b = await connect(bf);
+      const finalGate = a.pause();
+      const closingBuild = query(a).catch(() => {});
+      await finalGate.reached.promise;
+      const waiting = query(b).catch(() => {});
+      await b.close();
+      b = null;
+      finalGate.release.resolve();
+      await Promise.all([closingBuild, waiting]);
+      const db = await request(indexedDB.open(dbName));
+      try {
+        expect(
+          [...db.objectStoreNames].sort().join() === 'entries,meta',
+          'unexpected IDB stores',
+        );
+        const rows = await request(
+          db.transaction('entries').objectStore('entries').getAll(),
+        );
+        expect(
+          rows.every(
+            (row) => Object.keys(row).sort().join() === 'id,index,key',
+          ),
+          'unexpected IDB content',
+        );
+        expect(
+          !JSON.stringify(rows).includes('body-only'),
+          'record bodies entered derived storage',
+        );
+      } finally {
+        db.close();
+      }
+      return {
+        journal,
+        builds,
+        batches,
+        rows: expected.size,
+        elapsedMs: Math.round(performance.now() - started),
+      };
+    } finally {
+      await Promise.all([a?.close(), b?.close()]);
+      af.remove();
+      bf.remove();
+    }
+  }
+  async function checkListedFiles() {
+    const files = await openFiles('listed-files-' + crypto.randomUUID());
+    const root = await navigator.storage.getDirectory();
+    try {
+      await files.write('scan', 'replacement', 'old');
+      await files.write('scan', 'deleted', 'old');
+      const db = await root.getDirectoryHandle(files.root);
+      const folder = await db.getDirectoryHandle('scan');
+      await folder.getFileHandle('external file', { create: true });
+      const listing = await files.readFolder('scan');
+      await files.remove('scan', 'replacement');
+      await files.remove('scan', 'deleted');
+      await files.write('scan', 'replacement', 'new');
+      expect((await listing.read('replacement')) === 'new', 'stale file');
+      expect((await listing.read('deleted')) === undefined, 'deleted file');
+      let invalid = false;
+      try {
+        await listing.read('external file');
+      } catch (error) {
+        invalid = error instanceof TypeError;
+      }
+      expect(invalid, 'invalid external filename read through retained handle');
+    } finally {
+      await files.close();
+      await root.removeEntry(files.root, { recursive: true });
+    }
+  }
+  if (!location.search.includes('owner')) {
+    try {
+      await checkListedFiles();
+      const results = [];
+      for (const overflow of [false, true]) results.push(await run(overflow));
+      document.getElementById('result').textContent = JSON.stringify({
+        results,
+      });
+    } catch (error) {
+      document.getElementById('result').textContent = JSON.stringify({
+        error: String(error),
+        stack: error.stack,
+      });
+    }
+    if (location.search.includes('report')) {
+      await fetch('/result', {
+        method: 'POST',
+        body: document.getElementById('result').textContent,
+      });
+    }
+  }
+</script>
