@@ -5,11 +5,15 @@ const { attachStorageIo, serveStorageIo } = require('./lib/owner.js');
 const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');
 const { BinaryStore } = require('./lib/binary.js');
 const { serveMedia } = require('./lib/media.js');
+const { Permissions } = require('./lib/permissions.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { compoundId } = require('./lib/format.js');
 const { createMemoryFiles } = require('./lib/fsi-memory.js');
 const { openFiles } = require('./lib/fsi-node.js');
+const { KINDS, diff, merge, materialize } = require('./lib/crdt.js');
+const { setAdd, setRemove, rgaInsert } = require('./lib/crdt.js');
 const { createHash } = require('./lib/sha256-node.js');
+const { assign, latestTime, isDelta } = require('./lib/crdt.js');
 const crypto = require('./lib/crypto.js');
 const { generateKeys, importKey, exportKey, sign, verify } = crypto;
 const { sealBytes, openBytes, sealJson, openJson } = crypto;
@@ -24,12 +28,23 @@ module.exports = {
   verifyKeyHistory,
   BinaryStore,
   serveMedia,
+  Permissions,
   canonical,
   compoundId,
   digest,
   createUuid,
   createMemoryFiles,
   openFiles,
+  KINDS,
+  diff,
+  merge,
+  setAdd,
+  setRemove,
+  rgaInsert,
+  materialize,
+  isDelta,
+  assign,
+  latestTime,
   createHash,
   generateKeys,
   importKey,

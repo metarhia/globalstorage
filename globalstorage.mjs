@@ -2318,6 +2318,5149 @@ const createHash = (algorithm) => {
   };
 };
 
+// crdt.js
+
+const TAG_KINDS = {
+  $lww: 'lww',
+  $counter: 'counter',
+  $gset: 'g-set',
+  $orset: 'or-set',
+  $rwset: 'rw-set',
+  $mv: 'mv',
+  $rga: 'rga',
+};
+
+const KIND_TAGS = {
+  lww: '$lww',
+  counter: '$counter',
+  'g-counter': '$counter',
+  'g-set': '$gset',
+  'or-set': '$orset',
+  'rw-set': '$rwset',
+  mv: '$mv',
+  rga: '$rga',
+};
+
+const KINDS = Object.keys(KIND_TAGS).concat('map');
+const SET_KINDS = ['g-set', 'or-set', 'rw-set'];
+
+const CRDT_TAGS = Object.keys(TAG_KINDS);
+
+// Mismatched kinds join deterministically: the higher rank wins
+const TAG_RANKS = {
+  '': 0,
+  $rga: 1,
+  $mv: 2,
+  $rwset: 3,
+  $orset: 4,
+  $gset: 5,
+  $counter: 6,
+  $lww: 7,
+};
+
+// Part names of tagged bodies: 'entries' are dot-keyed immutable maps,
+// 'dots' are sorted lists of dots
+const TAG_PARTS = {
+  $orset: { adds: 'entries', removes: 'dots' },
+  $rwset: { adds: 'entries', removes: 'entries' },
+  $mv: { values: 'entries', removes: 'dots' },
+  $rga: { items: 'entries', removes: 'dots' },
+};
+
+// Field generation: the latest deletion and content per creation stamp
+const GEN_TAG = '$gen';
+
+const CRDT_MAX_DEPTH = 32;
+
+// JSON levels of maps in a state: a generation puts its parts three levels
+// below its node (body, parts, part), so a path of CRDT_MAX_DEPTH keys fits
+// through the record generation and a few field generations
+const CRDT_MAX_NESTING = 40;
+
+const GEN_LEVELS = 3;
+
+// The JSON level of a state's root where it is stored deepest: the delta of
+// a journal entry in a segment. Leaf values are checked at their own level
+// below it, so whatever a state holds is journaled within the JSON limit
+const STATE_LEVEL = 3;
+
+// Concurrent creations a generation keeps, the latest ones: bounds the size
+// of a state and the work of every view
+const MAX_GEN_PARTS = 256;
+
+const CRDT_NO_CHANGE = Symbol('no change');
+
+const CRDT_NESTED = Symbol('nested map');
+
+const DOT = /^(0|[1-9]\d*):(0|[1-9]\d*)@(.+)$/;
+
+const STAMP_KEY = /^(0|[1-9]\d*):(.+)$/;
+
+const isReplica = (value) => isSegment(value) && !RESERVED_KEYS.includes(value);
+
+const isDot = (value) => {
+  if (typeof value !== 'string') return false;
+  const match = DOT.exec(value);
+  if (match === null) return false;
+  const time = Number(match[1]);
+  const seq = Number(match[2]);
+  const isCounted = Number.isSafeInteger(time) && Number.isSafeInteger(seq);
+  return isCounted && isReplica(match[3]);
+};
+
+const createDot = (time, seq, replica) => `${time}:${seq}@${replica}`;
+
+const dotTime = (dot) => Number(dot.slice(0, dot.indexOf(':')));
+
+const parseDot = (dot) => {
+  const colon = dot.indexOf(':');
+  const at = dot.indexOf('@');
+  const time = Number(dot.slice(0, colon));
+  const seq = Number(dot.slice(colon + 1, at));
+  const replica = dot.slice(at + 1);
+  return { time, seq, replica };
+};
+
+const compareCrdtText = (a, b) => {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+};
+
+const compareParsedDots = (a, b) => {
+  if (a.time !== b.time) return a.time - b.time;
+  if (a.seq !== b.seq) return a.seq - b.seq;
+  return compareCrdtText(a.replica, b.replica);
+};
+
+const compareStamps = (a, b) =>
+  a.time - b.time || compareCrdtText(a.replica, b.replica);
+
+// A missing stamp is older than every stamp
+const isLater = (stamp, than) => {
+  if (stamp === null) return false;
+  return than === null || compareStamps(stamp, than) > 0;
+};
+
+const stampKey = (stamp) => `${stamp.time}:${stamp.replica}`;
+
+const parseStampKey = (key) => {
+  const colon = key.indexOf(':');
+  const time = Number(key.slice(0, colon));
+  const replica = key.slice(colon + 1);
+  return { time, replica };
+};
+
+const isBornAfter = (born, removed) =>
+  removed === null || compareStamps(parseStampKey(born), removed) > 0;
+
+const isCrdtField = (key) =>
+  typeof key === 'string' &&
+  isJson(key) &&
+  !RESERVED_KEYS.includes(key) &&
+  !key.startsWith('$');
+
+const crdtField = (map, key) =>
+  Object.hasOwn(map, key) ? map[key] : undefined;
+
+const crdtTag = (node) => {
+  if (!isPlainObject(node)) return '';
+  if (Object.hasOwn(node, GEN_TAG)) return GEN_TAG;
+  for (let i = 0; i < CRDT_TAGS.length; i++) {
+    if (Object.hasOwn(node, CRDT_TAGS[i])) return CRDT_TAGS[i];
+  }
+  return '';
+};
+
+const isGen = (node) => isPlainObject(node) && Object.hasOwn(node, GEN_TAG);
+
+const isMapNode = (node) => isPlainObject(node) && crdtTag(node) === '';
+
+// Membership in a sorted list of dots by binary search
+const hasSorted = (list, item) => {
+  const index = partitionPoint(list, (dot) => dot < item);
+  return index < list.length && list[index] === item;
+};
+
+const diffDots = (source, target) => {
+  const added = [];
+  for (let i = 0; i < target.length; i++) {
+    const dot = target[i];
+    if (!hasSorted(source, dot)) added.push(dot);
+  }
+  return added.length > 0 ? added : null;
+};
+
+// Both lists are sorted: merge them in one pass instead of re-sorting
+const mergeSorted = (left, right) => {
+  const result = [];
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    result.push(left[i] < right[j] ? left[i++] : right[j++]);
+  }
+  while (i < left.length) result.push(left[i++]);
+  while (j < right.length) result.push(right[j++]);
+  return result;
+};
+
+const joinDots = (source, delta) => {
+  const missing = diffDots(source, delta);
+  return missing === null ? source : mergeSorted(source, missing);
+};
+
+// Equal dots must carry equal entries; a forged collision resolves to the
+// larger canonical text so every replica keeps the same entry
+const pickEntry = (source, delta) => {
+  if (source === delta) return source;
+  const before = canonical(source);
+  const after = canonical(delta);
+  return after > before ? delta : source;
+};
+
+const joinEntries = (source, delta) => {
+  let result = source;
+  const keys = Object.keys(delta);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const entry = delta[key];
+    const isKnown = Object.hasOwn(source, key);
+    const chosen = isKnown ? pickEntry(source[key], entry) : entry;
+    if (isKnown && chosen === source[key]) continue;
+    if (result === source) result = { ...source };
+    result[key] = chosen;
+  }
+  return result;
+};
+
+const diffGset = (source, target) => {
+  const items = source.$gset;
+  const added = [];
+  for (let i = 0; i < target.$gset.length; i++) {
+    const item = target.$gset[i];
+    const text = canonical(item);
+    const index = partitionPoint(items, (known) => canonical(known) < text);
+    const isKnown = index < items.length && canonical(items[index]) === text;
+    if (!isKnown) added.push(item);
+  }
+  return added.length > 0 ? { $gset: added } : CRDT_NO_CHANGE;
+};
+
+const joinGset = (source, delta) => {
+  const items = source.$gset;
+  const added = diffGset(source, delta);
+  if (added === CRDT_NO_CHANGE) return source;
+  const keyed = items
+    .concat(added.$gset)
+    .map((item) => [canonical(item), item]);
+  keyed.sort((a, b) => compareCrdtText(a[0], b[0]));
+  return { $gset: keyed.map((pair) => pair[1]) };
+};
+
+// Later time wins, then larger replica id, then larger value: every replica
+// picks the same register whatever order deltas arrive in
+const compareRegisters = (a, b) => {
+  if (a.time !== b.time) return a.time - b.time;
+  if (a.replica !== b.replica) return compareCrdtText(a.replica, b.replica);
+  return compareCrdtText(canonical(a.value), canonical(b.value));
+};
+
+const joinRegister = (source, delta) => {
+  const isNewer = compareRegisters(delta.$lww, source.$lww) > 0;
+  return isNewer ? delta : source;
+};
+
+const countsAbove = (source, target) => {
+  let result = null;
+  const keys = Object.keys(target);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const count = target[key];
+    const current = crdtField(source, key) ?? 0;
+    if (count <= current) continue;
+    result ??= {};
+    result[key] = count;
+  }
+  return result;
+};
+
+const raiseCounts = (source, delta) => {
+  const grown = countsAbove(source, delta);
+  return grown === null ? source : { ...source, ...grown };
+};
+
+const joinCounter = (source, delta) => {
+  const before = source.$counter;
+  const after = delta.$counter;
+  const inc = raiseCounts(before.inc, after.inc);
+  const dec = raiseCounts(before.dec, after.dec);
+  const isSame = inc === before.inc && dec === before.dec;
+  return isSame ? source : { $counter: { inc, dec } };
+};
+
+const joinPart = (type, source, delta) => {
+  if (type === 'dots') return joinDots(source, delta);
+  return joinEntries(source, delta);
+};
+
+const joinStructured = (tag, source, delta) => {
+  const parts = TAG_PARTS[tag];
+  const before = source[tag];
+  const after = delta[tag];
+  const body = {};
+  let isChanged = false;
+  const names = Object.keys(parts);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const joined = joinPart(parts[name], before[name], after[name]);
+    body[name] = joined;
+    if (joined !== before[name]) isChanged = true;
+  }
+  return isChanged ? { [tag]: body } : source;
+};
+
+const diffEntries = (source, target) => {
+  let added = null;
+  const keys = Object.keys(target);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const entry = target[key];
+    const isKnown = Object.hasOwn(source, key);
+    if (isKnown && pickEntry(source[key], entry) === source[key]) continue;
+    added ??= {};
+    added[key] = entry;
+  }
+  return added;
+};
+
+const emptyPart = (type) => (type === 'dots' ? [] : {});
+
+const diffStructured = (tag, source, target) => {
+  const parts = TAG_PARTS[tag];
+  const before = source[tag];
+  const after = target[tag];
+  const body = {};
+  let isChanged = false;
+  const names = Object.keys(parts);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const type = parts[name];
+    const isDots = type === 'dots';
+    const differ = isDots ? diffDots : diffEntries;
+    const added = differ(before[name], after[name]);
+    if (added !== null) isChanged = true;
+    body[name] = added ?? emptyPart(type);
+  }
+  return isChanged ? { [tag]: body } : CRDT_NO_CHANGE;
+};
+
+const diffCounter = (source, target) => {
+  const before = source.$counter;
+  const after = target.$counter;
+  const inc = countsAbove(before.inc, after.inc);
+  const dec = countsAbove(before.dec, after.dec);
+  if (inc === null && dec === null) return CRDT_NO_CHANGE;
+  return { $counter: { inc: inc ?? {}, dec: dec ?? {} } };
+};
+
+const sumCounts = (counts) => {
+  let sum = 0;
+  const keys = Object.keys(counts);
+  for (let i = 0; i < keys.length; i++) sum += counts[keys[i]];
+  return sum;
+};
+
+const exactCount = (counts) => {
+  let sum = 0n;
+  for (const value of Object.values(counts)) sum += BigInt(value);
+  return sum;
+};
+
+const counterValue = (body) => {
+  const positive = sumCounts(body.inc);
+  const negative = sumCounts(body.dec);
+  if (Number.isSafeInteger(positive) && Number.isSafeInteger(negative)) {
+    return positive - negative;
+  }
+  const total = Number(exactCount(body.inc) - exactCount(body.dec));
+  if (!Number.isSafeInteger(total)) throw new RangeError('Counter overflow');
+  return total;
+};
+
+// Visible values grouped by canonical text: Map text -> { value, dots }
+const addVisible = (visible, value, dot) => {
+  const text = canonical(value);
+  const known = visible.get(text);
+  if (known === undefined) visible.set(text, { value, dots: [dot] });
+  else known.dots.push(dot);
+};
+
+const visibleUnremoved = (entries, removes) => {
+  const visible = new Map();
+  const dots = Object.keys(entries);
+  for (let i = 0; i < dots.length; i++) {
+    const dot = dots[i];
+    if (!hasSorted(removes, dot)) addVisible(visible, entries[dot], dot);
+  }
+  return visible;
+};
+
+// The dots that removed each value, by its canonical text
+const rwsetRemoved = ({ removes }) =>
+  Map.groupBy(Object.keys(removes), (dot) => canonical(removes[dot]));
+
+// Remove wins: an add shows its value only if it observed every remove
+const coversAll = (covers, removes) => {
+  if (removes === undefined) return true;
+  for (let i = 0; i < removes.length; i++) {
+    if (!hasSorted(covers, removes[i])) return false;
+  }
+  return true;
+};
+
+const rwsetVisible = (body, removed) => {
+  const visible = new Map();
+  const dots = Object.keys(body.adds);
+  for (let i = 0; i < dots.length; i++) {
+    const dot = dots[i];
+    const add = body.adds[dot];
+    const text = canonical(add.value);
+    if (coversAll(add.covers, removed.get(text))) {
+      addVisible(visible, add.value, dot);
+    }
+  }
+  return visible;
+};
+
+const gsetVisible = (body) => {
+  const visible = new Map();
+  for (let i = 0; i < body.length; i++) {
+    const value = body[i];
+    visible.set(canonical(value), { value, dots: [] });
+  }
+  return visible;
+};
+
+const setVisible = (tag, body) => {
+  if (tag === '$gset') return gsetVisible(body);
+  if (tag === '$orset') return visibleUnremoved(body.adds, body.removes);
+  return rwsetVisible(body, rwsetRemoved(body));
+};
+
+const sortedCrdtValues = (visible) => {
+  const texts = Array.from(visible.keys()).sort();
+  const values = new Array(texts.length);
+  for (let i = 0; i < texts.length; i++) {
+    values[i] = visible.get(texts[i]).value;
+  }
+  return values;
+};
+
+const sortChildren = (children, parsed) => {
+  const byDot = (a, b) => compareParsedDots(parsed.get(a), parsed.get(b));
+  for (const list of children.values()) list.sort(byDot);
+};
+
+// Items form a tree by `after`; siblings go newest first. Items whose
+// parent has not arrived are unreachable from the root and stay hidden
+const rgaSequence = (body) => {
+  const ids = Object.keys(body.items);
+  const children = Map.groupBy(ids, (id) => body.items[id].after ?? '');
+  const parsed = new Map(ids.map((id) => [id, parseDot(id)]));
+  sortChildren(children, parsed);
+  const sequence = [];
+  const stack = (children.get('') ?? []).slice();
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (!hasSorted(body.removes, id)) {
+      sequence.push({ id, value: body.items[id].value });
+    }
+    const list = children.get(id);
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) stack.push(list[i]);
+    }
+  }
+  return sequence;
+};
+
+const latestDot = (dots) => {
+  let latest = 0;
+  for (let i = 0; i < dots.length; i++) {
+    const time = dotTime(dots[i]);
+    if (time > latest) latest = time;
+  }
+  return latest;
+};
+
+const latestStructured = (tag, body) => {
+  let latest = 0;
+  const parts = TAG_PARTS[tag];
+  const names = Object.keys(parts);
+  for (let i = 0; i < names.length; i++) {
+    const part = body[names[i]];
+    const dots = parts[names[i]] === 'dots' ? part : Object.keys(part);
+    const time = latestDot(dots);
+    if (time > latest) latest = time;
+  }
+  return latest;
+};
+
+const isDotList = (list) => isSortedList(list, isDot);
+
+const isCounterSide = (counts) => {
+  if (!isPlainObject(counts)) return false;
+  const keys = Object.keys(counts);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const count = counts[key];
+    const isCount = Number.isSafeInteger(count) && count > 0;
+    if (!isReplica(key) || !isCount) return false;
+  }
+  return true;
+};
+
+// Leaf checks take the JSON level of what they check within a stored state
+const isValueEntry = (entry, id, level) => isJson(entry, level);
+
+const isRwAdd = (entry, id, level) => {
+  const isShaped = hasExactKeys(entry, ['value', 'covers']);
+  const isValue = isShaped && isJson(entry.value, level + 1);
+  return isValue && isDotList(entry.covers);
+};
+
+const isRgaItem = (entry, id, level) => {
+  if (!hasExactKeys(entry, ['value', 'after'])) return false;
+  const isAnchor =
+    entry.after === null ||
+    (isDot(entry.after) &&
+      compareParsedDots(parseDot(entry.after), parseDot(id)) < 0);
+  return isAnchor && isJson(entry.value, level + 1);
+};
+
+const ENTRY_CHECKS = {
+  $orset: { adds: isValueEntry },
+  $rwset: { adds: isRwAdd, removes: isValueEntry },
+  $mv: { values: isValueEntry },
+  $rga: { items: isRgaItem },
+};
+
+const isDotEntries = (entries, isEntry, level) => {
+  if (!isPlainObject(entries)) return false;
+  const keys = Object.keys(entries);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!isDot(key) || !isEntry(entries[key], key, level + 1)) return false;
+  }
+  return true;
+};
+
+const isStructured = (tag, body, level) => {
+  const parts = TAG_PARTS[tag];
+  const names = Object.keys(parts);
+  if (!hasExactKeys(body, names)) return false;
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const part = body[name];
+    const isDots = parts[name] === 'dots';
+    const isValid = isDots
+      ? isDotList(part)
+      : isDotEntries(part, ENTRY_CHECKS[tag][name], level + 1);
+    if (!isValid) return false;
+  }
+  return true;
+};
+
+const isGset = (items, level) => {
+  if (!Array.isArray(items)) return false;
+  let previous = '';
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!isJson(item, level + 1)) return false;
+    const text = canonical(item);
+    if (i > 0 && previous >= text) return false;
+    previous = text;
+  }
+  return true;
+};
+
+const isLwwBody = (body, level) => {
+  if (!hasExactKeys(body, ['value', 'time', 'replica'])) return false;
+  const isStamped = isNatural(body.time) && isReplica(body.replica);
+  return isStamped && isJson(body.value, level + 1);
+};
+
+const isCounterBody = (body) => {
+  const isShaped = hasExactKeys(body, ['inc', 'dec']);
+  return isShaped && isCounterSide(body.inc) && isCounterSide(body.dec);
+};
+
+const structuredOps = (tag, materialize) => ({
+  join: (source, delta) => joinStructured(tag, source, delta),
+  diff: (source, target) => diffStructured(tag, source, target),
+  materialize,
+  latest: (body) => latestStructured(tag, body),
+  isBody: (body, level) => isStructured(tag, body, level),
+});
+
+// Each tag's operations: join and diff take whole leaves, the rest take
+// bodies. The structured tags share generic ones driven by TAG_PARTS
+const LEAF_OPS = {
+  $lww: {
+    join: joinRegister,
+    diff: (source, target) =>
+      joinRegister(source, target) === source ? CRDT_NO_CHANGE : target,
+    materialize: (body) => body.value,
+    latest: (body) => body.time,
+    isBody: isLwwBody,
+  },
+  $counter: {
+    join: joinCounter,
+    diff: diffCounter,
+    materialize: counterValue,
+    latest: () => 0,
+    isBody: isCounterBody,
+  },
+  $gset: {
+    join: joinGset,
+    diff: diffGset,
+    materialize: (body) => body.slice(),
+    latest: () => 0,
+    isBody: isGset,
+  },
+  $orset: structuredOps('$orset', (body) =>
+    sortedCrdtValues(setVisible('$orset', body)),
+  ),
+  $rwset: structuredOps('$rwset', (body) =>
+    sortedCrdtValues(setVisible('$rwset', body)),
+  ),
+  $mv: structuredOps('$mv', (body) =>
+    sortedCrdtValues(visibleUnremoved(body.values, body.removes)),
+  ),
+  $rga: structuredOps('$rga', (body) =>
+    rgaSequence(body).map((entry) => entry.value),
+  ),
+};
+
+const keptParts = (parts, removed) => {
+  let kept = parts;
+  const borns = Object.keys(parts);
+  for (let i = 0; i < borns.length; i++) {
+    const born = borns[i];
+    if (isBornAfter(born, removed)) continue;
+    if (kept === parts) kept = { ...parts };
+    delete kept[born];
+  }
+  return kept;
+};
+
+// A generation keeps its MAX_GEN_PARTS latest parts: more raise the
+// deletion to the born stamp of the latest part beyond them, a deletion any
+// writer could have sent, so the join stays a join and the bound holds
+const boundGen = (removed, parts) => {
+  const borns = Object.keys(parts);
+  if (borns.length <= MAX_GEN_PARTS) return { removed, parts };
+  const stamps = borns.map(parseStampKey);
+  stamps.sort((a, b) => compareStamps(b, a));
+  const edge = stamps[MAX_GEN_PARTS];
+  return { removed: edge, parts: keptParts(parts, edge) };
+};
+
+// The latest deletion wins and parts join per creation stamp; a part born
+// no later than the deletion is dropped, so every replica keeps the same
+const joinGen = (source, delta, mergeMaps) => {
+  const before = source.$gen;
+  const after = delta.$gen;
+  const isRaised = isLater(after.removed, before.removed);
+  const removed = isRaised ? after.removed : before.removed;
+  const base = keptParts(before.parts, removed);
+  const parts = mergeMaps(base, keptParts(after.parts, removed));
+  if (!isRaised && parts === before.parts) return source;
+  return { $gen: boundGen(removed, parts) };
+};
+
+// Two maps join field by field: the caller recurses on CRDT_NESTED. A
+// generation retires plain content, written by edits that saw no deletion
+const joinNode = (source, delta, mergeMaps) => {
+  const isSourceGen = isGen(source);
+  const isDeltaGen = isGen(delta);
+  if (isSourceGen && isDeltaGen) return joinGen(source, delta, mergeMaps);
+  if (isSourceGen) return source;
+  if (isDeltaGen) return delta;
+  const sourceTag = crdtTag(source);
+  const deltaTag = crdtTag(delta);
+  if (sourceTag === deltaTag) {
+    if (sourceTag === '') return CRDT_NESTED;
+    return LEAF_OPS[sourceTag].join(source, delta);
+  }
+  return TAG_RANKS[deltaTag] > TAG_RANKS[sourceTag] ? delta : source;
+};
+
+// Copy on write: unchanged map is returned as is, so callers can see growth
+const mergeCrdtMaps = (source, delta) => {
+  let result = source;
+  const keys = Object.keys(delta);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const before = crdtField(source, key);
+    const value = delta[key];
+    const isNew = before === undefined;
+    let joined = isNew ? value : joinNode(before, value, mergeCrdtMaps);
+    if (joined === CRDT_NESTED) joined = mergeCrdtMaps(before, value);
+    if (joined === before) continue;
+    if (result === source) result = { ...source };
+    result[key] = joined;
+  }
+  return result;
+};
+
+const merge = (source, delta) => {
+  if (!isMapNode(delta)) return source;
+  const base = isMapNode(source) ? source : {};
+  return mergeCrdtMaps(base, delta);
+};
+
+// A later deletion ships alone: parts it drops need nothing
+const diffGen = (source, target, diffMaps) => {
+  const before = source.$gen;
+  const after = target.$gen;
+  const isRaised = isLater(after.removed, before.removed);
+  const floor = isRaised ? after.removed : before.removed;
+  const parts = diffMaps(before.parts, keptParts(after.parts, floor));
+  const isChanged = Object.keys(parts).length > 0;
+  if (!isRaised && !isChanged) return CRDT_NO_CHANGE;
+  const removed = isRaised ? after.removed : null;
+  return { $gen: { removed, parts } };
+};
+
+// Mismatched kinds, and a generation against plain content, ship whole
+// unless the join keeps the source
+const diffNode = (source, target) => {
+  const tag = crdtTag(source);
+  if (tag === GEN_TAG || tag !== crdtTag(target)) {
+    const isKnown = joinNode(source, target, mergeCrdtMaps) === source;
+    return isKnown ? CRDT_NO_CHANGE : target;
+  }
+  return tag === '' ? CRDT_NESTED : LEAF_OPS[tag].diff(source, target);
+};
+
+const diffCrdtMaps = (source, target) => {
+  const delta = {};
+  const keys = Object.keys(target);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = target[key];
+    const before = crdtField(source, key);
+    const isPair = isGen(before) && isGen(value);
+    let change = value;
+    if (isPair) change = diffGen(before, value, diffCrdtMaps);
+    else if (before !== undefined) change = diffNode(before, value);
+    if (change === CRDT_NESTED) {
+      const nested = diffCrdtMaps(before, value);
+      const isEmpty = Object.keys(nested).length === 0;
+      change = isEmpty ? CRDT_NO_CHANGE : nested;
+    }
+    if (change !== CRDT_NO_CHANGE) delta[key] = change;
+  }
+  return delta;
+};
+
+const diff = (source, target) => {
+  const before = isMapNode(source) ? source : {};
+  const after = isMapNode(target) ? target : {};
+  return diffCrdtMaps(before, after);
+};
+
+const foldCounts = (target, counts) => {
+  const keys = Object.keys(counts);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const count = counts[key];
+    if (count > (crdtField(target, key) ?? 0)) target[key] = count;
+  }
+};
+
+const foldCounter = (leaves) => {
+  const inc = {};
+  const dec = {};
+  for (let i = 0; i < leaves.length; i++) {
+    const body = leaves[i].$counter;
+    foldCounts(inc, body.inc);
+    foldCounts(dec, body.dec);
+  }
+  return { $counter: { inc, dec } };
+};
+
+const foldGset = (leaves) => {
+  const items = new Map();
+  for (let i = 0; i < leaves.length; i++) {
+    const body = leaves[i].$gset;
+    for (let j = 0; j < body.length; j++) {
+      const item = body[j];
+      items.set(canonical(item), item);
+    }
+  }
+  const texts = Array.from(items.keys()).sort(compareCrdtText);
+  return { $gset: texts.map((text) => items.get(text)) };
+};
+
+const foldEntries = (target, entries) => {
+  const keys = Object.keys(entries);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const entry = entries[key];
+    const known = crdtField(target, key);
+    target[key] = known === undefined ? entry : pickEntry(known, entry);
+  }
+};
+
+const foldStructured = (tag, leaves) => {
+  const parts = TAG_PARTS[tag];
+  const names = Object.keys(parts);
+  const body = {};
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const isDots = parts[name] === 'dots';
+    const folded = isDots ? new Set() : {};
+    for (let j = 0; j < leaves.length; j++) {
+      const part = leaves[j][tag][name];
+      if (!isDots) foldEntries(folded, part);
+      else for (let k = 0; k < part.length; k++) folded.add(part[k]);
+    }
+    body[name] = isDots ? Array.from(folded).sort() : folded;
+  }
+  return { [tag]: body };
+};
+
+const foldRegister = (leaves) => leaves.reduce(joinRegister);
+
+// Several leaves join in one pass into one accumulator: the highest-ranked
+// kind wins, as in a join of each pair, and its bodies merge
+const joinLeaves = (leaves) => {
+  if (leaves.length === 1) return leaves[0];
+  let tag = '';
+  for (let i = 0; i < leaves.length; i++) {
+    const leafTag = crdtTag(leaves[i]);
+    if (TAG_RANKS[leafTag] > TAG_RANKS[tag]) tag = leafTag;
+  }
+  const same = leaves.filter((leaf) => crdtTag(leaf) === tag);
+  if (same.length === 1) return same[0];
+  if (tag === '$lww') return foldRegister(same);
+  if (tag === '$counter') return foldCounter(same);
+  if (tag === '$gset') return foldGset(same);
+  return foldStructured(tag, same);
+};
+
+const joinContents = (nodes) => {
+  const leaves = nodes.filter((node) => !isMapNode(node));
+  if (leaves.length > 0) return joinLeaves(leaves);
+  let map = nodes[0];
+  for (let i = 1; i < nodes.length; i++) map = mergeCrdtMaps(map, nodes[i]);
+  return map;
+};
+
+const groupPart = (group, born, node) => {
+  const nodes = group.parts.get(born);
+  if (nodes === undefined) group.parts.set(born, [node]);
+  else nodes.push(node);
+};
+
+// A plain node joins the part it came from; a generation brings its own
+// deletion and parts
+const groupNode = (group, born, node) => {
+  if (!isGen(node)) return void groupPart(group, born, node);
+  const { removed, parts } = node.$gen;
+  if (isLater(removed, group.removed)) group.removed = removed;
+  const borns = Object.keys(parts);
+  for (let i = 0; i < borns.length; i++) {
+    groupPart(group, borns[i], parts[borns[i]]);
+  }
+};
+
+// Leaves of several parts join; maps join key by key, each plain node
+// lifted into the part it came from: a deletion in one part then retires
+// only the content of another that is older than the deletion. Each node
+// is grouped once and each group joined once, so the view stays linear
+const combineParts = (parts, borns) => {
+  const contents = borns.map((born) => parts[born]);
+  const leaves = contents.filter((content) => !isMapNode(content));
+  if (leaves.length > 0) return joinLeaves(leaves);
+  const groups = new Map();
+  for (let i = 0; i < borns.length; i++) {
+    const born = borns[i];
+    const map = contents[i];
+    const keys = Object.keys(map);
+    for (let j = 0; j < keys.length; j++) {
+      const key = keys[j];
+      let group = groups.get(key);
+      if (group === undefined) {
+        group = { removed: null, parts: new Map() };
+        groups.set(key, group);
+      }
+      groupNode(group, born, map[key]);
+    }
+  }
+  const result = {};
+  for (const [key, group] of groups) {
+    const kept = {};
+    for (const [born, nodes] of group.parts) {
+      if (isBornAfter(born, group.removed)) kept[born] = nodes;
+    }
+    const { removed, parts } = boundGen(group.removed, kept);
+    const joined = {};
+    const borns = Object.keys(parts);
+    for (let i = 0; i < borns.length; i++) {
+      joined[borns[i]] = joinContents(parts[borns[i]]);
+    }
+    result[key] = { $gen: { removed, parts: joined } };
+  }
+  return result;
+};
+
+// What a generation shows: null when every part is retired
+const genContent = (node) => {
+  const { parts } = node.$gen;
+  const borns = Object.keys(parts);
+  if (borns.length === 0) return null;
+  if (borns.length === 1) return parts[borns[0]];
+  return combineParts(parts, borns);
+};
+
+// The node a reader sees: null for an absent or retired one
+const viewOf = (node) => {
+  if (node === undefined) return null;
+  return isGen(node) ? genContent(node) : node;
+};
+
+const materialize = (state) => {
+  if (isGen(state)) {
+    const content = genContent(state);
+    return content === null ? undefined : materialize(content);
+  }
+  const tag = crdtTag(state);
+  if (tag !== '') return LEAF_OPS[tag].materialize(state[tag]);
+  if (!isPlainObject(state)) return state;
+  const result = {};
+  const keys = Object.keys(state);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const node = state[key];
+    const value = materialize(node);
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+};
+
+const latestTime = (state) => {
+  if (isGen(state)) {
+    const { removed, parts } = state.$gen;
+    let latest = removed === null ? 0 : removed.time;
+    const borns = Object.keys(parts);
+    for (let i = 0; i < borns.length; i++) {
+      const born = borns[i];
+      const bornTime = parseStampKey(born).time;
+      const time = Math.max(bornTime, latestTime(parts[born]));
+      if (time > latest) latest = time;
+    }
+    return latest;
+  }
+  const tag = crdtTag(state);
+  if (tag !== '') return LEAF_OPS[tag].latest(state[tag]);
+  if (!isPlainObject(state)) return 0;
+  let latest = 0;
+  const keys = Object.keys(state);
+  for (let i = 0; i < keys.length; i++) {
+    const time = latestTime(state[keys[i]]);
+    if (time > latest) latest = time;
+  }
+  return latest;
+};
+
+const kindOf = (node) => {
+  const view = viewOf(node);
+  const tag = crdtTag(view);
+  if (tag !== '') return TAG_KINDS[tag];
+  return isPlainObject(view) ? 'map' : undefined;
+};
+
+const checkCrdtStamp = (stamp) => {
+  const isStamp = isPlainObject(stamp) && isNatural(stamp.time);
+  if (!isStamp || !isReplica(stamp.replica)) {
+    throw new TypeError('Invalid CRDT stamp');
+  }
+};
+
+const checkCrdtPath = (path) => {
+  if (!Array.isArray(path) || path.length > CRDT_MAX_DEPTH) {
+    throw new TypeError('CRDT path must be an array');
+  }
+  for (let i = 0; i < path.length; i++) {
+    if (!isCrdtField(path[i])) {
+      throw new TypeError(`Invalid CRDT field name at ${i}`);
+    }
+  }
+};
+
+const checkCrdtValues = (values) => {
+  if (!Array.isArray(values) || !isJson(values)) {
+    throw new TypeError('CRDT values must be a JSON array');
+  }
+};
+
+// The node a reader sees at the path, null when there is none
+const crdtNodeAt = (state, path) => {
+  let node = state ?? {};
+  for (let i = 0; i < path.length; i++) {
+    if (!isMapNode(node)) throw new TypeError('CRDT path crosses a leaf');
+    node = viewOf(crdtField(node, path[i]));
+    if (node === null) break;
+  }
+  return node;
+};
+
+const bodyOf = (node, tag) => {
+  if (node === null) return null;
+  if (crdtTag(node) !== tag) throw new TypeError('CRDT field kind mismatch');
+  return node[tag];
+};
+
+const crdtBodyAt = (state, path, tag) => bodyOf(crdtNodeAt(state, path), tag);
+
+const removalOf = (node, stamp) => {
+  if (node === undefined) return null;
+  const removed = { time: stamp.time, replica: stamp.replica };
+  return { $gen: { removed, parts: {} } };
+};
+
+// An edit goes into every part on its path, each a generation the writer
+// saw; where none is left it starts one at its own stamp. A write is null
+// for a deletion, else a function of the node it lands on
+const routeWrite = (node, path, index, write, stamp) => {
+  const isEnd = index === path.length;
+  if (isEnd && write === null) return removalOf(node, stamp);
+  if (isGen(node)) {
+    const { parts } = node.$gen;
+    const known = Object.keys(parts);
+    const borns = known.length > 0 ? known : [stampKey(stamp)];
+    const delta = {};
+    let isChanged = false;
+    for (let i = 0; i < borns.length; i++) {
+      const born = borns[i];
+      const part = crdtField(parts, born);
+      const change = routeWrite(part, path, index, write, stamp);
+      if (change === null) continue;
+      delta[born] = change;
+      isChanged = true;
+    }
+    return isChanged ? { $gen: { removed: null, parts: delta } } : null;
+  }
+  if (isEnd) return write(node);
+  if (node !== undefined && !isMapNode(node)) {
+    throw new TypeError('CRDT path crosses a leaf');
+  }
+  const key = path[index];
+  const child = node === undefined ? undefined : crdtField(node, key);
+  const delta = routeWrite(child, path, index + 1, write, stamp);
+  return delta === null ? null : { [key]: delta };
+};
+
+// A write nests as deep as the state it lands in, so a delta within the
+// limit keeps the joined state within it
+const isWithinNesting = (map, depth) => {
+  if (depth > CRDT_MAX_NESTING) return false;
+  const isNodeWithin = (node, level) => {
+    if (isMapNode(node)) return isWithinNesting(node, level);
+    if (!isGen(node)) return isJson(node, STATE_LEVEL + level);
+    const { parts } = node.$gen;
+    const borns = Object.keys(parts);
+    for (let i = 0; i < borns.length; i++) {
+      if (!isNodeWithin(parts[borns[i]], level + GEN_LEVELS)) return false;
+    }
+    return true;
+  };
+  const keys = Object.keys(map);
+  for (let i = 0; i < keys.length; i++) {
+    if (!isNodeWithin(map[keys[i]], depth + 1)) return false;
+  }
+  return true;
+};
+
+const checkNesting = (delta) => {
+  if (!isWithinNesting(delta, 0)) throw new TypeError('CRDT state too deep');
+  return delta;
+};
+
+const routeAt = (state, path, write, stamp) => {
+  const delta = routeWrite(state ?? {}, path, 0, write, stamp) ?? {};
+  return checkNesting(delta);
+};
+
+const constantWrite = (leaf) => (leaf === null ? null : () => leaf);
+
+const createDots = (stamp) => {
+  let seq = 0;
+  return () => createDot(stamp.time, seq++, stamp.replica);
+};
+
+// Map text -> value copied from that text, keys in canonical order
+const uniqueCrdtValues = (values) => {
+  const texts = Array.from(new Set(values.map(canonical))).sort();
+  return new Map(texts.map((text) => [text, JSON.parse(text)]));
+};
+
+const changeLww = (body, value, context) => {
+  if (!isJson(value)) throw new TypeError('LWW value must be JSON');
+  const text = canonical(value);
+  if (body !== null && canonical(body.value) === text) return null;
+  const { time, replica } = context.stamp;
+  return { $lww: { value: JSON.parse(text), time, replica } };
+};
+
+const counterDelta = (body, amount, replica) => {
+  if (amount === 0) return null;
+  const side = amount < 0 ? 'dec' : 'inc';
+  const counts = body === null ? {} : body[side];
+  const current = crdtField(counts, replica) ?? 0;
+  const count = current + Math.abs(amount);
+  if (!Number.isSafeInteger(count)) throw new RangeError('Counter overflow');
+  const counter = { inc: {}, dec: {} };
+  counter[side] = { [replica]: count };
+  return { $counter: counter };
+};
+
+const counterBodyOf = (node) =>
+  crdtTag(node) === '$counter' ? node.$counter : null;
+
+// Each part keeps its own counts, so a write raises the counts of the part
+// it lands on: joined parts then never count an increment twice
+const counterWrite = (amount, replica) => (node) =>
+  counterDelta(counterBodyOf(node), amount, replica);
+
+const changeCounter = (body, value, context) => {
+  if (!Number.isSafeInteger(value)) {
+    throw new TypeError('Counter value must be a safe integer');
+  }
+  const current = body === null ? 0 : counterValue(body);
+  const amount = value - current;
+  if (amount === 0) {
+    const empty = { $counter: { inc: {}, dec: {} } };
+    return body === null ? constantWrite(empty) : null;
+  }
+  if (amount < 0 && context.kind === 'g-counter') {
+    throw new RangeError('G-Counter cannot decrease');
+  }
+  return counterWrite(amount, context.stamp.replica);
+};
+
+const setLeaf = (tag, body, adds, removes, nextDot) => {
+  if (adds.size === 0 && removes.length === 0) return null;
+  if (tag === '$gset') return { $gset: Array.from(adds.values()) };
+  const added = {};
+  if (tag === '$orset') {
+    for (const value of adds.values()) added[nextDot()] = value;
+    return { $orset: { adds: added, removes: removes.toSorted() } };
+  }
+  const removed = body === null || adds.size === 0 ? null : rwsetRemoved(body);
+  for (const [text, value] of adds) {
+    const covers = (removed?.get(text) ?? []).toSorted();
+    added[nextDot()] = { value, covers };
+  }
+  const removing = {};
+  for (let i = 0; i < removes.length; i++) {
+    removing[nextDot()] = removes[i];
+  }
+  return { $rwset: { adds: added, removes: removing } };
+};
+
+// Removal targets for observed-remove sets are the visible add dots, for
+// remove-wins sets they are the values themselves
+const removalsOf = (tag, entries) => {
+  const removes = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (tag === '$rwset') {
+      removes.push(entry.value);
+      continue;
+    }
+    for (let j = 0; j < entry.dots.length; j++) removes.push(entry.dots[j]);
+  }
+  return removes;
+};
+
+const changeSet = (body, values, context) => {
+  const { tag } = context;
+  checkCrdtValues(values);
+  const target = uniqueCrdtValues(values);
+  const visible = body === null ? new Map() : setVisible(tag, body);
+  const adds = new Map();
+  for (const [text, value] of target) {
+    if (!visible.has(text)) adds.set(text, value);
+  }
+  const leaving = [];
+  for (const [text, entry] of visible) {
+    if (!target.has(text)) leaving.push(entry);
+  }
+  if (tag === '$gset' && leaving.length > 0) {
+    throw new RangeError('G-Set values cannot be removed');
+  }
+  if (body === null && target.size === 0) {
+    if (tag === '$gset') return { $gset: [] };
+    return { [tag]: { adds: {}, removes: tag === '$orset' ? [] : {} } };
+  }
+  const removes = removalsOf(tag, leaving);
+  return setLeaf(tag, body, adds, removes, context.nextDot);
+};
+
+const changeMv = (body, values, context) => {
+  checkCrdtValues(values);
+  const target = uniqueCrdtValues(values);
+  const visible =
+    body === null ? new Map() : visibleUnremoved(body.values, body.removes);
+  let isSame = target.size === visible.size;
+  for (const text of target.keys()) {
+    if (!visible.has(text)) isSame = false;
+  }
+  if (isSame && body !== null) return null;
+  const removes = removalsOf('$mv', Array.from(visible.values())).sort();
+  const added = {};
+  for (const value of target.values()) added[context.nextDot()] = value;
+  return { $mv: { values: added, removes } };
+};
+
+// Inserted items chain after the anchor, each parsed from its canonical text
+const rgaItems = (anchor, texts, nextDot) => {
+  const items = {};
+  let after = anchor;
+  for (let i = 0; i < texts.length; i++) {
+    const id = nextDot();
+    items[id] = { value: JSON.parse(texts[i]), after };
+    after = id;
+  }
+  return items;
+};
+
+const changeRga = (body, values, context) => {
+  checkCrdtValues(values);
+  if (body === null && !values.length) {
+    return { $rga: { items: {}, removes: [] } };
+  }
+  const sequence = body === null ? [] : rgaSequence(body);
+  const before = sequence.map((entry) => canonical(entry.value));
+  const after = values.map((value) => canonical(value));
+  const limit = Math.min(before.length, after.length);
+  let prefix = 0;
+  while (prefix < limit && before[prefix] === after[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < limit - prefix) {
+    const left = before[before.length - 1 - suffix];
+    const right = after[after.length - 1 - suffix];
+    if (left !== right) break;
+    suffix++;
+  }
+  const removed = sequence.slice(prefix, sequence.length - suffix);
+  const inserted = after.slice(prefix, after.length - suffix);
+  if (removed.length === 0 && inserted.length === 0) return null;
+  const anchor = prefix > 0 ? sequence[prefix - 1].id : null;
+  const items = rgaItems(anchor, inserted, context.nextDot);
+  const removes = removed.map((entry) => entry.id).sort();
+  return { $rga: { items, removes } };
+};
+
+const writeOf = (changeLeaf) => (body, value, context) =>
+  constantWrite(changeLeaf(body, value, context));
+
+// Each kind's change gives null or a write for routeWrite
+const LEAF_WRITES = {
+  lww: writeOf(changeLww),
+  counter: changeCounter,
+  'g-counter': changeCounter,
+  'g-set': writeOf(changeSet),
+  'or-set': writeOf(changeSet),
+  'rw-set': writeOf(changeSet),
+  mv: writeOf(changeMv),
+  rga: writeOf(changeRga),
+};
+
+const createEmptyMap = () => ({});
+
+// Each field changes on its own path; their deltas join into one
+const changeMap = (state, path, map, value, stamp, changeField) => {
+  if (!isPlainObject(value) || !isJson(value)) {
+    throw new TypeError('Map value must be a JSON object');
+  }
+  if (map !== null && !isMapNode(map)) {
+    throw new TypeError('CRDT field kind mismatch');
+  }
+  const before = map ?? {};
+  const isCreated = map === null;
+  let delta = isCreated ? routeAt(state, path, createEmptyMap, stamp) : {};
+  const keys = new Set(Object.keys(before).concat(Object.keys(value)));
+  for (const key of keys) {
+    if (!isCrdtField(key)) throw new TypeError('Invalid map field');
+    const next = crdtField(value, key);
+    const previous = crdtField(before, key);
+    const kind = kindOf(previous) ?? (isPlainObject(next) ? 'map' : 'lww');
+    const field = path.concat(key);
+    delta = merge(delta, changeField(state, field, kind, next, stamp));
+  }
+  return delta;
+};
+
+const createCrdtContext = (kind, stamp) => {
+  checkCrdtStamp(stamp);
+  const tag = KIND_TAGS[kind] ?? '';
+  const nextDot = createDots(stamp);
+  return { kind, tag, stamp, nextDot };
+};
+
+const change = (state, path, kind, value, stamp) => {
+  checkCrdtPath(path);
+  if (!KINDS.includes(kind)) throw new TypeError(`Unknown CRDT kind ${kind}`);
+  const context = createCrdtContext(kind, stamp);
+  const node = crdtNodeAt(state, path);
+  if (value === undefined) {
+    if (node === null) return {};
+    return routeAt(state, path, null, stamp);
+  }
+  if (kind === 'map') {
+    return changeMap(state, path, node, value, stamp, change);
+  }
+  const body = bodyOf(node, context.tag);
+  const write = LEAF_WRITES[kind](body, value, context);
+  return write === null ? {} : routeAt(state, path, write, stamp);
+};
+
+const checkSetKind = (kind) => {
+  if (!SET_KINDS.includes(kind)) {
+    throw new TypeError(`Unknown CRDT kind ${kind}`);
+  }
+};
+
+const setAdd = (state, path, kind, values, stamp) => {
+  checkCrdtPath(path);
+  checkSetKind(kind);
+  const { tag, nextDot } = createCrdtContext(kind, stamp);
+  const body = crdtBodyAt(state, path, tag);
+  checkCrdtValues(values);
+  const adds = uniqueCrdtValues(values);
+  // Removable sets record a fresh add even if the value is already visible.
+  if (tag === '$gset' && body !== null) {
+    for (const value of body) adds.delete(canonical(value));
+  }
+  const leaf = setLeaf(tag, body, adds, [], nextDot);
+  return leaf === null ? {} : routeAt(state, path, () => leaf, stamp);
+};
+
+const setRemove = (state, path, kind, values, stamp) => {
+  checkCrdtPath(path);
+  checkSetKind(kind);
+  if (kind === 'g-set') throw new RangeError('G-Set values cannot be removed');
+  const { tag, nextDot } = createCrdtContext(kind, stamp);
+  const body = crdtBodyAt(state, path, tag);
+  checkCrdtValues(values);
+  const target = uniqueCrdtValues(values);
+  // Remove-wins sets record removals even for values not currently visible.
+  let removes;
+  if (tag === '$rwset') {
+    removes = [...target.values()];
+  } else {
+    const leaving = [];
+    if (body !== null) {
+      for (const [text, entry] of setVisible(tag, body)) {
+        if (target.has(text)) leaving.push(entry);
+      }
+    }
+    removes = removalsOf(tag, leaving);
+  }
+  const leaf = setLeaf(tag, body, new Map(), removes, nextDot);
+  return leaf === null ? {} : routeAt(state, path, () => leaf, stamp);
+};
+
+const rgaInsert = (state, path, index, values, stamp) => {
+  checkCrdtPath(path);
+  checkCrdtValues(values);
+  const { nextDot } = createCrdtContext('rga', stamp);
+  const body = crdtBodyAt(state, path, '$rga');
+  const sequence = body === null ? [] : rgaSequence(body);
+  if (!Number.isSafeInteger(index) || index < 0 || index > sequence.length) {
+    throw new RangeError('RGA index out of range');
+  }
+  if (values.length === 0) return {};
+  const anchor = index > 0 ? sequence[index - 1].id : null;
+  const items = rgaItems(anchor, values.map(canonical), nextDot);
+  const leaf = { $rga: { items, removes: [] } };
+  return routeAt(state, path, () => leaf, stamp);
+};
+
+// A mutable record state is { fields }: a generation whose parts are the
+// record's creations. A creation starts a part at its own stamp, a deletion
+// raises the removal stamp, and an edit lands in the parts its writer saw,
+// so a creation and a deletion compete by stamp and an edit dies with the
+// creations it saw
+const emptyMutable = () => ({});
+
+const isPresent = (state) => {
+  const { fields } = state;
+  return isGen(fields) && Object.keys(fields.$gen.parts).length > 0;
+};
+
+// Live data of a mutable record state, null when deleted or never written
+const mutableData = (state) =>
+  isPresent(state) ? materialize(state.fields) : null;
+
+const createMutable = (fields, stamp) => {
+  checkCrdtStamp(stamp);
+  const parts = { [stampKey(stamp)]: fields };
+  return checkNesting({ fields: { $gen: { removed: null, parts } } });
+};
+
+const deleteMutable = (stamp) => {
+  checkCrdtStamp(stamp);
+  const removed = { time: stamp.time, replica: stamp.replica };
+  return { fields: { $gen: { removed, parts: {} } } };
+};
+
+// A fields delta built outside the record joins the creations it sees
+const joinMutable = (state, fields, stamp) => {
+  if (!isPresent(state)) return createMutable(fields, stamp);
+  return routeAt(state, ['fields'], () => fields, stamp);
+};
+
+const assign = (fields, stamp) => {
+  checkCrdtStamp(stamp);
+  const { time, replica } = stamp;
+  const delta = {};
+  const keys = Object.keys(fields);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const field = fields[key];
+    if (field === undefined) continue;
+    if (!isCrdtField(key)) throw new TypeError('Invalid field name');
+    const value = copyJson(field);
+    delta[key] = { $lww: { value, time, replica } };
+  }
+  return delta;
+};
+
+// Each replica raises only its own entry: a delta carries the new total
+// for this replica, so it can be merged many times and in any order
+const increment = (state, path, amount, stamp) => {
+  checkCrdtPath(path);
+  if (!Number.isSafeInteger(amount)) {
+    throw new TypeError('Counter amount must be a safe integer');
+  }
+  checkCrdtStamp(stamp);
+  crdtBodyAt(state, path, '$counter');
+  if (amount === 0) return {};
+  const write = counterWrite(amount, stamp.replica);
+  return routeAt(state, path, write, stamp);
+};
+
+const leafTag = (node) => {
+  const keys = Object.keys(node);
+  const tag = keys.length === 1 ? keys[0] : '';
+  return Object.hasOwn(TAG_KINDS, tag) ? tag : '';
+};
+
+const isStamp = (value) => {
+  const isShaped = hasExactKeys(value, ['time', 'replica']);
+  return isShaped && isNatural(value.time) && isReplica(value.replica);
+};
+
+const isStampKey = (key) => {
+  const match = STAMP_KEY.exec(key);
+  if (match === null) return false;
+  return Number.isSafeInteger(Number(match[1])) && isReplica(match[2]);
+};
+
+// A generation is kept normalized: no part as old as its deletion, and
+// never empty, so equal joins keep equal bytes
+const isGenBody = (body, isPart) => {
+  if (!hasExactKeys(body, ['removed', 'parts'])) return false;
+  const { removed, parts } = body;
+  if (removed !== null && !isStamp(removed)) return false;
+  if (!isPlainObject(parts)) return false;
+  const borns = Object.keys(parts);
+  if (removed === null && borns.length === 0) return false;
+  if (borns.length > MAX_GEN_PARTS) return false;
+  for (let i = 0; i < borns.length; i++) {
+    const born = borns[i];
+    if (!isStampKey(born) || !isBornAfter(born, removed)) return false;
+    if (!isPart(parts[born])) return false;
+  }
+  return true;
+};
+
+const isCrdtMap = (map, depth) => {
+  if (!isPlainObject(map) || depth > CRDT_MAX_NESTING) return false;
+  const isNodeAt = (node, level) => {
+    const tag = leafTag(node);
+    if (tag) return LEAF_OPS[tag].isBody(node[tag], STATE_LEVEL + level + 1);
+    return isCrdtMap(node, level);
+  };
+  const partLevel = depth + 1 + GEN_LEVELS;
+  const isPart = (node) => isPlainObject(node) && isNodeAt(node, partLevel);
+  const keys = Object.keys(map);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const node = map[key];
+    if (!isCrdtField(key) || !isPlainObject(node)) return false;
+    const isValid = isGen(node)
+      ? hasExactKeys(node, [GEN_TAG]) && isGenBody(node.$gen, isPart)
+      : isNodeAt(node, depth + 1);
+    if (!isValid) return false;
+  }
+  return true;
+};
+
+// Deltas and states share one format: maps of tagged leaves; anything
+// malformed is rejected before it reaches a join
+const isDelta = (delta) => isCrdtMap(delta, 0);
+
+// A mutable record holds only its generation of field maps
+const isMutableDelta = (delta) => {
+  if (!isDelta(delta)) return false;
+  const keys = Object.keys(delta);
+  if (keys.length === 0) return true;
+  if (keys.length > 1 || keys[0] !== 'fields') return false;
+  const { fields } = delta;
+  if (!isGen(fields)) return false;
+  const { parts } = fields.$gen;
+  const borns = Object.keys(parts);
+  for (let i = 0; i < borns.length; i++) {
+    if (!isMapNode(parts[borns[i]])) return false;
+  }
+  return true;
+};
+
+// revisions.js
+
+const REVISION_DOMAIN = 'gs:revision:1';
+const VERSION_DOMAIN = 'gs:version:1';
+const VERSION_STATE_DOMAIN = 'gs:version:state:1';
+const REVISION_NODE_KEYS = ['parents', 'kind', 'schema', 'depth', 'data'];
+const VERSION_NODE_KEYS = REVISION_NODE_KEYS.concat(['clock', 'digest']);
+const CLOCK_KEYS = ['dot', 'seen'];
+const CLOCK_REPLICAS = 256;
+const CLOCK_INTERVALS = 64;
+// The dots of one replica in a clock: closed intervals of counters `[[s, e],
+// ...]`, ascending, apart by at least one counter. A gap costs one interval,
+// not one entry per later dot; a replica without dots has no entry
+const NO_DOTS = [];
+const REVISION_MAX_PARENTS = 16;
+const REVISION_DEFAULTS = {
+  maxDepth: 16,
+  maxDeltaBytes: 262144,
+  snapshotFactor: 1.5,
+  maxSearch: 1024,
+};
+const REVISION_ABSENT = Symbol('absent');
+const REVISION_CACHE = 256;
+const REVISION_FRONTIER = 4096;
+const REVISION_BLOCK = 4096;
+// Merge base search marks: reached from left, from right, below a common
+const REVISION_LEFT = 1;
+const REVISION_RIGHT = 2;
+const REVISION_BOTH = 3;
+const REVISION_STALE = 7;
+
+const historyChanged = () =>
+  codedError('ECONFLICT', 'Revision history changed');
+
+const revisionBytes = (value) => canonicalBytes(value).length;
+
+// A keyframe snapshot cuts its history: its single parent may be compacted
+const isKeyframe = (node) =>
+  node.kind === 'snapshot' && node.parents.length === 1;
+
+const revisionLimits = (config) => {
+  const limits = { ...REVISION_DEFAULTS, ...config };
+  const { maxDepth, maxDeltaBytes, snapshotFactor, maxSearch } = limits;
+  const isSizes = isNatural(maxDepth) && isNatural(maxDeltaBytes);
+  const isFactor = Number.isFinite(snapshotFactor) && snapshotFactor > 0;
+  const isSearch = Number.isSafeInteger(maxSearch) && maxSearch >= 2;
+  if (!isSizes || !isFactor || !isSearch) {
+    throw new RangeError('Invalid revision limits');
+  }
+  return limits;
+};
+
+const revisionId = (identity, node) => {
+  const { id, entity, scope } = identity;
+  return digest(REVISION_DOMAIN, [id, entity, scope, node]);
+};
+
+const isRevisionState = (state) => {
+  if (!isPlainObject(state) || typeof state.present !== 'boolean') {
+    return false;
+  }
+  const size = Object.keys(state).length;
+  if (!state.present) return size === 1;
+  return size === 2 && Object.hasOwn(state, 'value') && isJson(state.value);
+};
+
+const isRevisionKey = (key) =>
+  typeof key === 'string' && isJson(key) && !RESERVED_KEYS.includes(key);
+
+const isRevisionOp = (op) => {
+  const isShaped = Array.isArray(op) && (op.length === 1 || op.length === 2);
+  if (!isShaped || !Array.isArray(op[0])) return false;
+  const path = op[0];
+  if (path.length > 64) return false;
+  for (let i = 0; i < path.length; i++) {
+    if (!isRevisionKey(path[i])) return false;
+  }
+  if (op.length === 1) return path.length > 0;
+  return isJson(op[1]);
+};
+
+const isSortedHashes = (list) => isSortedDigests(list, REVISION_MAX_PARENTS);
+
+const isSchemaVersion = (schema) => schema === null || isNatural(schema);
+
+// Depth is one above the deepest parent, so a parent is always shallower
+const hasRevisionShape = (node) =>
+  isSortedHashes(node.parents) &&
+  isSchemaVersion(node.schema) &&
+  isNatural(node.depth) &&
+  (node.depth === 0) === (node.parents.length === 0);
+
+const hasRevisionData = (node) => {
+  if (node.kind === 'snapshot') return isRevisionState(node.data);
+  const isDelta = node.kind === 'delta' && node.parents.length === 1;
+  return isDelta && Array.isArray(node.data) && node.data.every(isRevisionOp);
+};
+
+const isRevisionNode = (node) =>
+  hasExactKeys(node, REVISION_NODE_KEYS) &&
+  hasRevisionShape(node) &&
+  hasRevisionData(node);
+
+const validateNode = async (hash, node, identity) => {
+  if (!isDigest(hash)) throw new TypeError('Invalid revision hash');
+  if (!isRevisionNode(node)) throw new TypeError('Invalid revision node');
+  const expected = await revisionId(identity, node);
+  if (expected !== hash) throw new TypeError('Revision digest mismatch');
+};
+
+const dotsOf = (seen, replica) =>
+  Object.hasOwn(seen, replica) ? seen[replica] : NO_DOTS;
+
+const isInterval = (interval) =>
+  Array.isArray(interval) &&
+  interval.length === 2 &&
+  Number.isSafeInteger(interval[0]) &&
+  Number.isSafeInteger(interval[1]) &&
+  interval[0] >= 1 &&
+  interval[0] <= interval[1];
+
+// Normalized: ascending intervals, neither overlapping nor adjacent
+const isDotEntry = (entry) => {
+  if (!Array.isArray(entry)) return false;
+  const isSized = entry.length >= 1 && entry.length <= CLOCK_INTERVALS;
+  if (!isSized) return false;
+  let previous = -1;
+  for (let i = 0; i < entry.length; i++) {
+    const interval = entry[i];
+    if (!isInterval(interval) || interval[0] <= previous + 1) return false;
+    previous = interval[1];
+  }
+  return true;
+};
+
+const isClockSeen = (seen) => {
+  if (!isPlainObject(seen)) return false;
+  const replicas = Object.keys(seen);
+  const isSized = replicas.length > 0 && replicas.length <= CLOCK_REPLICAS;
+  if (!isSized) return false;
+  for (let i = 0; i < replicas.length; i++) {
+    const replica = replicas[i];
+    if (!isUuid(replica) || !isDotEntry(seen[replica])) return false;
+  }
+  return true;
+};
+
+const clockHas = (seen, dot) => {
+  const entry = dotsOf(seen, dot[0]);
+  const counter = dot[1];
+  for (let i = 0; i < entry.length; i++) {
+    const [start, end] = entry[i];
+    if (counter < start) return false;
+    if (counter <= end) return true;
+  }
+  return false;
+};
+
+const isVersionDot = (dot) =>
+  Array.isArray(dot) &&
+  dot.length === 2 &&
+  isUuid(dot[0]) &&
+  Number.isSafeInteger(dot[1]) &&
+  dot[1] >= 1;
+
+const isVersionClock = (clock) => {
+  if (!hasExactKeys(clock, CLOCK_KEYS) || !isClockSeen(clock.seen)) {
+    return false;
+  }
+  const { dot, seen } = clock;
+  return dot === null || (isVersionDot(dot) && clockHas(seen, dot));
+};
+
+// Every interval of `mine` lies in one of `theirs`: normalized intervals
+// are apart, so a run of counters never spans two of them
+const entrySubset = (mine, theirs) => {
+  let j = 0;
+  for (let i = 0; i < mine.length; i++) {
+    const [start, end] = mine[i];
+    while (j < theirs.length && theirs[j][1] < start) j++;
+    if (j === theirs.length) return false;
+    if (theirs[j][0] > start || theirs[j][1] < end) return false;
+  }
+  return true;
+};
+
+// Every dot of `a` is in `b`
+const clockSubset = (a, b) => {
+  const replicas = Object.keys(a);
+  for (let i = 0; i < replicas.length; i++) {
+    const replica = replicas[i];
+    if (!entrySubset(a[replica], dotsOf(b, replica))) return false;
+  }
+  return true;
+};
+
+// Encodings are normalized, so equal dot sets have equal text
+const sameClock = (a, b) => canonical(a) === canonical(b);
+
+const clockBefore = (a, b) => clockSubset(a, b) && !clockSubset(b, a);
+
+// Sorts the intervals and joins overlapping and adjacent ones
+const dotEntry = (intervals) => {
+  if (intervals.length === 0) return null;
+  const sorted = intervals.toSorted((x, y) => x[0] - y[0]);
+  const entry = [sorted[0].slice()];
+  for (let i = 1; i < sorted.length; i++) {
+    const [start, end] = sorted[i];
+    const last = entry[entry.length - 1];
+    if (start <= last[1] + 1) last[1] = Math.max(last[1], end);
+    else entry.push([start, end]);
+  }
+  return entry;
+};
+
+const singleDot = (dot) => ({ [dot[0]]: [[dot[1], dot[1]]] });
+
+const setEntry = (seen, replica, entry) => {
+  if (entry !== null) seen[replica] = entry;
+};
+
+const joinClocks = (...clocks) => {
+  const intervals = new Map();
+  for (let i = 0; i < clocks.length; i++) {
+    const seen = clocks[i];
+    const replicas = Object.keys(seen);
+    for (let j = 0; j < replicas.length; j++) {
+      const replica = replicas[j];
+      const known = intervals.get(replica) ?? [];
+      intervals.set(replica, known.concat(seen[replica]));
+    }
+  }
+  const result = {};
+  const replicas = Array.from(intervals.keys()).sort();
+  for (let i = 0; i < replicas.length; i++) {
+    const replica = replicas[i];
+    setEntry(result, replica, dotEntry(intervals.get(replica)));
+  }
+  return result;
+};
+
+// The common counters of two normalized entries, by one pass over both
+const meetEntries = (left, right) => {
+  const common = [];
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    const start = Math.max(left[i][0], right[j][0]);
+    const end = Math.min(left[i][1], right[j][1]);
+    if (start <= end) common.push([start, end]);
+    if (left[i][1] < right[j][1]) i++;
+    else j++;
+  }
+  return dotEntry(common);
+};
+
+const meetClocks = (a, b) => {
+  const result = {};
+  const replicas = Object.keys(a).sort();
+  for (let i = 0; i < replicas.length; i++) {
+    const replica = replicas[i];
+    if (!Object.hasOwn(b, replica)) continue;
+    setEntry(result, replica, meetEntries(a[replica], b[replica]));
+  }
+  return result;
+};
+
+const isEmptyClock = (seen) => Object.keys(seen).length === 0;
+
+// The highest counter of the replica in the clock, 0 without dots
+const clockCounter = (seen, replica) => {
+  const entry = dotsOf(seen, replica);
+  return entry.length === 0 ? 0 : entry[entry.length - 1][1];
+};
+
+const checkClockLimit = (seen) => {
+  const replicas = Object.keys(seen);
+  const isWide = replicas.length > CLOCK_REPLICAS;
+  const isLong = (replica) => seen[replica].length > CLOCK_INTERVALS;
+  if (isWide || replicas.some(isLong)) {
+    throw codedError('ELIMIT', 'Version clock exceeds its limit');
+  }
+};
+
+// The next dot of `replica`: after every counter it issued for the record,
+// the ones the clocks show and the `issued` counter kept beside them
+const nextDot = (clocks, replica, issued = 0) => {
+  let counter = issued;
+  for (let i = 0; i < clocks.length; i++) {
+    counter = Math.max(counter, clockCounter(clocks[i], replica));
+  }
+  if (counter >= Number.MAX_SAFE_INTEGER) {
+    throw codedError('ELIMIT', 'Version clock exceeds its limit');
+  }
+  return [replica, counter + 1];
+};
+
+const nextClock = (parents, heads, replica, issued = 0) => {
+  const dot = nextDot(heads, replica, issued);
+  const seen = joinClocks(...parents, singleDot(dot));
+  checkClockLimit(seen);
+  return { dot, seen };
+};
+
+const versionDigest = (state) => digest(VERSION_STATE_DOMAIN, state);
+
+const versionId = (identity, schema, clock, state) => {
+  const { id, entity, scope } = identity;
+  return digest(VERSION_DOMAIN, [id, entity, scope, schema, clock, state]);
+};
+
+const isVersionNode = (node) =>
+  hasExactKeys(node, VERSION_NODE_KEYS) &&
+  hasRevisionShape(node) &&
+  hasRevisionData(node) &&
+  isVersionClock(node.clock) &&
+  isDigest(node.digest);
+
+// A delta version's state is checked when it is rebuilt
+const validateVersion = async (hash, node, identity) => {
+  if (!isDigest(hash)) throw new TypeError('Invalid revision hash');
+  if (!isVersionNode(node)) throw new TypeError('Invalid version node');
+  if (node.kind === 'snapshot') {
+    const state = await versionDigest(node.data);
+    if (state !== node.digest) throw new TypeError('Version state mismatch');
+  }
+  const { schema, clock } = node;
+  const expected = await versionId(identity, schema, clock, node.digest);
+  if (expected !== hash) throw new TypeError('Version digest mismatch');
+};
+
+// Versions whose clock no other version's clock strictly includes
+const maximalVersions = (versions) =>
+  versions.filter(
+    (version) =>
+      !versions.some((other) => clockBefore(version.seen, other.seen)),
+  );
+
+const revisionProperty = (object, key) => {
+  const isPresent = Object.hasOwn(object, key) && object[key] !== undefined;
+  return isPresent ? object[key] : REVISION_ABSENT;
+};
+
+const sameRevisionValue = (a, b) => sameJson(a, b, REVISION_ABSENT);
+
+const revisionKeys = (objects) => {
+  const keys = new Set();
+  for (let i = 0; i < objects.length; i++) {
+    const names = Object.keys(objects[i]);
+    for (let j = 0; j < names.length; j++) keys.add(names[j]);
+  }
+  return Array.from(keys).sort();
+};
+
+const pushRevisionDiff = (before, after, path, ops) => {
+  if (before === after) return;
+  const isNested = isPlainObject(before) && isPlainObject(after);
+  if (!isNested) {
+    if (sameRevisionValue(before, after)) return;
+    ops.push(after === REVISION_ABSENT ? [path] : [path, after]);
+    return;
+  }
+  const keys = revisionKeys([before, after]);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const left = revisionProperty(before, key);
+    const right = revisionProperty(after, key);
+    pushRevisionDiff(left, right, path.concat(key), ops);
+  }
+};
+
+// Ops in key order: `[path]` deletes a field, `[path, value]` sets it;
+// arrays and scalars are replaced as a whole
+const jsonDelta = (base, target) => {
+  const ops = [];
+  pushRevisionDiff(base, target, [], ops);
+  return ops;
+};
+
+const omitRevisionKey = (object, key) => {
+  const result = {};
+  const keys = Object.keys(object);
+  for (let i = 0; i < keys.length; i++) {
+    const name = keys[i];
+    if (name !== key) result[name] = object[name];
+  }
+  return result;
+};
+
+// Copy on write along the path: objects in `owned` were created here and
+// may be changed in place, everything else is shared with the inputs
+const patchRevision = (node, op, index, owned) => {
+  if (!isPlainObject(node)) throw new TypeError('Invalid revision delta path');
+  const path = op[0];
+  const key = path[index];
+  const isLast = index === path.length - 1;
+  if (isLast && op.length === 1) {
+    if (!Object.hasOwn(node, key)) return node;
+    const result = omitRevisionKey(node, key);
+    owned.add(result);
+    return result;
+  }
+  if (!isLast && !Object.hasOwn(node, key)) {
+    throw new TypeError('Invalid revision delta path');
+  }
+  const result = owned.has(node) ? node : { ...node };
+  owned.add(result);
+  result[key] = isLast ? op[1] : patchRevision(node[key], op, index + 1, owned);
+  return result;
+};
+
+const applyDelta = (base, ops) => {
+  const owned = new Set();
+  let result = base;
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    const isRoot = op[0].length === 0;
+    result = isRoot ? op[1] : patchRevision(result, op, 0, owned);
+  }
+  return result;
+};
+
+// Nodes are content-addressed and immutable: an operation shares its reads
+// through a small cache, and `remember` adds the nodes it writes
+const memoLoad = (load) => {
+  const loaded = new Map();
+  const remember = (hash, node) => {
+    loaded.delete(hash);
+    trimOldest(loaded, REVISION_CACHE - 1);
+    loaded.set(hash, node);
+    return node;
+  };
+  const read = (hash) => remember(hash, loaded.get(hash) ?? load(hash));
+  read.remember = remember;
+  return read;
+};
+
+const compareDepth = (a, b) =>
+  a.depth - b.depth || (a.hash < b.hash ? -1 : Number(a.hash > b.hash));
+
+const invalidOrder = () => codedError('EPROTOCOL', 'Invalid revision order');
+
+// The compacted parent of a keyframe, which walks do not follow
+const cutOf = (node, cuts) =>
+  isKeyframe(node) && cuts.has(node.parents[0]) ? node.parents[0] : null;
+
+// Visits a revision graph in descending (depth, hash) order. Parents are
+// shallower than children, so each node comes once, after every child the
+// walk reaches, and only the queue stays in memory. Flags record where an
+// entry was reached from and combine where paths meet
+class RevisionWalk {
+  constructor(read, cuts = new Set()) {
+    this.read = read;
+    this.cuts = cuts;
+    this.queue = [];
+    this.queued = new Map();
+    this.counts = new Map();
+  }
+
+  get size() {
+    return this.queue.length;
+  }
+
+  get top() {
+    return this.queue[this.queue.length - 1];
+  }
+
+  // Queued entries reached with exactly these flags
+  count(flags) {
+    return this.counts.get(flags) ?? 0;
+  }
+
+  #tally(flags, delta) {
+    this.counts.set(flags, this.count(flags) + delta);
+  }
+
+  #insert(entry) {
+    const { queue } = this;
+    if (queue.length === REVISION_FRONTIER) {
+      throw codedError('ELIMIT', 'Revision frontier exceeds its limit');
+    }
+    const at = partitionPoint(queue, (item) => compareDepth(item, entry) < 0);
+    queue.splice(at, 0, entry);
+    this.queued.set(entry.hash, entry);
+    this.#tally(entry.flags, 1);
+  }
+
+  // Resolves the queued entry, or null for a node that is not stored
+  async push(hash, flags = 1) {
+    const queued = this.queued.get(hash);
+    if (queued) {
+      this.#tally(queued.flags, -1);
+      queued.flags |= flags;
+      this.#tally(queued.flags, 1);
+      return queued;
+    }
+    const node = await this.read(hash);
+    if (!node) return null;
+    const entry = { depth: node.depth, hash, flags };
+    this.#insert(entry);
+    return entry;
+  }
+
+  // Queues hashes with these flags, returns those that are not stored
+  async pushAll(hashes, flags = 1) {
+    const missing = [];
+    for (const hash of hashes) {
+      const entry = await this.push(hash, flags);
+      if (entry === null) missing.push(hash);
+    }
+    return missing;
+  }
+
+  pop() {
+    const entry = this.queue.pop();
+    this.queued.delete(entry.hash);
+    this.#tally(entry.flags, -1);
+    return entry;
+  }
+
+  // Takes the next node and queues its parents, by default with its flags,
+  // except a keyframe's cut; `missing` lists the parents that are not stored
+  async next(flags = this.top.flags) {
+    const entry = this.pop();
+    const node = await this.read(entry.hash);
+    if (!node) throw historyChanged();
+    if (node.depth !== entry.depth) throw invalidOrder();
+    const cut = cutOf(node, this.cuts);
+    const missing = [];
+    let deepest = -1;
+    for (const parent of node.parents) {
+      if (parent === cut) {
+        const base = await this.read(parent);
+        if (base && entry.depth !== base.depth + 1) throw invalidOrder();
+        continue;
+      }
+      const queued = await this.push(parent, flags);
+      if (!queued) {
+        missing.push(parent);
+        continue;
+      }
+      deepest = Math.max(deepest, queued.depth);
+      if (node.clock) await this.#checkVersionEdge(node, parent);
+    }
+    // A compacted keyframe keeps its original depth even without its parent.
+    if (
+      deepest >= entry.depth ||
+      (cut === null && missing.length === 0 && entry.depth !== deepest + 1)
+    ) {
+      throw invalidOrder();
+    }
+    return { ...entry, node, missing };
+  }
+
+  // A version's local parent is causally before it
+  async #checkVersionEdge(node, hash) {
+    const parent = await this.read(hash);
+    const seen = parent?.clock?.seen;
+    if (!seen || !clockBefore(seen, node.clock.seen)) {
+      throw codedError('ECORRUPT', 'Version clock does not follow its parent');
+    }
+  }
+
+  save() {
+    return this.queue.map(({ depth, hash, flags }) => [depth, hash, flags]);
+  }
+
+  restore(saved) {
+    this.queue = [];
+    this.queued.clear();
+    this.counts.clear();
+    for (const [depth, hash, flags] of saved) {
+      this.#insert({ depth, hash, flags });
+    }
+  }
+}
+
+// Yields the next `count` steps last first. Each halving adds a pass over
+// half the steps and keeps one saved frontier until both halves finish.
+async function* replayWalk(walk, step, count) {
+  if (count <= REVISION_BLOCK) {
+    const steps = [];
+    for (let i = 0; i < count; i++) steps.push(await step());
+    yield* steps.reverse();
+    return;
+  }
+  const start = walk.save();
+  const half = Math.floor(count / 2);
+  for (let i = 0; i < half; i++) await step();
+  yield* replayWalk(walk, step, count - half);
+  walk.restore(start);
+  yield* replayWalk(walk, step, half);
+}
+
+// Runs a walk until `step` returns null, then yields parents before children.
+// Within one block each step runs once. Beyond that, replay takes
+// O(n log(1 + n/B)) steps and holds O(B + F log(1 + n/B)) entries for
+// n steps, block size B, and maximum frontier F.
+async function* reverseWalk(walk, step) {
+  const start = walk.save();
+  const steps = [];
+  let count = 0;
+  for (let result = await step(); result !== null; result = await step()) {
+    if (count++ < REVISION_BLOCK) steps.push(result);
+  }
+  if (count <= REVISION_BLOCK) {
+    yield* steps.reverse();
+    return;
+  }
+  steps.length = 0;
+  walk.restore(start);
+  yield* replayWalk(walk, step, count);
+}
+
+const loadRevision = async (load, hash) => {
+  const node = await load(hash);
+  return node ?? null;
+};
+
+// Walks delta parents down to a snapshot, at most maxDepth deltas
+const readRevisionChain = async (head, load, limits) => {
+  let bytes = 0;
+  const deltas = [];
+  let node = head;
+  while (node !== null && node.kind === 'delta') {
+    bytes += revisionBytes(node.data);
+    if (deltas.length >= limits.maxDepth || bytes > limits.maxDeltaBytes) {
+      return { anchor: null, deltas };
+    }
+    deltas.push(node.data);
+    node = await loadRevision(load, node.parents[0]);
+  }
+  return { anchor: node, deltas, bytes };
+};
+
+const replayRevisionChain = (chain) => {
+  let state = chain.anchor.data;
+  for (let i = chain.deltas.length - 1; i >= 0; i--) {
+    state = applyDelta(state, chain.deltas[i]);
+  }
+  return state;
+};
+
+// Adaptive keyframe: a delta only while the chain stays shallow, small
+// and cheaper to replay than a fresh snapshot
+const keyframeRevision = async (snapshot, parent, load, limits) => {
+  const chain = await readRevisionChain(parent, load, limits);
+  const depth = chain.deltas.length;
+  if (chain.anchor === null || depth + 1 > limits.maxDepth) return snapshot;
+  const base = replayRevisionChain(chain);
+  const ops = jsonDelta(base, snapshot.data);
+  const changeBytes = revisionBytes(ops);
+  const snapshotBytes = revisionBytes(snapshot.data);
+  const totalBytes = chain.bytes + changeBytes;
+  const isInBudget = totalBytes <= limits.maxDeltaBytes;
+  const isSmaller = changeBytes < snapshotBytes;
+  const isCheaper = totalBytes <= snapshotBytes * limits.snapshotFactor;
+  if (!isInBudget || !isSmaller || !isCheaper) return snapshot;
+  return { ...snapshot, kind: 'delta', data: ops };
+};
+
+const sortRevisionParents = (parents) => {
+  if (!Array.isArray(parents)) throw new TypeError('Invalid revision parents');
+  const sorted = Array.from(new Set(parents)).sort();
+  if (!isSortedHashes(sorted)) throw new TypeError('Invalid revision parents');
+  return sorted;
+};
+
+const loadRevisionParents = async (parents, load) => {
+  const nodes = [];
+  for (let i = 0; i < parents.length; i++) {
+    const node = await loadRevision(load, parents[i]);
+    if (node === null) {
+      throw codedError('ENOTFOUND', `Unknown revision parent ${parents[i]}`);
+    }
+    nodes.push(node);
+  }
+  return nodes;
+};
+
+const checkVersionParents = (nodes, clock) => {
+  for (let i = 0; i < nodes.length; i++) {
+    const seen = nodes[i].clock?.seen;
+    if (!seen || !clockBefore(seen, clock.seen)) {
+      throw new TypeError('Version clock must follow its parents');
+    }
+  }
+};
+
+// With a clock, the node is a version: its id hashes the clock and the
+// state digest instead of the node
+const createRevision = async (
+  identity,
+  state,
+  parents,
+  schema,
+  load,
+  config,
+  clock = null,
+) => {
+  if (!isRevisionState(state)) {
+    throw new TypeError('Invalid versioned record state');
+  }
+  if (!isSchemaVersion(schema)) throw new TypeError('Invalid schema version');
+  if (clock !== null && !isVersionClock(clock)) {
+    throw new TypeError('Invalid version clock');
+  }
+  const limits = revisionLimits(config);
+  const sorted = sortRevisionParents(parents);
+  const nodes = await loadRevisionParents(sorted, load);
+  if (clock !== null) checkVersionParents(nodes, clock);
+  let depth = 0;
+  for (const { depth: below } of nodes) depth = Math.max(depth, below + 1);
+  const snapshot = {
+    parents: sorted,
+    kind: 'snapshot',
+    schema,
+    depth,
+    data: state,
+  };
+  if (clock !== null) {
+    snapshot.clock = clock;
+    snapshot.digest = await versionDigest(state);
+  }
+  const isLinear = sorted.length === 1;
+  const node = isLinear
+    ? await keyframeRevision(snapshot, nodes[0], load, limits)
+    : snapshot;
+  const hash =
+    clock === null
+      ? await revisionId(identity, node)
+      : await versionId(identity, schema, clock, snapshot.digest);
+  return { hash, node };
+};
+
+// Rebuilds a revision from its nearest ancestor with a known state, as for
+// a page of nodes sent parents first. The result carries its delta depth
+// and bytes, so it can serve as a known base in turn under the same limits
+const rebuildRevision = async (hash, load, known, config) => {
+  const limits = revisionLimits(config);
+  const deltas = [];
+  let bytes = 0;
+  let current = hash;
+  let target = null;
+  let base = known.get(current);
+  while (!base) {
+    const node = await loadRevision(load, current);
+    if (node === null) return null;
+    target ??= node;
+    if (node.kind !== 'delta') {
+      base = { state: node.data, depth: 0, bytes: 0 };
+      break;
+    }
+    bytes += revisionBytes(node.data);
+    if (deltas.length >= limits.maxDepth || bytes > limits.maxDeltaBytes) {
+      throw new RangeError('Revision replay limit exceeded');
+    }
+    deltas.push(node.data);
+    current = node.parents[0];
+    base = known.get(current);
+  }
+  const depth = base.depth + deltas.length;
+  const total = base.bytes + bytes;
+  if (depth > limits.maxDepth || total > limits.maxDeltaBytes) {
+    throw new RangeError('Revision replay limit exceeded');
+  }
+  let state = base.state;
+  for (let i = deltas.length - 1; i >= 0; i--) {
+    state = applyDelta(state, deltas[i]);
+  }
+  if (!isRevisionState(state)) {
+    throw new TypeError('Invalid versioned record state');
+  }
+  if (target?.digest !== undefined && target.kind === 'delta') {
+    const expected = await versionDigest(state);
+    if (expected !== target.digest) {
+      throw codedError('ECORRUPT', 'Version state digest mismatch');
+    }
+  }
+  return { state, depth, bytes: total };
+};
+
+const NO_STATES = new Map();
+
+const reconstruct = async (hash, load, config) => {
+  const rebuilt = await rebuildRevision(hash, load, NO_STATES, config);
+  return rebuilt === null ? null : rebuilt.state;
+};
+
+// Rebuilds revisions parent first, keeping the latest states as bases
+const replayStates = (read) => {
+  const states = new Map();
+  return async (hash) => {
+    const rebuilt = await rebuildRevision(hash, read, states);
+    if (!rebuilt) throw historyChanged();
+    if (!states.has(hash)) {
+      trimOldest(states, REVISION_DEFAULTS.maxDepth - 1);
+      states.set(hash, rebuilt);
+    }
+    return rebuilt;
+  };
+};
+
+const nextHeads = (heads, hash, node) => {
+  const result = [hash];
+  for (let i = 0; i < heads.length; i++) {
+    const head = heads[i];
+    const isReplaced = head === hash || node.parents.includes(head);
+    if (!isReplaced) result.push(head);
+  }
+  return result.sort();
+};
+
+// history: a walk from the record heads, children first, with the parents
+// it could not read. A node is readable when its dependencies are, and the
+// heads are the readable nodes that no readable node replaces
+const describeGraph = ({ order, missing, cuts }) => {
+  const complete = new Set();
+  const covered = new Set();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const node = order[i];
+    const cut = cutOf(node, cuts);
+    const isReadable = node.parents.every(
+      (parent) => parent === cut || complete.has(parent),
+    );
+    if (!isReadable) continue;
+    complete.add(node.hash);
+    for (const parent of node.parents) covered.add(parent);
+  }
+  const ids = order.map(({ hash }) => hash).reverse();
+  const isHead = (id) => complete.has(id) && !covered.has(id);
+  return {
+    heads: ids.filter(isHead).sort(),
+    order: ids,
+    missing: Array.from(missing).sort(),
+    incomplete: complete.size !== ids.length,
+  };
+};
+
+// Paint-down search in depth order: a node reached from both heads and from
+// no common descendant is a lowest common ancestor, and what lies below it
+// is stale. The walk ends once only stale nodes are left, so it does not
+// scan history below the lowest common ancestors
+const findMergeBase = async (left, right, load) => {
+  const { maxSearch } = REVISION_DEFAULTS;
+  const walk = new RevisionWalk(load);
+  await walk.push(left, REVISION_LEFT);
+  await walk.push(right, REVISION_RIGHT);
+  const lost = new Map();
+  const isLive = () =>
+    Array.from(lost.values()).some((mark) => mark !== REVISION_STALE);
+  const isSettled = () => walk.size === walk.count(REVISION_STALE) && !isLive();
+  const commons = [];
+  for (let visited = 0; walk.size > 0 && !isSettled(); visited++) {
+    if (visited === maxSearch) return { base: null, reason: 'limit' };
+    const isCommon = walk.top.flags === REVISION_BOTH;
+    const mark = isCommon ? REVISION_STALE : walk.top.flags;
+    const { hash, missing } = await walk.next(mark);
+    if (isCommon) commons.push(hash);
+    for (const parent of missing) lost.set(parent, lost.get(parent) | mark);
+  }
+  if (isLive()) return { base: null, reason: 'missing' };
+  if (commons.length === 0) return { base: null, reason: 'unrelated' };
+  if (commons.length > 1) return { base: null, reason: 'ambiguous' };
+  return { base: commons[0], reason: '' };
+};
+
+// Three-way merge: a side equal to the base yields to the other side;
+// objects merge per field, anything else changed on both sides is a
+// conflicting path, where `pick` chooses among the three values
+const mergeRevisionValue = (
+  base,
+  left,
+  right,
+  path,
+  conflicts,
+  pick = (_base, ours) => ours,
+) => {
+  if (sameRevisionValue(left, right)) return left;
+  if (sameRevisionValue(left, base)) return right;
+  if (sameRevisionValue(right, base)) return left;
+  const isBaseMergeable = base === REVISION_ABSENT || isPlainObject(base);
+  const isMergeable = isPlainObject(left) && isPlainObject(right);
+  if (!isBaseMergeable || !isMergeable) {
+    conflicts.push(path);
+    return pick(base, left, right);
+  }
+  const common = base === REVISION_ABSENT ? {} : base;
+  const keys = revisionKeys([common, left, right]);
+  const result = {};
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const before = revisionProperty(common, key);
+    const ours = revisionProperty(left, key);
+    const theirs = revisionProperty(right, key);
+    const place = path.concat(key);
+    const value = mergeRevisionValue(
+      before,
+      ours,
+      theirs,
+      place,
+      conflicts,
+      pick,
+    );
+    if (value !== REVISION_ABSENT) result[key] = value;
+  }
+  return result;
+};
+
+const mergedSchema = (left, right) => {
+  if (left === right || right === null) return left;
+  if (left === null) return right;
+  return Math.max(left, right);
+};
+
+const noMerge = (reason) => ({ conflicts: [[]], reason });
+
+const mergeRevisions = async (identity, left, right, load) => {
+  const leftNode = await loadRevision(load, left);
+  const rightNode = await loadRevision(load, right);
+  if (leftNode === null || rightNode === null) return noMerge('missing');
+  if (left === right) return { hash: left, node: leftNode };
+  const { base, reason } = await findMergeBase(left, right, load);
+  if (base === null) return noMerge(reason);
+  if (base === left) return { hash: right, node: rightNode };
+  if (base === right) return { hash: left, node: leftNode };
+  const ancestor = await reconstruct(base, load);
+  const ours = await reconstruct(left, load);
+  const theirs = await reconstruct(right, load);
+  const isMissing = ancestor === null || ours === null || theirs === null;
+  if (isMissing) return noMerge('missing');
+  const conflicts = [];
+  const state = mergeRevisionValue(ancestor, ours, theirs, [], conflicts);
+  if (conflicts.length > 0) return { conflicts, reason: 'conflict' };
+  if (!isRevisionState(state)) return noMerge('conflict');
+  const schema = mergedSchema(leftNode.schema, rightNode.schema);
+  const parents = [left, right];
+  return createRevision(identity, state, parents, schema, load);
+};
+
+const isVersionBase = (hash, node, pair, meet) => {
+  const { dot } = node.clock;
+  const isPair = hash === pair[0] || hash === pair[1];
+  return !isPair && dot !== null && clockHas(meet, dot);
+};
+
+// The maximal stored dotted versions whose dot both heads witnessed, found
+// by a walk from the heads that does not descend below a found version.
+// Valid only when their clocks join to the meet and their states agree
+const findVersionBase = async (pair, meet, load, maxSearch) => {
+  const walk = new RevisionWalk(load);
+  await walk.pushAll(pair);
+  const found = [];
+  let joined = {};
+  for (let visited = 0; walk.size > 0; visited++) {
+    if (clockSubset(meet, joined)) break;
+    if (visited === maxSearch) return { base: null, reason: 'limit' };
+    const { hash } = walk.top;
+    const node = await load(hash);
+    if (!node) throw historyChanged();
+    if (!isVersionBase(hash, node, pair, meet)) {
+      await walk.next();
+      continue;
+    }
+    walk.pop();
+    const { seen } = node.clock;
+    found.push({ hash, seen, digest: node.digest, schema: node.schema });
+    joined = joinClocks(joined, seen);
+  }
+  if (!sameClock(joined, meet)) return { base: null, reason: 'missing' };
+  const bases = maximalVersions(found);
+  const first = bases[0];
+  const isAgreed = bases.every(
+    (base) => base.digest === first.digest && base.schema === first.schema,
+  );
+  if (!isAgreed) return { base: null, reason: 'ambiguous' };
+  return { base: first.hash, reason: '' };
+};
+
+// The witnessed base of two versions under the base rule (N4 3.7), for a
+// conflict view or a resolution: `{ base, reason }`. A causal successor
+// has no base of its own: the pair is not a conflict
+const versionMergeBase = async (left, right, load) => {
+  const leftNode = await loadRevision(load, left);
+  const rightNode = await loadRevision(load, right);
+  if (leftNode === null || rightNode === null) {
+    return { base: null, reason: 'missing' };
+  }
+  const meet = meetClocks(leftNode.clock.seen, rightNode.clock.seen);
+  if (isEmptyClock(meet)) return { base: null, reason: 'unrelated' };
+  const { maxSearch } = REVISION_DEFAULTS;
+  return findVersionBase([left, right], meet, load, maxSearch);
+};
+
+const rebuiltStates = async (hashes, load, limits) => {
+  const states = [];
+  for (let i = 0; i < hashes.length; i++) {
+    states.push(await reconstruct(hashes[i], load, limits));
+  }
+  return states;
+};
+
+// Merges two versions of a versioned snapshot record (N4 3.7). A causal
+// successor wins; equal states reconcile into a version without a dot;
+// otherwise a three-way merge over a witnessed, complete base authors a
+// version with `dot`, a counter this replica has not issued for the record
+const mergeVersions = async (identity, left, right, load, dot, config) => {
+  const limits = revisionLimits(config);
+  const leftNode = await loadRevision(load, left);
+  const rightNode = await loadRevision(load, right);
+  if (leftNode === null || rightNode === null) return noMerge('missing');
+  if (left === right) return { hash: left, node: leftNode };
+  const leftSeen = leftNode.clock.seen;
+  const rightSeen = rightNode.clock.seen;
+  if (clockBefore(leftSeen, rightSeen)) return { hash: right, node: rightNode };
+  if (clockBefore(rightSeen, leftSeen)) return { hash: left, node: leftNode };
+  // Equal clocks with different ids: honest clocks never make them
+  if (sameClock(leftSeen, rightSeen)) return noMerge('ambiguous');
+  const seen = joinClocks(leftSeen, rightSeen);
+  const parents = [left, right];
+  const schema = mergedSchema(leftNode.schema, rightNode.schema);
+  const isSameState =
+    leftNode.digest === rightNode.digest &&
+    leftNode.schema === rightNode.schema;
+  if (isSameState) {
+    const state = await reconstruct(left, load, limits);
+    if (state === null) return noMerge('missing');
+    const clock = { dot: null, seen };
+    return createRevision(
+      identity,
+      state,
+      parents,
+      schema,
+      load,
+      limits,
+      clock,
+    );
+  }
+  const meet = meetClocks(leftSeen, rightSeen);
+  if (isEmptyClock(meet)) return noMerge('unrelated');
+  const search = await findVersionBase(parents, meet, load, limits.maxSearch);
+  if (search.base === null) return noMerge(search.reason);
+  const hashes = [search.base, left, right];
+  const states = await rebuiltStates(hashes, load, limits);
+  if (states.includes(null)) return noMerge('missing');
+  const conflicts = [];
+  const state = mergeRevisionValue(
+    states[0],
+    states[1],
+    states[2],
+    [],
+    conflicts,
+  );
+  if (conflicts.length > 0) return { conflicts, reason: 'conflict' };
+  if (!isRevisionState(state)) return noMerge('conflict');
+  const merged = joinClocks(seen, singleDot(dot));
+  checkClockLimit(merged);
+  const clock = { dot, seen: merged };
+  return createRevision(identity, state, parents, schema, load, limits, clock);
+};
+
+const checkKnownRevisions = (nodes, hashes) => {
+  for (let i = 0; i < hashes.length; i++) {
+    if (!nodes.has(hashes[i])) {
+      throw codedError('ENOTFOUND', `Unknown revision ${hashes[i]}`);
+    }
+  }
+};
+
+// The same paint-down as findMergeBase, over a history walked children first
+const lowestCommon = (order, left, right) => {
+  const marks = new Map([
+    [left, REVISION_LEFT],
+    [right, REVISION_RIGHT],
+  ]);
+  const bases = [];
+  for (const { hash, parents } of order) {
+    const mark = marks.get(hash);
+    if (!mark) continue;
+    if (mark === REVISION_BOTH) bases.push(hash);
+    const next = mark === REVISION_BOTH ? REVISION_STALE : mark;
+    for (const parent of parents) marks.set(parent, marks.get(parent) | next);
+  }
+  return bases;
+};
+
+// The versions findVersionBase can reach without passing a base, over a
+// history walked children first; a superset of the base set is kept
+const versionBases = (order, left, right) => {
+  const nodes = new Map(order.map((node) => [node.hash, node]));
+  const meet = meetClocks(
+    nodes.get(left).clock.seen,
+    nodes.get(right).clock.seen,
+  );
+  const pair = [left, right];
+  const reached = new Set(pair);
+  const bases = [];
+  for (const node of order) {
+    const { hash } = node;
+    if (!reached.has(hash)) continue;
+    if (isVersionBase(hash, node, pair, meet)) {
+      bases.push(hash);
+      continue;
+    }
+    for (const parent of node.parents) reached.add(parent);
+  }
+  return bases;
+};
+
+// Competing heads keep their merge bases so they stay mergeable
+const mergeBases = (order, heads) => {
+  const isVersioned = Boolean(order[0]?.clock);
+  const basesOf = isVersioned ? versionBases : lowestCommon;
+  let bases = [];
+  for (let i = 0; i < heads.length; i++) {
+    for (let j = i + 1; j < heads.length; j++) {
+      bases = bases.concat(basesOf(order, heads[i], heads[j]));
+    }
+  }
+  return bases;
+};
+
+// history: as for describeGraph, children first
+// Nodes `beyond` the cuts are leftovers no head reaches: never a revision
+// to retain, and kept only as merge bases or their descendants
+const compactPlan = ({ order, missing, cuts }, heads, retain = []) => {
+  const nodes = new Map(order.map((node) => [node.hash, node]));
+  const reached = new Map(
+    order.filter(({ beyond }) => !beyond).map((node) => [node.hash, node]),
+  );
+  checkKnownRevisions(reached, heads);
+  checkKnownRevisions(reached, retain);
+  // Deltas and merges cannot be planned around a dependency that is absent
+  if (missing.size > 0) return { remove: [], boundaries: [...cuts].sort() };
+  const keep = new Set(retain.concat(mergeBases(order, heads)));
+  for (let i = order.length - 1; i >= 0; i--) {
+    const { hash, parents } = order[i];
+    if (parents.some((parent) => keep.has(parent))) keep.add(hash);
+  }
+  for (const head of heads) keep.add(head);
+  for (const node of order) {
+    if (!keep.has(node.hash) || isKeyframe(node)) continue;
+    for (const parent of node.parents) {
+      if (nodes.has(parent)) keep.add(parent);
+    }
+  }
+  const remove = order.map(({ hash }) => hash).filter((id) => !keep.has(id));
+  const boundaries = new Set(cuts);
+  for (const id of keep) {
+    for (const parent of nodes.get(id).parents) {
+      if (!keep.has(parent)) boundaries.add(parent);
+    }
+  }
+  return { remove, boundaries: Array.from(boundaries).sort() };
+};
+
+// retention.js
+
+// Editing history kept by a versioned collection (D11.1). `full` keeps every
+// revision; `compact` keeps each head's chain to its keyframe; `bounded`
+// keeps what is within `bounds`; `state` keeps only the heads
+const RETENTION_POLICIES = ['full', 'compact', 'bounded', 'state'];
+const BOUNDS_KEYS = ['count', 'age'];
+
+const isBound = (value) =>
+  value === undefined || (Number.isSafeInteger(value) && value > 0);
+
+// `count` revision levels and `age` in ms: positive, at least one present
+const isRetentionBounds = (bounds) => {
+  if (bounds === null || typeof bounds !== 'object') return false;
+  if (Array.isArray(bounds)) return false;
+  const keys = Object.keys(bounds);
+  if (keys.length === 0 || !keys.every((key) => BOUNDS_KEYS.includes(key))) {
+    return false;
+  }
+  return isBound(bounds.count) && isBound(bounds.age);
+};
+
+// Nodes within every configured bound: `count` levels below the deepest
+// head, and stored within `age` of `now`. An unknown store time is kept
+const boundedKeep = (order, heads, bounds, now) => {
+  const { count, age } = bounds;
+  const headSet = new Set(heads);
+  let top = 0;
+  for (const node of order) {
+    if (headSet.has(node.hash)) top = Math.max(top, node.depth);
+  }
+  const keep = [];
+  for (const node of order) {
+    if (node.beyond) continue;
+    const isRecent = count === undefined || node.depth > top - count;
+    const isYoung =
+      age === undefined || node.time === null || node.time >= now - age;
+    if (isRecent && isYoung) keep.push(node.hash);
+  }
+  return keep;
+};
+
+// The compaction of one record's history under its policy (D11.1), or null
+// when the policy keeps everything. `compactPlan` adds the heads, the merge
+// bases of competing heads, descendants of kept nodes and the delta chains
+// kept nodes need, so `keep` only ever adds
+const retentionPlan = (history, heads, options) => {
+  const { policy, bounds = null, keep = [], now = Date.now() } = options;
+  if (policy === 'full') return null;
+  const policyKeep =
+    policy === 'bounded' ? boundedKeep(history.order, heads, bounds, now) : [];
+  return compactPlan(history, heads, keep.concat(policyKeep));
+};
+
+// Records under `state` are written as snapshots only, so their heads stand
+// alone. It configures node creation, never replay: stored deltas written
+// under another policy or by another replica replay with default limits
+const revisionConfig = (entity) =>
+  entity.retention === 'state' ? { maxDepth: 0 } : undefined;
+
+// journal.js
+
+const JOURNAL_FOLDER = 'journal';
+const JOURNAL_DOMAIN = 'gs:journal:1';
+const SEGMENT_ENTRIES = 64;
+const JOURNAL_READ_BATCH = 16;
+const PAGE_BYTES = 1024 * 1024;
+const JOURNAL_DEFAULTS = {
+  journalEntries: 2048,
+  journalAgeMs: 7 * 86400000,
+  journalBytes: 16 * 1024 * 1024,
+};
+
+const segmentOf = (seq) => Math.floor((seq - 1) / SEGMENT_ENTRIES);
+
+const segmentName = (segment) => `changes-${segment}.json`;
+
+// The first entry establishes the segment. The last seals it in place.
+// Intermediate writes reuse one file per position across segments. Only
+// an entry matching the current epoch and exact sequence can fill a slot.
+const tailName = (seq) => `changes-tail-${(seq - 1) % SEGMENT_ENTRIES}.json`;
+
+const segmentNumber = (name) => {
+  const match = /^changes-(0|[1-9]\d*)\.json$/.exec(name);
+  const segment = match ? Number(match[1]) : -1;
+  return Number.isSafeInteger(segment) ? segment : -1;
+};
+
+// A segment keeps each entry's canonical and JSON text, so an append
+// serializes only its own entry
+const entryText = (entry, json) => ({
+  canonical: canonicalItem(entry, 2),
+  json: json ?? JSON.stringify(entry),
+});
+
+const segmentChecksum = (epoch, segment, texts) => {
+  const head = canonical([epoch, segment]).slice(0, -1);
+  const entries = texts.map((text) => text.canonical).join(',');
+  return digestText(JOURNAL_DOMAIN, `${head},[${entries}]]`);
+};
+
+// Same bytes as JSON.stringify({ epoch, entries, checksum })
+const segmentFile = (epoch, texts, checksum) => {
+  const entries = texts.map((text) => text.json).join(',');
+  const head = `{"epoch":${JSON.stringify(epoch)},"entries":[`;
+  return `${head}${entries}],"checksum":${JSON.stringify(checksum)}}`;
+};
+
+const checkJournalOptions = (options) => {
+  const { journalEntries, journalAgeMs, journalBytes } = options;
+  const isCount = Number.isSafeInteger(journalEntries) && journalEntries > 0;
+  const isValid =
+    isCount &&
+    Number.isSafeInteger(journalAgeMs) &&
+    journalAgeMs > 0 &&
+    Number.isSafeInteger(journalBytes) &&
+    journalBytes > 0;
+  if (!isValid) throw new RangeError('Invalid journal configuration');
+};
+
+const isJournalEntry = (entry) =>
+  isPlainObject(entry) &&
+  Number.isSafeInteger(entry.seq) &&
+  entry.seq > 0 &&
+  isNatural(entry.time) &&
+  isRecordId(entry.id) &&
+  typeof entry.entity === 'string' &&
+  typeof entry.scope === 'string' &&
+  typeof entry.strategy === 'string' &&
+  typeof entry.kind === 'string' &&
+  typeof entry.deleted === 'boolean' &&
+  typeof entry.local === 'boolean';
+
+class Journal {
+  #files = null;
+  #limit = 0;
+  #ageMs = 0;
+  #maxBytes = 0;
+  #items = new Map();
+  #lastSegment = [];
+  #size = 0;
+  #loading = null;
+  epoch = '';
+  sequence = 0;
+
+  constructor(files, options = {}) {
+    const settings = { ...JOURNAL_DEFAULTS, ...options };
+    checkJournalOptions(settings);
+    this.#files = files;
+    this.#limit = settings.journalEntries;
+    this.#ageMs = settings.journalAgeMs;
+    this.#maxBytes = settings.journalBytes;
+  }
+
+  // Storage loads at open and after a reload; readers wait for either
+  load(expected) {
+    this.#loading ??= this.#load(expected);
+    return this.#loading;
+  }
+
+  reload(expected) {
+    this.#loading = null;
+    this.#clear();
+    return this.load(expected);
+  }
+
+  // First retained sequence, or the next one when nothing is retained
+  get #earliest() {
+    const first = this.#items.keys().next();
+    return first.done ? this.sequence + 1 : first.value;
+  }
+
+  // Entries kept: a reader behind by more of them has to start again
+  get retained() {
+    return this.sequence - this.#earliest + 1;
+  }
+
+  #clear() {
+    this.#items.clear();
+    this.#lastSegment = [];
+    this.#size = 0;
+  }
+
+  async #readPart(segment, seq = 0) {
+    const name = seq ? tailName(seq) : segmentName(segment);
+    const part = await readJsonState(this.#files, JOURNAL_FOLDER, name);
+    if (part?.epoch !== this.epoch) return null;
+    const { entries, checksum } = part;
+    if (
+      !Array.isArray(entries) ||
+      entries.length === 0 ||
+      entries.length > SEGMENT_ENTRIES ||
+      !entries.every(isJournalEntry)
+    ) {
+      throw codedError('ECORRUPT', 'Invalid journal entries');
+    }
+    if (seq) {
+      if (segmentOf(entries[0].seq) < segment) return null;
+      if (entries.length !== 1 || entries[0].seq !== seq) {
+        throw codedError('ECORRUPT', 'Invalid journal tail');
+      }
+    }
+    let texts;
+    try {
+      texts = entries.map((entry) => entryText(entry));
+    } catch (cause) {
+      throw codedError('ECORRUPT', 'Invalid journal content', { cause });
+    }
+    const hash = await segmentChecksum(this.epoch, segment, texts);
+    if (checksum !== hash) {
+      throw codedError('ECORRUPT', 'Journal checksum mismatch');
+    }
+    return { entries, texts };
+  }
+
+  // Only the newest segment may be unfinished. Read through the expected
+  // entry and one more slot to detect a journal ahead of the record.
+  async #readSegment(segment, expected) {
+    const part = await this.#readPart(segment);
+    if (!part || segment !== segmentOf(expected)) return part;
+    const end = Math.min(expected + 1, (segment + 1) * SEGMENT_ENTRIES - 1);
+    const lastSeq = part.entries.at(-1).seq;
+    if (segmentOf(lastSeq) !== segment) {
+      throw codedError('ECORRUPT', 'Invalid journal segment');
+    }
+    for (let seq = lastSeq + 1; seq <= end; seq += JOURNAL_READ_BATCH) {
+      const reads = [];
+      const last = Math.min(end, seq + JOURNAL_READ_BATCH - 1);
+      for (let n = seq; n <= last; n++) {
+        reads.push(this.#readPart(segment, n));
+      }
+      const slots = await Promise.all(reads);
+      for (const slot of slots) {
+        if (!slot) continue;
+        part.entries.push(slot.entries[0]);
+        part.texts.push(slot.texts[0]);
+      }
+    }
+    return part;
+  }
+
+  async #restore(segments, expected) {
+    const marker = await readJsonState(
+      this.#files,
+      JOURNAL_FOLDER,
+      'epoch.json',
+    );
+    const { epoch, start } = marker ?? {};
+    if (!isUuid(epoch) || !isNatural(start) || start > expected) return false;
+    this.epoch = epoch;
+    this.sequence = start;
+    const oldest = segmentOf(Math.max(1, expected - this.#limit + 1));
+    const retained = segments.filter((segment) => segment >= oldest);
+    for (let i = 0; i < retained.length; i += JOURNAL_READ_BATCH) {
+      const batch = retained.slice(i, i + JOURNAL_READ_BATCH);
+      const loaded = await Promise.all(
+        batch.map((segment) => this.#readSegment(segment, expected)),
+      );
+      for (let j = 0; j < batch.length; j++) {
+        if (!loaded[j]) continue;
+        const { entries, texts } = loaded[j];
+        const segment = batch[j];
+        // Retention may remove earlier segments, but not a gap inside one.
+        if (this.#lastSegment.length === 0) {
+          this.sequence = Math.max(start, segment * SEGMENT_ENTRIES);
+        }
+        for (let k = 0; k < entries.length; k++) {
+          const entry = entries[k];
+          if (
+            entry.seq !== this.sequence + 1 ||
+            segmentOf(entry.seq) !== segment
+          ) {
+            return false;
+          }
+          this.#keep(entry, textCost(texts[k].json));
+        }
+        this.#lastSegment = texts;
+      }
+    }
+    return this.sequence === expected;
+  }
+
+  async #load(expected) {
+    const names = await this.#files.list(JOURNAL_FOLDER);
+    const segments = names.map(segmentNumber).filter((n) => n >= 0);
+    segments.sort((a, b) => a - b);
+    let valid = false;
+    try {
+      valid = await this.#restore(segments, expected);
+    } catch (error) {
+      if (error.code !== 'ECORRUPT') throw error;
+    }
+    if (!valid) await this.#reset(expected);
+    else await this.#discard(segments);
+  }
+
+  // The old marker goes first and the new one last: on a full disk only the
+  // last step needs space, after the old segments freed it, and a crash
+  // between the steps leaves no marker, so the next open resets again
+  async #reset(sequence) {
+    this.epoch = createUuid();
+    this.sequence = sequence;
+    this.#clear();
+    await this.#files.remove(JOURNAL_FOLDER, 'epoch.json');
+    const names = await this.#files.list(JOURNAL_FOLDER);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (segmentNumber(name) >= 0 || /^changes-tail-\d+\.json$/.test(name)) {
+        await this.#files.remove(JOURNAL_FOLDER, name);
+      }
+    }
+    const marker = { epoch: this.epoch, start: sequence };
+    await writeJsonState(this.#files, JOURNAL_FOLDER, 'epoch.json', marker);
+  }
+
+  async #discard(segments) {
+    const first = Math.max(1, Math.min(this.#earliest, this.sequence));
+    const earliest = segmentOf(first);
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i];
+      if (segment >= earliest) continue;
+      await this.#files.remove(JOURNAL_FOLDER, segmentName(segment));
+    }
+  }
+
+  #isOverLimit(item, now) {
+    if (this.#items.size > this.#limit) return true;
+    if (this.#size > this.#maxBytes) return true;
+    return item.entry.time < now - this.#ageMs;
+  }
+
+  #keep(entry, bytes) {
+    const item = { entry, bytes };
+    this.sequence = entry.seq;
+    this.#items.set(entry.seq, item);
+    this.#size += item.bytes;
+    const now = Date.now();
+    for (const seq of this.#items.keys()) {
+      const oldest = this.#items.get(seq);
+      if (!this.#isOverLimit(oldest, now)) break;
+      this.#items.delete(seq);
+      this.#size -= oldest.bytes;
+    }
+  }
+
+  async append(entry) {
+    await this.#loading;
+    if (!isJournalEntry(entry) || entry.seq !== this.sequence + 1) {
+      throw codedError('ECONFLICT', 'Out-of-order journal update');
+    }
+    // A large mutable delta is optional: readers fall back to the full state
+    const maxEntryBytes = this.#maxBytes / SEGMENT_ENTRIES;
+    let json = JSON.stringify(entry);
+    if (entry.delta !== undefined && textCost(json) > maxEntryBytes) {
+      entry = { ...entry };
+      delete entry.delta;
+      json = JSON.stringify(entry);
+    }
+    const bytes = textCost(json);
+    if (bytes > maxEntryBytes) {
+      await this.#reset(entry.seq);
+      return;
+    }
+    // A failed append fails the commit, and storage reloads the journal
+    // from its files before the next read or write
+    const segment = segmentOf(entry.seq);
+    const before = segmentOf(Math.max(1, this.#earliest));
+    const isNewSegment = segment !== segmentOf(this.sequence);
+    const previous = isNewSegment ? [] : this.#lastSegment;
+    const item = entryText(entry, json);
+    const tail = previous.length > 0 && entry.seq % SEGMENT_ENTRIES !== 0;
+    const texts = tail ? [item] : previous.concat([item]);
+    const name = tail ? tailName(entry.seq) : segmentName(segment);
+    const { epoch } = this;
+    const checksum = await segmentChecksum(epoch, segment, texts);
+    const text = segmentFile(epoch, texts, checksum);
+    await this.#files.write(JOURNAL_FOLDER, name, text);
+    if (tail) previous.push(item);
+    else this.#lastSegment = texts;
+    this.#keep(entry, bytes);
+    const after = segmentOf(Math.max(1, this.#earliest));
+    for (let index = before; index < after; index++) {
+      await this.#files.remove(JOURNAL_FOLDER, segmentName(index));
+    }
+  }
+
+  async cursor() {
+    await this.#loading;
+    return this.#cursor();
+  }
+
+  #cursor() {
+    return { epoch: this.epoch, seq: this.sequence };
+  }
+
+  #isStale(cursor) {
+    if (cursor?.epoch !== this.epoch) return true;
+    const { seq } = cursor;
+    if (!isNatural(seq) || seq > this.sequence) return true;
+    if (seq < this.#earliest - 1) return true;
+    const first = this.#items.get(seq + 1)?.entry;
+    return Boolean(first && first.time < Date.now() - this.#ageMs);
+  }
+
+  // Every entry after `seq` in the journal of `epoch`, or null when the
+  // journal no longer keeps all of them
+  async since(epoch, seq) {
+    await this.#loading;
+    if (epoch !== this.epoch || !isNatural(seq)) return null;
+    if (seq > this.sequence || seq < this.#earliest - 1) return null;
+    const entries = [];
+    for (let next = seq + 1; next <= this.sequence; next++) {
+      entries.push(this.#items.get(next).entry);
+    }
+    return entries;
+  }
+
+  async changes(cursor, select, limit) {
+    await this.#loading;
+    const end = this.#cursor();
+    if (this.#isStale(cursor)) {
+      return { reset: true, cursor: end, entries: [], more: false };
+    }
+    const entries = [];
+    let seq = cursor.seq;
+    let pageBytes = 0;
+    // Retention only removes a prefix. A valid cursor can seek directly.
+    while (seq < end.seq) {
+      const { entry, bytes } = this.#items.get(seq + 1);
+      if (select(entry)) {
+        if (entries.length > 0 && pageBytes + bytes > PAGE_BYTES) break;
+        entries.push(entry);
+        pageBytes += bytes;
+      }
+      seq = entry.seq;
+      if (entries.length >= limit) break;
+    }
+    const next = { epoch: end.epoch, seq };
+    return { reset: false, cursor: next, entries, more: seq < end.seq };
+  }
+}
+
+// records.js
+
+const RECORD_FORMAT = 4;
+const RECORDS_FOLDER = 'records';
+const REVISIONS_FOLDER = 'revisions';
+// Revision bodies an import received, until its commit moves them into
+// `revisions/` or its failure or the next open removes them
+const STAGING_FOLDER = 'staging';
+// Staged nodes a publication moves per file system call: a replaced owner
+// is fenced at the next chunk
+const MOVE_CHUNK = 256;
+const HEADER_PREFIX = '{"meta":';
+const STATE_SEPARATOR = ',\n"state":';
+const STRATEGIES = ['mutable', 'immutable', 'versioned'];
+const RECORD_ENTITY_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const RECORD_DOMAIN = 'gs:record:1';
+const RECORD_SLOT_DOMAIN = 'gs:record:slot:1';
+const BOUNDARY_DOMAIN = 'gs:revision:boundary:1';
+const COUNTER_DOMAIN = 'gs:version:counter:1';
+const COUNTER_FILE = 'counter.json';
+const RECORD_KEY_DOMAIN = 'gs:record:ciphertext:1';
+const NODE_KEY_DOMAIN = 'gs:revision:ciphertext:1';
+const RECORD_SCAN_BATCH = 8;
+// Kept per cached record: more than one full delta chain
+const RECENT_NODES = 32;
+
+const recordMetaOf = (fields) => {
+  const proof =
+    fields.proof === undefined ? {} : { proof: copyJson(fields.proof) };
+  return {
+    id: fields.id,
+    entity: fields.entity,
+    scope: fields.scope,
+    strategy: fields.strategy,
+    schema: fields.schema ?? null,
+    seq: fields.seq,
+    deleted: fields.deleted,
+    revision: fields.revision ?? '',
+    heads: fields.heads?.slice() ?? [],
+    sync: fields.sync,
+    encrypted: fields.encrypted ?? null,
+    ...proof,
+    checksum: fields.checksum ?? '',
+  };
+};
+
+// The physical name of a record: 64 hex digits of a domain-separated SHA-256
+// of the id. Only a valid id is hashed, because UTF-8 encoding would turn a
+// lone surrogate into the replacement character and alias another id
+const recordSlot = (id) => {
+  if (!isRecordId(id)) throw new TypeError('Invalid record id');
+  return createHash('sha256')
+    .update(`${RECORD_SLOT_DOMAIN}\n${id}`)
+    .digest('hex');
+};
+
+// A versioned record with competing heads has no single current value
+const isConflicted = (meta) =>
+  meta.strategy === 'versioned' && meta.heads.length > 1;
+
+const recordFolder = (slot) => `${RECORDS_FOLDER}/${slot.slice(0, 2)}`;
+
+const nodeFolder = (slot) => `${REVISIONS_FOLDER}/${slot.slice(0, 2)}/${slot}`;
+
+// Flat names: an import's bodies and the list its publication moves
+const stagedName = (stage, hash) => `${stage}.${hash}.json`;
+const stagedList = (stage) => `${stage}.json`;
+
+const recordHeader = (meta) => {
+  const header = {};
+  const keys = Object.keys(meta);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key === 'checksum') continue;
+    header[key] = meta[key];
+  }
+  return header;
+};
+
+// Record digests end with the state; its canonical text, when the caller
+// already has it, is joined in instead of serializing the state again
+const recordDigest = (fields, state, text = canonicalItem(state)) => {
+  const items = fields.map((field) => canonicalItem(field));
+  return digestText(RECORD_DOMAIN, `[${items.join(',')},${text}]`);
+};
+
+const logicalRevision = (meta, state, text) => {
+  const { id, entity, scope, strategy, schema, deleted, heads } = meta;
+  if (strategy === 'versioned') return digest(RECORD_DOMAIN, [id, heads]);
+  const identity = [id, entity, scope, strategy, schema, deleted];
+  return recordDigest(identity, state, text);
+};
+
+const recordChecksum = (meta, state, text) =>
+  recordDigest([recordHeader(meta)], state, text);
+
+// A write knows its revision before sealing, so an unchanged one stops
+// early; the state's canonical text then goes on into the envelope
+const recordRevision = async (fields, state) => {
+  const text = canonicalItem(state);
+  const revision = await logicalRevision(fields, state, text);
+  return { revision, text };
+};
+
+const serializeRecord = (meta, state) =>
+  `${
+    HEADER_PREFIX +
+    JSON.stringify(meta) +
+    STATE_SEPARATOR +
+    JSON.stringify(state)
+  }}`;
+
+const parseHeader = (text) => {
+  const end = text.indexOf(STATE_SEPARATOR);
+  const isHeader = text.startsWith(HEADER_PREFIX) && end > 0;
+  if (!isHeader) throw codedError('ECORRUPT', 'Invalid record header');
+  return JSON.parse(text.slice(HEADER_PREFIX.length, end));
+};
+
+const corrupted = (id, reason, cause) =>
+  codedError('ECORRUPT', `Record ${id} is corrupted: ${reason}`, { cause });
+
+const checkMeta = (meta, id) => {
+  if (!isPlainObject(meta)) throw corrupted(id, 'metadata');
+  if (meta.id !== id || !isRecordId(meta.id)) throw corrupted(id, 'identity');
+  if (
+    typeof meta.entity !== 'string' ||
+    !RECORD_ENTITY_NAME.test(meta.entity)
+  ) {
+    throw corrupted(id, 'entity');
+  }
+  if (typeof meta.scope !== 'string' || !isJson(meta.scope)) {
+    throw corrupted(id, 'scope');
+  }
+  if (!STRATEGIES.includes(meta.strategy)) throw corrupted(id, 'strategy');
+  if (!Number.isSafeInteger(meta.seq) || meta.seq < 1) {
+    throw corrupted(id, 'generation');
+  }
+  const schema = meta.schema;
+  if (schema !== null && (!Number.isSafeInteger(schema) || schema < 1)) {
+    throw corrupted(id, 'schema');
+  }
+  if (typeof meta.deleted !== 'boolean' || !isDigest(meta.revision)) {
+    throw corrupted(id, 'revision');
+  }
+  const { heads, sync, encrypted, checksum } = meta;
+  if (
+    !isSortedDigests(heads) ||
+    (meta.strategy === 'versioned') !== !!heads.length
+  ) {
+    throw corrupted(id, 'heads');
+  }
+  const isHistory = sync === 'history' && meta.strategy !== 'versioned';
+  if (!SYNC_POLICIES.includes(sync) || isHistory) {
+    throw corrupted(id, 'policy');
+  }
+  if (encrypted !== null && !isSegment(encrypted)) {
+    throw corrupted(id, 'encryption key');
+  }
+  if (meta.proof !== undefined && !isPlainObject(meta.proof)) {
+    throw corrupted(id, 'signed proof');
+  }
+  if (!isDigest(checksum)) throw corrupted(id, 'checksum');
+};
+
+const parseRecord = async (text, id) => {
+  try {
+    const envelope = JSON.parse(text);
+    const { meta, state } = envelope;
+    checkMeta(meta, id);
+    const fields = Object.keys(envelope);
+    const known = Object.keys(recordMetaOf(meta));
+    if (
+      fields.length !== 2 ||
+      !Object.hasOwn(envelope, 'state') ||
+      Object.keys(meta).length !== known.length
+    ) {
+      throw corrupted(id, 'envelope fields');
+    }
+    const stateText = canonicalItem(state);
+    const expected = await recordChecksum(meta, state, stateText);
+    if (expected !== meta.checksum) throw corrupted(id, 'checksum');
+    return { meta, state, stateText };
+  } catch (cause) {
+    if (cause.code === 'ECORRUPT') throw cause;
+    throw corrupted(id, 'envelope', cause);
+  }
+};
+
+const recordContext = (meta, version) => ({
+  domain: RECORD_KEY_DOMAIN,
+  meta: recordHeader(meta),
+  version,
+});
+
+const nodeContext = (identity, hash, key, version, schema) => ({
+  domain: NODE_KEY_DOMAIN,
+  id: identity.id,
+  entity: identity.entity,
+  scope: identity.scope,
+  hash,
+  key,
+  version,
+  schema,
+});
+
+const recordKeyError = (key, cause) =>
+  codedError('EKEY', `Record encryption key ${key} is unavailable`, { cause });
+
+// Record keys load without waiting for unlock: a locked store fails the
+// read or write with ELOCKED, which its entry repeats after unlock
+const loadRecordKey = async (access, id, version) => {
+  try {
+    const key = await access?.load(id, { version });
+    if (key?.purpose !== 'data') throw recordKeyError(id);
+    return key;
+  } catch (cause) {
+    if (cause.code === 'EKEY' || cause.code === 'ELOCKED') throw cause;
+    throw recordKeyError(id, cause);
+  }
+};
+
+const sealRecordValue = (access, key, state, context) =>
+  access.use(key, (named) => sealText(named.secretKey, state, context));
+
+const openRecordValue = (access, key, frame, context) =>
+  access.use(key, async (named) => {
+    const { secretKey } = named;
+    try {
+      return await openText(secretKey, frame, context);
+    } catch (cause) {
+      throw corrupted(context.id ?? context.meta.id, 'encryption tag', cause);
+    }
+  });
+
+const checkRecordState = async (meta, state, text) => {
+  const { id, strategy, revision } = meta;
+  if (strategy === 'versioned' && state !== null) {
+    throw corrupted(id, 'versioned state');
+  }
+  if (strategy === 'mutable' && !isPlainObject(state)) {
+    throw corrupted(id, 'mutable state');
+  }
+  const expected = await logicalRevision(meta, state, text);
+  if (expected !== revision) throw corrupted(id, 'revision digest');
+};
+
+const freezeRecord = (value) => {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
+    return value;
+  }
+  const values = Object.values(value);
+  for (let i = 0; i < values.length; i++) freezeRecord(values[i]);
+  return Object.freeze(value);
+};
+
+// A created envelope, checked and ready for RecordFiles.write
+const prepareRecord = (envelope) => {
+  const { meta, state, stored } = envelope;
+  checkMeta(meta, meta.id);
+  return {
+    envelope: freezeRecord({ meta, state }),
+    text: serializeRecord(meta, stored),
+  };
+};
+
+class RecordFiles {
+  #files = null;
+  #cache = new Map();
+  // Node removals of records that revision imports watch, by slot: an
+  // import that staged nodes across locks sees when any may have gone
+  #watched = new Map();
+  #cacheLimit = 0;
+  #cacheBytes = 0;
+  #byteLimit = 0;
+  #access = null;
+  #entities = null;
+  #verifyRecord = null;
+
+  constructor(files, options = {}) {
+    this.#files = files;
+    this.#cacheLimit = options.cacheEntries ?? 256;
+    this.#byteLimit = options.cacheBytes ?? 8 * 1024 * 1024;
+    this.#access = options.keys ? keyAccess(options.keys) : null;
+    this.#entities = options.entities ?? null;
+    this.#verifyRecord = options.verifyRecord ?? null;
+    if (
+      !Number.isSafeInteger(this.#cacheLimit) ||
+      this.#cacheLimit < 0 ||
+      !Number.isSafeInteger(this.#byteLimit) ||
+      this.#byteLimit < 0
+    ) {
+      throw new RangeError('Invalid record cache configuration');
+    }
+  }
+
+  #forget(id) {
+    const entry = this.#cache.get(id);
+    if (!entry) return;
+    this.#cache.delete(id);
+    this.#cacheBytes -= entry.bytes;
+  }
+
+  #remember(envelope, bytes) {
+    const { id } = envelope.meta;
+    const nodes = this.#cache.get(id)?.nodes ?? new Map();
+    this.#forget(id);
+    if (
+      this.#cacheLimit === 0 ||
+      envelope.meta.encrypted ||
+      bytes > this.#byteLimit
+    ) {
+      return;
+    }
+    const entry = { envelope, bytes, head: null, nodes };
+    for (const kept of nodes.values()) entry.bytes += kept.bytes;
+    this.#cache.set(id, entry);
+    this.#cacheBytes += entry.bytes;
+    this.#trim();
+  }
+
+  #trim() {
+    while (
+      this.#cache.size > this.#cacheLimit ||
+      this.#cacheBytes > this.#byteLimit
+    ) {
+      this.#forget(oldestKey(this.#cache));
+    }
+  }
+
+  // A versioned head is content-addressed, so its rebuilt value is kept
+  // with the cached envelope, frozen like it, and dropped with it
+  async headValue(envelope, rebuild) {
+    const entry = this.#cache.get(envelope.meta.id);
+    if (entry?.envelope !== envelope) return rebuild();
+    if (entry.head) return entry.head.value;
+    const value = freezeRecord(await rebuild());
+    const bytes = jsonCost(value);
+    if (this.#cache.get(envelope.meta.id) !== entry || entry.head) return value;
+    if (bytes > this.#byteLimit) return value;
+    entry.head = { value };
+    entry.bytes += bytes;
+    this.#cacheBytes += bytes;
+    this.#trim();
+    return value;
+  }
+
+  // As readNode, but a node once read and checked stays with the cached
+  // record through its writes: each edit replays much the same few nodes.
+  // Encrypted records are never cached, and so neither are their nodes
+  async recentNode(id, hash, record) {
+    const entry = this.#cache.get(id);
+    const known = entry?.nodes.get(hash);
+    if (known) {
+      entry.nodes.delete(hash);
+      entry.nodes.set(hash, known);
+      return known.node;
+    }
+    const node = await this.readNode(id, hash, record);
+    if (node === null || !entry || this.#cache.get(id) !== entry) return node;
+    const bytes = jsonCost(node);
+    if (entry.bytes + bytes > this.#byteLimit) return node;
+    if (entry.nodes.size === RECENT_NODES) {
+      this.#dropNode(id, oldestKey(entry.nodes));
+    }
+    this.#dropNode(id, hash);
+    entry.nodes.set(hash, { node: freezeRecord(node), bytes });
+    entry.bytes += bytes;
+    this.#cacheBytes += bytes;
+    this.#trim();
+    return node;
+  }
+
+  #dropNode(id, hash) {
+    const entry = this.#cache.get(id);
+    const kept = entry?.nodes.get(hash);
+    if (!kept) return;
+    entry.nodes.delete(hash);
+    entry.bytes -= kept.bytes;
+    this.#cacheBytes -= kept.bytes;
+  }
+
+  forget() {
+    this.#cache.clear();
+    this.#cacheBytes = 0;
+  }
+
+  #policy(entity) {
+    return this.#entities?.get(entity)?.encrypt || null;
+  }
+
+  // The collection's policy selects the node rules, never the node's shape
+  #validateNode(hash, node, identity) {
+    const entity = this.#entities?.get(identity.entity);
+    const isVersion = entity !== undefined && hasVersions(entity);
+    const validate = isVersion ? validateVersion : validateNode;
+    return validate(hash, node, identity);
+  }
+
+  async read(id, stored) {
+    if (!isRecordId(id)) return null;
+    const cached = this.#cache.get(id);
+    if (cached) {
+      this.#cache.delete(id);
+      this.#cache.set(id, cached);
+      return cached.envelope;
+    }
+    let text = stored;
+    if (text === undefined) {
+      const slot = recordSlot(id);
+      text = await this.#files.read(recordFolder(slot), `${slot}.json`);
+    }
+    const envelope = text === undefined ? null : await this.#open(text, id);
+    if (envelope !== null) this.#remember(envelope, text.length * 2);
+    return envelope;
+  }
+
+  // Recovery reads without keys: an encrypted record is checked up to its
+  // envelope checksum and proof, and returned as meta only, without state
+  async inspect(id) {
+    if (!isRecordId(id)) return null;
+    const slot = recordSlot(id);
+    const text = await this.#files.read(recordFolder(slot), `${slot}.json`);
+    return text === undefined ? null : this.#open(text, id, true);
+  }
+
+  // The current metadata alone, without keys: from memory when the record
+  // is cached, else from its checked file
+  async meta(id) {
+    let envelope = this.#cache.get(id)?.envelope;
+    envelope ??= await this.inspect(id);
+    return envelope?.meta ?? null;
+  }
+
+  async #open(text, id, isInspection = false) {
+    const parsed = await parseRecord(text, id);
+    const { meta, state } = parsed;
+    const policy = this.#policy(meta.entity);
+    if (policy !== meta.encrypted) throw corrupted(id, 'encryption policy');
+    let value = state;
+    let { stateText } = parsed;
+    if (policy) {
+      if (
+        !Number.isSafeInteger(state?.version) ||
+        state.version < 1 ||
+        typeof state.frame !== 'string' ||
+        Object.keys(state).length !== 2
+      ) {
+        throw corrupted(id, 'encrypted body');
+      }
+      if (isInspection) {
+        const sealed = freezeRecord({ meta });
+        await this.#verifyRecord?.(sealed);
+        return sealed;
+      }
+      const { version, frame } = state;
+      const access = this.#access;
+      const key = await loadRecordKey(access, policy, version);
+      const context = recordContext(meta, version);
+      value = await openRecordValue(access, key, frame, context);
+      stateText = undefined;
+    }
+    await checkRecordState(meta, value, stateText);
+    const envelope = freezeRecord({ meta, state: value });
+    await this.#verifyRecord?.(envelope);
+    return envelope;
+  }
+
+  async createEnvelope(fields, state, text = canonicalItem(state)) {
+    const meta = recordMetaOf(fields);
+    const value = JSON.parse(text);
+    meta.revision ||= await logicalRevision(meta, value, text);
+    meta.encrypted = this.#policy(meta.entity);
+    let stored = value;
+    let storedText = text;
+    if (meta.encrypted) {
+      const access = this.#access;
+      const key = await loadRecordKey(access, meta.encrypted);
+      const { version } = key;
+      const context = recordContext(meta, version);
+      const frame = await sealRecordValue(access, key, value, context);
+      stored = { version, frame };
+      storedText = undefined;
+    }
+    meta.checksum = await recordChecksum(meta, stored, storedText);
+    return { meta, state: value, stored };
+  }
+
+  async write({ envelope, text }, signal) {
+    const { id } = envelope.meta;
+    const slot = recordSlot(id);
+    const folder = recordFolder(slot);
+    await this.#files.write(folder, `${slot}.json`, text, { signal });
+    this.#remember(envelope, text.length * 2);
+  }
+
+  // An evicted record leaves no header to compare, so its watchers count
+  // the eviction as a removal: an absent record created and evicted
+  // meanwhile is not the absent record they saw
+  async evict(id, signal) {
+    signal?.throwIfAborted();
+    const slot = recordSlot(id);
+    const watched = this.#watched.get(slot);
+    if (watched) watched.removals++;
+    await this.#files.remove(recordFolder(slot), `${slot}.json`);
+    this.#forget(id);
+  }
+
+  async boundaries(id) {
+    const folder = nodeFolder(recordSlot(id));
+    const stored = await readJsonState(this.#files, folder, 'boundaries.json');
+    if (stored === undefined) return [];
+    const { parents, checksum } = stored;
+    if (!Array.isArray(parents) || !parents.every(isDigest)) {
+      throw corrupted(id, 'invalid compaction boundaries');
+    }
+    const expected = await digest(BOUNDARY_DOMAIN, [id, parents]);
+    if (checksum !== expected) {
+      throw corrupted(id, 'invalid compaction boundaries');
+    }
+    return parents;
+  }
+
+  async saveBoundaries(id, parents) {
+    const checksum = await digest(BOUNDARY_DOMAIN, [id, parents]);
+    const folder = nodeFolder(recordSlot(id));
+    const state = { parents, checksum };
+    await writeJsonState(this.#files, folder, 'boundaries.json', state);
+  }
+
+  // The highest dot counter this replica issued for a versioned record. It
+  // sits beside the nodes and outlives eviction, purging and compaction
+  async counter(id, replica) {
+    const folder = nodeFolder(recordSlot(id));
+    const stored = await readJsonState(this.#files, folder, COUNTER_FILE);
+    if (stored === undefined || stored.replica !== replica) return 0;
+    const { counter, checksum } = stored;
+    if (!Number.isSafeInteger(counter) || counter < 1) {
+      throw corrupted(id, 'invalid version counter');
+    }
+    const expected = await digest(COUNTER_DOMAIN, [id, replica, counter]);
+    if (checksum !== expected) throw corrupted(id, 'invalid version counter');
+    return counter;
+  }
+
+  async saveCounter(id, replica, counter) {
+    const checksum = await digest(COUNTER_DOMAIN, [id, replica, counter]);
+    const folder = nodeFolder(recordSlot(id));
+    const state = { replica, counter, checksum };
+    await writeJsonState(this.#files, folder, COUNTER_FILE, state);
+  }
+
+  async purgeNodes(id) {
+    const hashes = await this.listNodes(id);
+    for (const hash of hashes) await this.removeNode(id, hash);
+    await this.#files.remove(nodeFolder(recordSlot(id)), 'boundaries.json');
+  }
+
+  async readNode(id, hash, record) {
+    const entry = await this.readNodeEntry(id, hash, record);
+    return entry?.node ?? null;
+  }
+
+  // A node with the time this replica first stored it: local metadata
+  // outside the hash and the seal. A missing or invalid time is unknown
+  async readNodeEntry(id, hash, record) {
+    if (!isRecordId(id) || !isDigest(hash)) return null;
+    const folder = nodeFolder(recordSlot(id));
+    const text = await this.#files.read(folder, `${hash}.json`);
+    if (text === undefined) return null;
+    return this.#openNode(id, hash, text, record);
+  }
+
+  // Stored text opens the same in `revisions/` and in staging: it is bound
+  // to the record and the hash, not to its path
+  async #openNode(id, hash, text, record) {
+    const meta = record ?? (await this.read(id))?.meta;
+    if (!meta) return null;
+    const identity = { id, entity: meta.entity, scope: meta.scope };
+    const policy = this.#policy(identity.entity);
+    try {
+      const stored = JSON.parse(text);
+      if (!isPlainObject(stored)) throw corrupted(id, `revision ${hash}`);
+      const hasTime = Object.hasOwn(stored, 'time');
+      const size = Object.keys(stored).length - Number(hasTime);
+      const time = isNatural(stored.time) ? stored.time : null;
+      let node = stored.node;
+      if (!policy && (size !== 1 || !Object.hasOwn(stored, 'node'))) {
+        throw corrupted(id, `revision ${hash}`);
+      }
+      if (policy) {
+        const { version, schema, frame } = stored;
+        if (
+          typeof frame !== 'string' ||
+          !Number.isSafeInteger(version) ||
+          version < 1 ||
+          size !== 3
+        ) {
+          throw corrupted(id, 'encrypted revision');
+        }
+        const access = this.#access;
+        const key = await loadRecordKey(access, policy, version);
+        const context = nodeContext(identity, hash, policy, version, schema);
+        node = await openRecordValue(access, key, frame, context);
+      }
+      await this.#validateNode(hash, node, identity);
+      return { node, time };
+    } catch (cause) {
+      const { code } = cause;
+      if (code === 'EKEY' || code === 'ECORRUPT' || code === 'ELOCKED') {
+        throw cause;
+      }
+      throw corrupted(id, `revision ${hash}`, cause);
+    }
+  }
+
+  // The stored text of a node, sealed when its collection is encrypted.
+  // Commits seal before publication, so no key is used inside a boundary
+  async sealNode(id, hash, node, record) {
+    const meta = record ?? (await this.read(id))?.meta;
+    if (!meta) throw corrupted(id, 'missing revision owner');
+    const identity = { id, entity: meta.entity, scope: meta.scope };
+    await this.#validateNode(hash, node, identity);
+    const policy = this.#policy(identity.entity);
+    const time = Date.now();
+    if (!policy) return JSON.stringify({ node, time });
+    const access = this.#access;
+    const key = await loadRecordKey(access, policy);
+    const { version } = key;
+    const { schema } = node;
+    const context = nodeContext(identity, hash, policy, version, schema);
+    const frame = await sealRecordValue(access, key, node, context);
+    return JSON.stringify({ version, schema, frame, time });
+  }
+
+  writeSealedNode(id, hash, text) {
+    const folder = nodeFolder(recordSlot(id));
+    return this.#files.write(folder, `${hash}.json`, text);
+  }
+
+  // Staging belongs to one import, named by `stage`: only that import reads
+  // it, and every other reader sees `revisions/` alone
+  stageNode(stage, hash, text) {
+    return this.#files.write(STAGING_FOLDER, stagedName(stage, hash), text);
+  }
+
+  async readStagedNode(stage, id, hash, record) {
+    if (!isRecordId(id) || !isDigest(hash)) return null;
+    const name = stagedName(stage, hash);
+    const text = await this.#files.read(STAGING_FOLDER, name);
+    if (text === undefined) return null;
+    return (await this.#openNode(id, hash, text, record)).node;
+  }
+
+  // The list names the nodes a publication moves, before any move: a
+  // commit cut short of its record write removes exactly them
+  writeStagedList(stage, id, added) {
+    const list = { id, added };
+    return writeJsonState(this.#files, STAGING_FOLDER, stagedList(stage), list);
+  }
+
+  async readStagedList(stage, id) {
+    const name = stagedList(stage);
+    const list = await readJsonState(this.#files, STAGING_FOLDER, name);
+    const isList =
+      isPlainObject(list) &&
+      list.id === id &&
+      Array.isArray(list.added) &&
+      list.added.every(isDigest);
+    if (!isList) throw codedError('ECORRUPT', 'Invalid publication frontier');
+    return list.added;
+  }
+
+  // Staged texts move unchanged, with their seal and first-stored time, a
+  // chunk at a time; each chunk settles before the next one starts
+  async publishStaged(stage, id, hashes) {
+    const folder = nodeFolder(recordSlot(id));
+    for (let i = 0; i < hashes.length; i += MOVE_CHUNK) {
+      const chunk = hashes.slice(i, i + MOVE_CHUNK);
+      const names = chunk.map((hash) => [
+        stagedName(stage, hash),
+        `${hash}.json`,
+      ]);
+      try {
+        await this.#files.move(STAGING_FOLDER, folder, names);
+      } catch (error) {
+        if (error?.code !== 'ENOTFOUND') throw error;
+        throw corrupted(id, 'staged revision', error);
+      }
+    }
+  }
+
+  // Removes the import's bodies, and its list once the frontier no longer
+  // needs it
+  async dropStaged(stage, withList) {
+    const names = await this.#files.list(STAGING_FOLDER);
+    const prefix = `${stage}.`;
+    const list = stagedList(stage);
+    for (const name of names) {
+      const isOwn = name.startsWith(prefix) && (withList || name !== list);
+      if (isOwn) await this.#files.remove(STAGING_FOLDER, name);
+    }
+  }
+
+  dropStagedList(stage) {
+    return this.#files.remove(STAGING_FOLDER, stagedList(stage));
+  }
+
+  // Every staged file but the list an interrupted publication still needs.
+  // Best effort: a file that stays is reported and swept by the next open,
+  // but a replaced owner or closed files stop it
+  async sweepStaging(stage) {
+    const failures = [];
+    const attempt = async (operation) => {
+      try {
+        return await operation();
+      } catch (error) {
+        if (isFilesGone(error)) throw error;
+        failures.push(error);
+        return [];
+      }
+    };
+    const names = await attempt(() => this.#files.list(STAGING_FOLDER));
+    const kept = stage === null ? null : stagedList(stage);
+    for (const name of names) {
+      if (name === kept) continue;
+      await attempt(() => this.#files.remove(STAGING_FOLDER, name));
+    }
+    return failures;
+  }
+
+  async removeNode(id, hash) {
+    if (!isRecordId(id) || !isDigest(hash)) return;
+    const slot = recordSlot(id);
+    const watched = this.#watched.get(slot);
+    if (watched) watched.removals++;
+    this.#dropNode(id, hash);
+    await this.#files.remove(nodeFolder(slot), `${hash}.json`);
+  }
+
+  // Counts node removals and evictions of the record until every watcher
+  // unwatches it; a counter, not a lock. Returns the count so far
+  watch(id) {
+    const slot = recordSlot(id);
+    let watched = this.#watched.get(slot);
+    if (!watched) {
+      watched = { watchers: 0, removals: 0 };
+      this.#watched.set(slot, watched);
+    }
+    watched.watchers++;
+    return watched.removals;
+  }
+
+  unwatch(id) {
+    const slot = recordSlot(id);
+    const watched = this.#watched.get(slot);
+    if (!watched) return;
+    watched.watchers--;
+    if (watched.watchers === 0) this.#watched.delete(slot);
+  }
+
+  // Changes whenever a node of a watched record may have been removed or
+  // the record evicted
+  removals(id) {
+    return this.#watched.get(recordSlot(id))?.removals ?? 0;
+  }
+
+  // Under a record lock, a watched id changes position on publication,
+  // eviction or removal of a revision. A repeated revision alone cannot
+  // distinguish an evicted record from a new copy.
+  async position(id) {
+    const meta = await this.meta(id);
+    return `${meta?.seq ?? 0}:${this.removals(id)}`;
+  }
+
+  // Loads the record's stored nodes, each of them once while it is cached
+  loader(id, meta) {
+    return memoLoad((hash) => this.readNode(id, hash, meta));
+  }
+
+  // The same for a write, through the nodes kept from the writes before it
+  recentLoader(id, meta) {
+    return memoLoad((hash) => this.recentNode(id, hash, meta));
+  }
+
+  async hasNode(id, hash) {
+    const folder = nodeFolder(recordSlot(id));
+    const text = await this.#files.read(folder, `${hash}.json`);
+    return text !== undefined;
+  }
+
+  async listNodes(id) {
+    if (!isRecordId(id)) return [];
+    const names = await this.#files.list(nodeFolder(recordSlot(id)));
+    const hashes = [];
+    for (let i = 0; i < names.length; i++) {
+      const hash = jsonStem(names[i]);
+      if (isDigest(hash)) hashes.push(hash);
+    }
+    return hashes;
+  }
+
+  // Whether every target is one of the record's heads or their ancestor.
+  // The walk ends below the shallowest target, not at the oldest revision
+  async reaches(meta, targets, load = undefined) {
+    const read = load ?? this.loader(meta.id, meta);
+    const pending = new Set(targets);
+    let lowest = Infinity;
+    for (const hash of pending) {
+      const node = await read(hash);
+      if (!node) return false;
+      lowest = Math.min(lowest, node.depth);
+    }
+    const cuts = new Set(await this.boundaries(meta.id));
+    const walk = new RevisionWalk(read, cuts);
+    await walk.pushAll(meta.heads);
+    while (pending.size > 0 && walk.size > 0 && walk.top.depth >= lowest) {
+      pending.delete((await walk.next()).hash);
+    }
+    return pending.size === 0;
+  }
+
+  // The whole ancestry of the record's heads, children first, with parents
+  // that are not stored; for compaction and history descriptions
+  // With `beyond`, the order also holds the stored nodes below the cuts: a
+  // compaction cut short, or a base an import cut, leaves them, and only a
+  // plan that sees them can keep or remove them. Their absent parents are
+  // not missing, since no head needs them
+  async history(id, options = {}) {
+    const meta = (await this.read(id))?.meta;
+    const cuts = new Set(await this.boundaries(id));
+    const times = new Map();
+    const read = memoLoad(async (hash) => {
+      const entry = await this.readNodeEntry(id, hash, meta);
+      if (entry) times.set(hash, entry.time);
+      return entry?.node ?? null;
+    });
+    const order = [];
+    const visit = ({ hash, node }, beyond = false) => {
+      const { kind, parents, depth } = node;
+      const clock = node.clock ?? null;
+      const time = times.get(hash) ?? null;
+      order.push({ hash, kind, parents, depth, clock, time, beyond });
+    };
+    const walk = new RevisionWalk(read, cuts);
+    const missing = new Set(await walk.pushAll(meta?.heads ?? []));
+    while (walk.size > 0) {
+      const step = await walk.next();
+      visit(step);
+      for (const parent of step.missing) missing.add(parent);
+    }
+    if (!options.beyond || cuts.size === 0) return { order, missing, cuts };
+    const listed = new Set(order.map(({ hash }) => hash));
+    const below = new RevisionWalk(read);
+    await below.pushAll(cuts);
+    while (below.size > 0) {
+      const step = await below.next();
+      if (!listed.has(step.hash)) visit(step, true);
+    }
+    order.sort((a, b) => compareDepth(b, a));
+    return { order, missing, cuts };
+  }
+
+  // Header-only scan in slot order, strictly after the slot `after`. Every
+  // file must hold the record its name is the slot of
+  async *scan(after = '', withText = false) {
+    const start = after.slice(0, 2);
+    for (let i = 0; i < HEX.length; i++) {
+      const shard = HEX[i];
+      if (shard < start) continue;
+      const folder = `${RECORDS_FOLDER}/${shard}`;
+      const { names, read } = await this.#files.readFolder(folder);
+      names.sort();
+      for (let j = 0; j < names.length; j += RECORD_SCAN_BATCH) {
+        const page = names.slice(j, j + RECORD_SCAN_BATCH).filter((name) => {
+          const slot = jsonStem(name);
+          return isDigest(slot) && slot.startsWith(shard) && slot > after;
+        });
+        const texts = await Promise.all(page.map(read));
+        for (let k = 0; k < page.length; k++) {
+          const text = texts[k];
+          if (text === undefined) continue;
+          const slot = jsonStem(page[k]);
+          try {
+            const meta = parseHeader(text);
+            const id = meta?.id;
+            if (!isRecordId(id) || recordSlot(id) !== slot) {
+              throw corrupted(slot, 'identity');
+            }
+            checkMeta(meta, id);
+            yield withText ? { slot, meta, text } : { slot, meta };
+          } catch (cause) {
+            if (cause.code === 'ECORRUPT') throw cause;
+            throw corrupted(slot, 'header', cause);
+          }
+        }
+      }
+    }
+  }
+}
+
+// schema.js
+
+const DEFAULT_ENTITY = 'record';
+const SCALAR_TYPES = ['string', 'number', 'boolean', 'json', 'object', 'array'];
+const ENTITY_STRATEGIES = ['mutable', 'immutable', 'versioned', 'log'];
+const SIGN_POLICIES = [false, 'optional', 'required'];
+const SYNC_POLICIES = ['local', 'snapshot', 'history'];
+const ARRAY_CRDTS = ['g-set', 'or-set', 'rw-set', 'mv', 'rga'];
+const SCHEMA_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const SYSTEM_ENTITIES = ['contract'];
+const ENTITY_OPTIONS = new Set([
+  'strategy',
+  'version',
+  'indexes',
+  'strict',
+  'sign',
+  'encrypt',
+  'authority',
+  'sync',
+  'retention',
+  'bounds',
+  'conflicts',
+  'scope',
+  'changes',
+  'ledger',
+]);
+const FIELD_OPTIONS = new Set([
+  'type',
+  'required',
+  'one',
+  'many',
+  'crdt',
+  'text',
+]);
+
+const schemaError = (message) => {
+  const error = new TypeError(message);
+  error.code = 'ESCHEMA';
+  return error;
+};
+
+const pairsOf = (source) => {
+  if (source === undefined || source === null) return [];
+  if (Array.isArray(source)) return source;
+  if (typeof source.entries === 'function') return Array.from(source.entries());
+  if (isPlainObject(source)) return Object.entries(source);
+  throw schemaError('Expected a schema definition or entries');
+};
+
+const checkSchemaPair = (pair) => {
+  if (!Array.isArray(pair) || pair.length !== 2) {
+    throw schemaError('Invalid schema entry');
+  }
+};
+
+class FieldDefinition {
+  name = '';
+  type = 'json';
+  isNullable = true;
+  one = '';
+  many = '';
+  crdt = 'lww';
+  isText = false;
+
+  constructor(name, raw) {
+    this.name = name;
+    if (typeof raw === 'string') {
+      this.isNullable = raw.startsWith('?');
+      this.type = this.isNullable ? raw.slice(1) : raw;
+      return;
+    }
+    if (!isPlainObject(raw)) throw schemaError(`Invalid field ${name}`);
+    const def = raw;
+    if (def.required !== undefined && typeof def.required !== 'boolean') {
+      throw schemaError(`Invalid required setting for ${name}`);
+    }
+    if (def.text !== undefined && typeof def.text !== 'boolean') {
+      throw schemaError(`Invalid text setting for ${name}`);
+    }
+    this.one = def.one ?? '';
+    this.many = def.many ?? '';
+    this.type = def.type ?? (this.one || this.many || 'json');
+    if (
+      typeof this.type !== 'string' ||
+      (this.one !== '' && typeof this.one !== 'string') ||
+      (this.many !== '' && typeof this.many !== 'string') ||
+      (this.one && this.many)
+    ) {
+      throw schemaError(`Invalid type of ${name}`);
+    }
+    const isOptional = this.type.startsWith('?');
+    if (isOptional) this.type = this.type.slice(1);
+    this.isNullable = isOptional || def.required !== true;
+    this.crdt = def.crdt ?? (this.many ? 'or-set' : 'lww');
+    this.isText = def.text === true;
+  }
+
+  get reference() {
+    return this.one || this.many;
+  }
+}
+
+// Field accessors live on record view prototypes, so a field name must not
+// shadow a view member or an Object.prototype member
+const checkFieldName = (name) => {
+  if (
+    typeof name !== 'string' ||
+    !SCHEMA_NAME.test(name) ||
+    RESERVED_KEYS.includes(name) ||
+    name in Record.prototype
+  ) {
+    throw schemaError(`Invalid field name: ${name}`);
+  }
+};
+
+const normalizeFields = (source) => {
+  const fields = new Map();
+  const pairs = pairsOf(source);
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    checkSchemaPair(pair);
+    const name = pair[0];
+    checkFieldName(name);
+    if (fields.has(name)) throw schemaError(`Duplicate field ${name}`);
+    fields.set(name, new FieldDefinition(name, pair[1]));
+  }
+  return fields;
+};
+
+const isFieldDeclaration = (value, names) => {
+  if (typeof value === 'string') {
+    const type = value.startsWith('?') ? value.slice(1) : value;
+    return SCALAR_TYPES.includes(type) || names.has(type);
+  }
+  return (
+    isPlainObject(value) &&
+    Object.keys(value).every((key) => FIELD_OPTIONS.has(key))
+  );
+};
+
+const entityOptions = (raw, names) => {
+  if (raw?.fields && typeof raw.fields === 'object') return raw;
+  if (isPlainObject(raw)) {
+    const pairs = Object.entries(raw);
+    const hasOnlyOptions = pairs.every(([key]) => ENTITY_OPTIONS.has(key));
+    if (
+      hasOnlyOptions &&
+      pairs.some(([, value]) => !isFieldDeclaration(value, names))
+    ) {
+      return raw;
+    }
+  }
+  return { fields: raw ?? {} };
+};
+
+class EntityDefinition {
+  name = '';
+  strategy = 'mutable';
+  version = 1;
+  fields = new Map();
+  references = [];
+  indexes = [];
+  sign = false;
+  encrypt = '';
+  authority = null;
+  sync = 'snapshot';
+  retention = 'state';
+  bounds = null;
+  conflicts = null;
+  scope = 'default';
+  isStrict = false;
+  // Writes of its synchronized records go into the change lists
+  hasChanges = true;
+  // A log whose entries are never erased, appended against a named head
+  isLedger = false;
+
+  constructor(name, raw, names = new Set()) {
+    this.name = name;
+    const options = entityOptions(raw, names);
+    const { strict, changes, ledger } = options;
+    if (
+      (strict !== undefined && typeof strict !== 'boolean') ||
+      (changes !== undefined && typeof changes !== 'boolean') ||
+      (ledger !== undefined && typeof ledger !== 'boolean')
+    ) {
+      throw schemaError(`Invalid settings of ${name}`);
+    }
+    // The audit chain is gone: a collection kept as audited would not be
+    if (options.audit !== undefined) {
+      throw schemaError(`Removed option audit of ${name}`);
+    }
+    this.strategy = options.strategy ?? 'mutable';
+    this.version = options.version ?? 1;
+    if (options.indexes !== undefined && !Array.isArray(options.indexes)) {
+      throw schemaError(`Invalid indexes of ${name}`);
+    }
+    this.indexes = copyJson(options.indexes ?? []);
+    this.sign = options.sign ?? false;
+    this.encrypt = options.encrypt ?? '';
+    this.authority = options.authority ?? null;
+    const isVersioned = this.strategy === 'versioned';
+    const isLog = this.strategy === 'log';
+    const sync = isVersioned ? 'history' : 'snapshot';
+    this.sync = options.sync ?? (isLog ? 'local' : sync);
+    this.retention = options.retention ?? (isVersioned ? 'full' : 'state');
+    this.bounds = options.bounds ?? null;
+    // Checked at open against the registered resolvers (conflicts.js)
+    const conflicts = options.conflicts ?? null;
+    const isPolicy = isPlainObject(conflicts);
+    this.conflicts = isPolicy ? Object.freeze({ ...conflicts }) : conflicts;
+    this.scope = options.scope ?? 'default';
+    this.isStrict = options.strict === true;
+    this.hasChanges = changes !== false;
+    this.isLedger = ledger === true;
+    this.fields = normalizeFields(options.fields);
+  }
+}
+
+const validAuthority = (policy) => {
+  if (policy === null || isSegment(policy)) return true;
+  return (
+    isPlainObject(policy) &&
+    Object.keys(policy).length === 2 &&
+    isSegment(policy.keyId) &&
+    Number.isSafeInteger(policy.epoch) &&
+    policy.epoch > 0
+  );
+};
+
+const checkCrdtField = (entity, field) => {
+  const { crdt, type, name, many } = field;
+  if (!KINDS.includes(crdt)) {
+    throw schemaError(`Unknown CRDT of ${entity.name}.${name}`);
+  }
+  if (entity.strategy !== 'mutable' || crdt === 'lww' || type === 'json') {
+    return;
+  }
+  if (crdt === 'map' && type === 'object') return;
+  if ((crdt === 'counter' || crdt === 'g-counter') && type === 'number') return;
+  if (ARRAY_CRDTS.includes(crdt) && (type === 'array' || many)) return;
+  throw schemaError(`Incompatible CRDT of ${entity.name}.${name}`);
+};
+
+// Retention is checked apart from sync and conflicts; records without an
+// editing history keep their state only
+const checkRetention = (entity) => {
+  const { name, retention, bounds } = entity;
+  if (!RETENTION_POLICIES.includes(retention)) {
+    throw schemaError(`Invalid retention policy of ${name}`);
+  }
+  if (retention !== 'state' && entity.strategy !== 'versioned') {
+    throw schemaError(`Retention policy requires versioned records: ${name}`);
+  }
+  const isBounded = retention === 'bounded';
+  if (isBounded ? !isRetentionBounds(bounds) : bounds !== null) {
+    throw schemaError(`Invalid retention bounds of ${name}`);
+  }
+  if (bounds) entity.bounds = Object.freeze({ ...bounds });
+};
+
+// Log entries are opaque contents in lists of their own: encryption is
+// the only option they take, and they stay on this storage
+const checkLog = (entity) => {
+  const isPlain =
+    entity.fields.size === 0 &&
+    entity.indexes.length === 0 &&
+    !entity.isStrict &&
+    entity.sign === false &&
+    entity.authority === null &&
+    entity.conflicts === null &&
+    entity.sync === 'local' &&
+    entity.retention === 'state';
+  if (isPlain) return;
+  throw schemaError(`A log takes only encryption: ${entity.name}`);
+};
+
+const checkEntity = (entity, names) => {
+  if (!ENTITY_STRATEGIES.includes(entity.strategy)) {
+    throw schemaError(`Unknown strategy of ${entity.name}`);
+  }
+  if (entity.strategy === 'log') checkLog(entity);
+  if (entity.isLedger && entity.strategy !== 'log') {
+    throw schemaError(`A ledger is a log: ${entity.name}`);
+  }
+  const isVersion = Number.isSafeInteger(entity.version) && entity.version > 0;
+  if (!isVersion) throw schemaError(`Invalid version of ${entity.name}`);
+  if (!SIGN_POLICIES.includes(entity.sign)) {
+    throw schemaError(`Invalid signature policy of ${entity.name}`);
+  }
+  if (!SYNC_POLICIES.includes(entity.sync)) {
+    throw schemaError(`Invalid sync policy of ${entity.name}`);
+  }
+  if (entity.sync === 'history' && entity.strategy !== 'versioned') {
+    throw schemaError(
+      `History policy requires versioned records: ${entity.name}`,
+    );
+  }
+  checkRetention(entity);
+  if (entity.encrypt !== '' && !isSegment(entity.encrypt)) {
+    throw schemaError(`Invalid encryption policy of ${entity.name}`);
+  }
+  if (!validAuthority(entity.authority)) {
+    throw schemaError(`Invalid authority policy of ${entity.name}`);
+  }
+  entity.authority = copyJson(entity.authority);
+  if (typeof entity.scope !== 'string' || !isJson(entity.scope)) {
+    throw schemaError(`Invalid scope of ${entity.name}`);
+  }
+  for (const field of entity.fields.values()) {
+    const { reference, type } = field;
+    if (reference && !names.has(reference)) {
+      throw schemaError(`Unknown reference ${entity.name}.${field.name}`);
+    }
+    const isKnown = SCALAR_TYPES.includes(type) || names.has(type);
+    if (!isKnown) {
+      throw schemaError(`Unknown type ${entity.name}.${field.name}`);
+    }
+    const isManyArray = field.many && type === 'array';
+    if (reference && type !== reference && !isManyArray) {
+      throw schemaError(`Conflicting reference ${entity.name}.${field.name}`);
+    }
+    if (names.has(type) && !reference) field.one = type;
+    checkCrdtField(entity, field);
+  }
+};
+
+const collectReferences = (entity) => {
+  const names = [];
+  for (const field of entity.fields.values()) {
+    if (field.reference) names.push(field.name);
+  }
+  return names;
+};
+
+const checkEntityName = (name, reserved) => {
+  if (typeof name !== 'string' || !SCHEMA_NAME.test(name)) {
+    throw schemaError(`Invalid entity name: ${String(name)}`);
+  }
+  if (SYSTEM_ENTITIES.includes(name)) {
+    throw schemaError(`Reserved entity name: ${name}`);
+  }
+  if (reserved.includes(name) || Object.hasOwn(Object.prototype, name)) {
+    throw schemaError(`Entity name collides with Storage API: ${name}`);
+  }
+};
+
+const normalizeSchema = (schema, reserved = []) => {
+  const entities = new Map();
+  const pairs = pairsOf(schema?.entities);
+  const names = new Set();
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    checkSchemaPair(pair);
+    const name = pair[0];
+    checkEntityName(name, reserved);
+    if (names.has(name)) throw schemaError(`Duplicate entity ${name}`);
+    names.add(name);
+  }
+  names.add(DEFAULT_ENTITY);
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    const name = pair[0];
+    const entity = new EntityDefinition(name, pair[1], names);
+    checkEntity(entity, names);
+    entity.references = collectReferences(entity);
+    entities.set(name, entity);
+  }
+  if (!entities.has(DEFAULT_ENTITY)) {
+    entities.set(DEFAULT_ENTITY, new EntityDefinition(DEFAULT_ENTITY, {}));
+  }
+  for (let i = 0; i < SYSTEM_ENTITIES.length; i++) {
+    const name = SYSTEM_ENTITIES[i];
+    const options = { fields: {}, strategy: 'immutable' };
+    entities.set(name, new EntityDefinition(name, options));
+  }
+  return entities;
+};
+
+const TYPE_CHECKS = {
+  string: (value) => typeof value === 'string',
+  number: (value) => Number.isFinite(value),
+  boolean: (value) => typeof value === 'boolean',
+  json: () => true,
+  object: (value) => isPlainObject(value),
+  array: (value) => Array.isArray(value),
+};
+
+const isReferenceValue = (field, value) => {
+  if (!field.many) return isRecordId(value);
+  return Array.isArray(value) && value.every(isRecordId);
+};
+
+const checkValue = (entity, field, value) => {
+  if (value === null || value === undefined) {
+    if (field.isNullable) return;
+    throw schemaError(`${entity.name}.${field.name} is required`);
+  }
+  if (field.reference) {
+    if (isReferenceValue(field, value)) return;
+    throw schemaError(`${entity.name}.${field.name} must reference ids`);
+  }
+  const check = TYPE_CHECKS[field.type] ?? TYPE_CHECKS.json;
+  if (!check(value)) {
+    throw schemaError(`${entity.name}.${field.name} must be ${field.type}`);
+  }
+};
+
+// Versioned records of a snapshot collection are versions with clocks
+const hasVersions = (entity) =>
+  entity.strategy === 'versioned' && entity.sync === 'snapshot';
+
+const validateData = (entity, data) => {
+  if (!isPlainObject(data)) throw schemaError('Record data must be an object');
+  if (!isJson(data) || Object.hasOwn(data, '$type')) {
+    throw schemaError('Invalid record data');
+  }
+  for (const field of entity.fields.values()) {
+    checkValue(entity, field, data[field.name]);
+  }
+  if (!entity.isStrict) return;
+  const keys = Object.keys(data);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!entity.fields.has(key)) {
+      throw schemaError(`Unknown field ${entity.name}.${key}`);
+    }
+  }
+};
+
+// views.js
+
+const VIEW_EVENTS = ['change', 'delete', 'locked'];
+const READ_ENTITY_SNAPSHOT = Symbol('read entity snapshot');
+const LOCK_VIEW = Symbol('lock view');
+const OPEN_VIEW_EDIT = Symbol('open view edit');
+const CALL_LISTENER = Symbol('call listener');
+
+const conflictError = (message) => codedError('ECONFLICT', message);
+
+// The paths where two values differ, at the granularity of conflict
+// paths: objects compare per field, anything else as a whole
+const changedPaths = (before, after, place = [], found = []) => {
+  if (sameJson(before, after)) return found;
+  if (!isPlainObject(before) || !isPlainObject(after)) {
+    found.push(place);
+    return found;
+  }
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  for (const key of keys) {
+    const from = readField(before, [key]);
+    const to = readField(after, [key]);
+    changedPaths(from, to, place.concat(key), found);
+  }
+  return found;
+};
+
+const isPrefix = (short, long) => short.every((key, i) => long[i] === key);
+
+const overlaps = (a, b) =>
+  a.length <= b.length ? isPrefix(a, b) : isPrefix(b, a);
+
+// `target` takes the value `source` has at each path, or loses it
+const assignPaths = (target, source, paths) => {
+  for (const path of paths) {
+    let to = target;
+    const last = path.length - 1;
+    for (let i = 0; i < last; i++) {
+      const key = path[i];
+      if (!isPlainObject(to[key])) to[key] = {};
+      to = to[key];
+    }
+    const value = readField(source, path);
+    if (value === undefined) delete to[path[last]];
+    else to[path[last]] = copyJson(value);
+  }
+  return target;
+};
+
+const fieldAccessor = (name, field) => ({
+  get() {
+    return this.readField(name, field);
+  },
+  set(value) {
+    this.writeField(name, field, value);
+  },
+  enumerable: true,
+  configurable: true,
+});
+
+class Reference {
+  #storage = null;
+  #id = '';
+  #entity = '';
+
+  constructor(storage, id, entity) {
+    if (!isRecordId(id) || typeof entity !== 'string') {
+      throw new TypeError('Invalid reference');
+    }
+    this.#storage = storage;
+    this.#id = id;
+    this.#entity = entity;
+  }
+
+  get id() {
+    return this.#id;
+  }
+
+  get entity() {
+    return this.#entity;
+  }
+
+  async record(options = {}) {
+    const view = await this.#storage.record(this.#id, options);
+    if (view && view.entity !== this.#entity) return null;
+    return view;
+  }
+
+  toJSON() {
+    return this.#id;
+  }
+}
+
+const toReference = (storage, field, id) => {
+  if (id === undefined) return id;
+  if (!isRecordId(id)) return null;
+  return new Reference(storage, id, field.reference);
+};
+
+class Record {
+  #storage = null;
+  #id = '';
+  #entity = null;
+  #revision = '';
+  #data = null;
+  #pending = new Map();
+  #baseRevision = null;
+  #heads = [];
+  // The base of the pending edits: the heads shown when they began
+  #editHeads = null;
+  // While saves are in flight: the heads shown at the first edit made
+  // meanwhile, and the revisions that landed meanwhile
+  #saving = 0;
+  // Edits made during a save: the heads and data the view showed at the
+  // first of them, the fields they changed, and the paths each revision
+  // that landed after it changed
+  #savingEdit = null;
+  #savingShown = null;
+  #savingNames = new Set();
+  #landed = new Map();
+  #rebaseNext = false;
+  // Saves run one after another: each reads its snapshot, base and options
+  // once every earlier save of the view settled, and one with none before
+  // it reads them at once
+  #saves = null;
+  #isDisposed = false;
+  // A versioned view edits through a session on the heads it showed at
+  // its first pending change (D11.5); a reservation is a session of its own
+  #opening = null;
+  #session = null;
+  #renewing = false;
+  #reservation = null;
+  #listeners = new Map();
+  #isDeleted = false;
+  #isConflicted = false;
+  #isLocked = false;
+  #refreshing = null;
+
+  constructor(storage, entity, snapshot) {
+    this.#storage = storage;
+    this.#entity = entity;
+    this.#id = snapshot.id;
+    this.#revision = snapshot.revision;
+    this.#heads = snapshot.heads?.slice() ?? [];
+    this.#data = copyJson(snapshot.data);
+    this.#defineExtraFields();
+  }
+
+  // Schema fields live on the entity prototype; schema-free keys on instance
+  #defineExtraFields() {
+    const keys = Object.keys(this.#data ?? {});
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const isKnown = this.#entity.fields.has(key) || key in this;
+      if (!isKnown) Object.defineProperty(this, key, fieldAccessor(key, null));
+    }
+  }
+
+  get id() {
+    return this.#id;
+  }
+
+  get entity() {
+    return this.#entity.name;
+  }
+
+  get $type() {
+    return this.#entity.name;
+  }
+
+  get revision() {
+    return this.#revision;
+  }
+
+  get isDeleted() {
+    return this.#isDeleted;
+  }
+
+  #assertResolved() {
+    this.#assertOpen();
+    if (this.#isConflicted) {
+      throw conflictError(`Record ${this.#id} has competing heads`);
+    }
+  }
+
+  #disposedError() {
+    return codedError('ECLOSED', `Record view ${this.#id} is disposed`);
+  }
+
+  // A view of an encrypted record holds no data once it is locked with its
+  // store or disposed: the app reads a new view
+  #assertOpen() {
+    if (this.#isLocked) throw lockedError();
+    if (this.#isDisposed && this.#entity.encrypt) throw this.#disposedError();
+  }
+
+  readField(name, field) {
+    this.#assertResolved();
+    const value = this.#pending.has(name)
+      ? this.#pending.get(name).value
+      : this.#data?.[name];
+    if (!field?.reference) {
+      // Stored and pending values are already canonical JSON: copy only objects
+      const isObject = typeof value === 'object' && value !== null;
+      return isObject ? copyJson(value) : value;
+    }
+    if (!field.many || value === null || value === undefined) {
+      return toReference(this.#storage, field, value);
+    }
+    return value.map((id) => toReference(this.#storage, field, id));
+  }
+
+  writeField(name, field, value) {
+    this.#assertOpen();
+    if (this.#isDeleted) {
+      throw codedError('ENOTFOUND', `Record ${this.#id} is deleted`);
+    }
+    if (
+      typeof name !== 'string' ||
+      name === '$type' ||
+      RESERVED_KEYS.includes(name)
+    ) {
+      throw new TypeError('Invalid record field');
+    }
+    let next = value;
+    if (field?.reference && value !== null && value !== undefined) {
+      if (field.many && !Array.isArray(value)) {
+        throw new TypeError('Expected an array of references');
+      }
+      const convert = (item) => {
+        if (isRecordId(item)) return item;
+        const isReference = item instanceof Reference || item instanceof Record;
+        if (isReference && item.entity === field.reference) return item.id;
+        throw new TypeError('Expected a record, reference or id');
+      };
+      next = field.many ? value.map(convert) : convert(value);
+    }
+    const assigned = next === undefined ? undefined : copyJson(next);
+    if (this.#pending.size === 0) {
+      this.#baseRevision = this.#revision;
+      this.#editHeads = this.#heads.slice();
+      const isVersioned = this.#entity.strategy === 'versioned';
+      if (isVersioned && !this.#isDisposed) this.#prepareEdit(true);
+    } else {
+      this.#keepAlive();
+    }
+    if (this.#saving > 0) this.#noteSavingEdit(name);
+    this.#pending.set(name, { value: assigned });
+  }
+
+  #noteSavingEdit(name) {
+    if (!this.#savingEdit) {
+      this.#savingEdit = this.#heads.slice();
+      const shown = { ...this.#data };
+      for (const [key, { value }] of this.#pending) shown[key] = value;
+      this.#savingShown = shown;
+    }
+    this.#savingNames.add(name);
+  }
+
+  // Each change that starts pending edits moves the session to the heads
+  // the view shows then (`rebase`), so it never stays on a base this view
+  // already saved past. A save makes sure the session is live: an expired
+  // or released one opens again on the base of the pending edits, so a
+  // concurrent change still conflicts; a base gone meanwhile rejects with
+  // ECONFLICT and keeps them. Calls chain, and a save waits for them. A
+  // failure stays for that save to report
+  #prepareEdit(rebase) {
+    const storage = this.#storage;
+    this.#editHeads ??= this.#heads.slice();
+    const heads = this.#editHeads;
+    const previous = this.#opening ?? Promise.resolve(null);
+    const opening = previous
+      .catch(() => null)
+      .then((session) =>
+        storage[OPEN_VIEW_EDIT](this.#id, this.entity, heads, session, rebase),
+      );
+    opening.then(
+      (session) => {
+        if (this.#opening === opening) this.#session = session;
+      },
+      () => {
+        if (this.#opening === opening) this.#forgetEdit();
+      },
+    );
+    this.#opening = opening;
+  }
+
+  #forgetEdit() {
+    this.#opening = null;
+    this.#session = null;
+  }
+
+  // While edits go on, the session renews in its second half, so a long
+  // edit keeps its base; a save renews it too
+  #keepAlive() {
+    const session = this.#session;
+    if (!session || this.#renewing) return;
+    const remaining = session.expires - Date.now();
+    if (remaining <= 0 || remaining > EDIT_DURATION / 2) return;
+    this.#renewing = true;
+    const done = () => {
+      this.#renewing = false;
+    };
+    session.renew().then(done, done);
+  }
+
+  data() {
+    this.#assertResolved();
+    const result = { ...this.#data };
+    for (const [key, { value }] of this.#pending) {
+      if (value === undefined) delete result[key];
+      else result[key] = value;
+    }
+    return copyJson(result);
+  }
+
+  delta() {
+    this.#assertOpen();
+    const result = {};
+    for (const entry of this.#pending) {
+      const { value } = entry[1];
+      result[entry[0]] = value === undefined ? undefined : copyJson(value);
+    }
+    return result;
+  }
+
+  // A locked or disposed view never queues a save: it rejects at once
+  save() {
+    if (this.#isLocked || this.#isDisposed) return this.#saveNow();
+    const earlier = this.#saves;
+    const run = earlier ? earlier.then(() => this.#saveNow()) : this.#saveNow();
+    const settled = run.then(
+      () => {},
+      () => {},
+    );
+    this.#saves = settled;
+    settled.then(() => {
+      if (this.#saves === settled) this.#saves = null;
+    });
+    return run;
+  }
+
+  // A save queued when the view is disposed settles without writing
+  async #saveNow() {
+    this.#assertResolved();
+    if (this.#isDisposed) throw this.#disposedError();
+    if (this.#pending.size === 0) return this.#revision;
+    const snapshot = new Map(this.#pending);
+    // Pending values are private copies, and storage copies what it keeps
+    const delta = {};
+    for (const [name, { value }] of snapshot) delta[name] = value;
+    if (this.#saving === 0) {
+      this.#savingEdit = null;
+      this.#savingShown = null;
+      this.#savingNames.clear();
+      this.#landed.clear();
+    }
+    this.#saving++;
+    try {
+      const options = await this.#saveOptions();
+      const revision = await this.#write(delta, options);
+      if (revision === false) {
+        throw conflictError(`Record ${this.#id} changed concurrently`);
+      }
+      for (const entry of snapshot) {
+        const name = entry[0];
+        const isUnchanged = this.#pending.get(name) === entry[1];
+        if (isUnchanged) this.#pending.delete(name);
+      }
+      this.#baseRevision = this.#pending.size === 0 ? null : revision;
+      this.#afterSave(revision);
+      return revision;
+    } finally {
+      this.#saving--;
+    }
+  }
+
+  // Edits made during a save were made on the heads shown then. When
+  // another write that landed after them changed a path they changed, the
+  // save may have merged a change they never saw: the next save goes back
+  // to those heads, so the three-way merge sees it. Otherwise they go on
+  // from what the save wrote, each on the current value of its field
+  #afterSave(revision) {
+    if (this.#pending.size === 0) {
+      this.#editHeads = null;
+      return;
+    }
+    const edited = this.#savingEdit ? this.#savingPaths() : new Map();
+    const foreign = [];
+    for (const [other, paths] of this.#landed) {
+      if (other !== revision) foreign.push(...paths);
+    }
+    const isTouched = Array.from(edited.values()).some((paths) =>
+      paths.some((path) => foreign.some((other) => overlaps(path, other))),
+    );
+    if (isTouched) {
+      this.#editHeads = this.#savingEdit;
+      this.#rebaseNext = true;
+      return;
+    }
+    const isShown = !this.#isConflicted && this.#data !== null;
+    let isRebuilt = false;
+    for (const [name, paths] of isShown ? edited : []) {
+      const stored = this.#data[name];
+      const current = {};
+      if (stored !== undefined) current[name] = copyJson(stored);
+      const shown = this.#pending.get(name).value;
+      const value = assignPaths(current, { [name]: shown }, paths)[name];
+      if (sameJson(value, shown)) continue;
+      this.#pending.set(name, { value });
+      isRebuilt = true;
+    }
+    if (!this.#rebaseNext) this.#editHeads = this.#heads.slice();
+    // A rebuilt field shows another writer's change the view did not show
+    if (isRebuilt) {
+      this.#emit('change', { id: this.#id, revision: this.#revision });
+    }
+  }
+
+  // The paths each field still pending changed since the save started
+  #savingPaths() {
+    const result = new Map();
+    for (const name of this.#savingNames) {
+      const entry = this.#pending.get(name);
+      if (!entry) continue;
+      const before = this.#savingShown[name];
+      result.set(name, changedPaths(before, entry.value, [name]));
+    }
+    return result;
+  }
+
+  // A versioned view writes on its session's base, so a concurrent change
+  // merges or leaves the view conflicted; a mutable one on its revision
+  async #saveOptions() {
+    const { entity } = this;
+    if (this.#entity.strategy !== 'versioned') {
+      return { revision: this.#baseRevision, entity };
+    }
+    const rebase = this.#rebaseNext;
+    this.#rebaseNext = false;
+    this.#prepareEdit(rebase);
+    const session = await this.#opening;
+    return { edit: session.session, entity };
+  }
+
+  // A save whose session or base is gone reports it, and the next save
+  // opens a session again on the heads the view shows then
+  async #write(delta, options) {
+    try {
+      return await this.#storage.update(this.#id, delta, options);
+    } catch (error) {
+      const isGone = options.edit !== undefined && isGoneError(error);
+      if (isGone && this.#session?.session === options.edit) {
+        this.#session.release().catch(() => {});
+        this.#forgetEdit();
+      }
+      throw error;
+    }
+  }
+
+  // An advisory reservation of the whole record, never a write lock;
+  // `dispose` releases it
+  async reserve(options = {}) {
+    this.#assertOpen();
+    const { duration, signal } = options;
+    const settings = { reserve: true, duration, signal, entity: this.entity };
+    const session = await this.#storage.edit(this.#id, settings);
+    if (this.#isDisposed) {
+      await session.release();
+      return session;
+    }
+    const previous = this.#reservation;
+    this.#reservation = session;
+    if (previous) await previous.release();
+    return session;
+  }
+
+  // The conflict of a versioned record, or null
+  conflict(options = {}) {
+    this.#assertOpen();
+    return this.#storage.conflict(this.#id, options);
+  }
+
+  // Sessions end with the view, the edit session once a save in flight is
+  // done with it; a failure only leaves them to expire
+  #releaseSessions() {
+    const opening = this.#opening;
+    const reservation = this.#reservation;
+    this.#forgetEdit();
+    this.#reservation = null;
+    const release = (session) => session?.release().catch(() => {});
+    const saved = this.#saves ?? Promise.resolve();
+    if (opening) saved.then(() => opening.then(release, () => {}));
+    release(reservation);
+  }
+
+  async delete() {
+    const options = { entity: this.entity, revision: this.#revision };
+    return this.#storage.delete(this.#id, options);
+  }
+
+  async refresh(options = {}) {
+    this.#assertOpen();
+    const { signal } = options;
+    const storage = this.#storage;
+    const pending = storage[READ_ENTITY_SNAPSHOT](
+      this.#id,
+      this.entity,
+      signal,
+    );
+    this.#refreshing = pending;
+    try {
+      const snapshot = await pending;
+      if (this.#refreshing !== pending) return;
+      // The snapshot contains a private copy for the view to keep.
+      if (snapshot) this.#applySnapshot(snapshot, undefined, (data) => data);
+      else this.applyDelete();
+    } catch (error) {
+      if (this.#refreshing === pending && error?.code === 'ECONFLICT') {
+        this.#isConflicted = true;
+      }
+      throw error;
+    } finally {
+      if (this.#refreshing === pending) this.#refreshing = null;
+    }
+  }
+
+  applyCommit(snapshot, event) {
+    this.#refreshing = null;
+    this.#applySnapshot(snapshot, event, copyJson);
+  }
+
+  #applySnapshot(snapshot, event, own) {
+    const isConflicted =
+      this.#entity.strategy === 'versioned' &&
+      (snapshot.data === null || snapshot.heads?.length > 1);
+    const isCurrent =
+      this.#revision === snapshot.revision &&
+      this.#isConflicted === isConflicted &&
+      !this.#isDeleted;
+    if (isCurrent) return;
+    if (this.#saving > 0 && this.#savingEdit) {
+      const paths = changedPaths(this.#data, snapshot.data);
+      this.#landed.set(snapshot.revision, paths);
+    }
+    this.#isDeleted = false;
+    this.#isConflicted = isConflicted;
+    this.#revision = snapshot.revision;
+    this.#heads = snapshot.heads?.slice() ?? [];
+    this.#data = isConflicted ? null : own(snapshot.data);
+    this.#defineExtraFields();
+    this.#emit(
+      'change',
+      event ?? { id: this.#id, revision: snapshot.revision },
+    );
+  }
+
+  applyDelete(event) {
+    this.#refreshing = null;
+    if (this.#isDeleted) return;
+    this.#isDeleted = true;
+    this.#isConflicted = false;
+    this.#data = null;
+    this.#pending.clear();
+    this.#baseRevision = null;
+    this.#emit('delete', event ?? { id: this.#id });
+  }
+
+  on(name, listener) {
+    if (!VIEW_EVENTS.includes(name)) {
+      throw new TypeError(`Unknown event ${name}`);
+    }
+    if (typeof listener !== 'function') throw new TypeError('Invalid listener');
+    nestedSet(this.#listeners, name).add(listener);
+    return this;
+  }
+
+  off(name, listener) {
+    if (listener) this.#listeners.get(name)?.delete(listener);
+    else this.#listeners.delete(name);
+    return this;
+  }
+
+  // Every value the view holds, also those a save in flight compares
+  #dropData() {
+    this.#refreshing = null;
+    this.#data = null;
+    this.#pending.clear();
+    this.#baseRevision = null;
+    this.#savingEdit = null;
+    this.#savingShown = null;
+    this.#savingNames.clear();
+    this.#landed.clear();
+  }
+
+  // A later lock does not reach a disposed view, so an encrypted one drops
+  // its data here
+  dispose() {
+    this.#isDisposed = true;
+    if (this.#entity.encrypt) this.#dropData();
+    this.#listeners.clear();
+    this.#releaseSessions();
+    this.#storage.releaseView(this.#id, this);
+  }
+
+  // The store locked: drop decrypted and pending data, tell listeners once
+  // and stop receiving changes
+  [LOCK_VIEW]() {
+    if (this.#isLocked) return;
+    this.#isLocked = true;
+    this.#dropData();
+    this.#emit('locked', { id: this.#id });
+    this.dispose();
+  }
+
+  #emit(name, event) {
+    const listeners = this.#listeners.get(name);
+    if (!listeners) return;
+    const storage = this.#storage;
+    for (const listener of listeners) storage[CALL_LISTENER](listener, event);
+  }
+}
+
+const viewClasses = new WeakMap();
+
+const viewClassOf = (entity) => {
+  let ViewClass = viewClasses.get(entity);
+  if (ViewClass) return ViewClass;
+  ViewClass = class extends Record {};
+  for (const field of entity.fields.values()) {
+    const accessor = fieldAccessor(field.name, field);
+    Object.defineProperty(ViewClass.prototype, field.name, accessor);
+  }
+  viewClasses.set(entity, ViewClass);
+  return ViewClass;
+};
+
+const createView = (storage, entity, snapshot) => {
+  const ViewClass = viewClassOf(entity);
+  return new ViewClass(storage, entity, snapshot);
+};
+
+class Collection {
+  #storage = null;
+  #name = '';
+
+  constructor(storage, name) {
+    this.#storage = storage;
+    this.#name = name;
+  }
+
+  get name() {
+    return this.#name;
+  }
+
+  async insert(data, options = {}) {
+    const entity = this.#name;
+    const id = await this.#storage.insert(data, { ...options, entity });
+    return this.#storage.record(id);
+  }
+
+  // Whether id is a live record of this collection, for has and delete
+  async #owns(id) {
+    const meta = await this.#storage.metadata(id);
+    return meta?.entity === this.#name && !meta.deleted;
+  }
+
+  async get(id) {
+    const snapshot = await this.#storage[READ_ENTITY_SNAPSHOT](id, this.#name);
+    return snapshot ? snapshot.data : null;
+  }
+
+  has(id) {
+    return this.#owns(id);
+  }
+
+  async set(id, data, options = {}) {
+    return this.#storage.set(id, data, { ...options, entity: this.#name });
+  }
+
+  async update(id, delta, options = {}) {
+    return this.#storage.update(id, delta, { ...options, entity: this.#name });
+  }
+
+  async delete(id) {
+    const isOwned = await this.#owns(id);
+    if (!isOwned) return false;
+    const result = await this.#storage.delete(id, { entity: this.#name });
+    return result !== false;
+  }
+
+  async record(id, options = {}) {
+    const view = await this.#storage.record(id, options);
+    return view?.entity === this.#name ? view : null;
+  }
+
+  query(query = {}) {
+    return this.#storage.query({ ...query, entity: this.#name });
+  }
+}
+
 // crypto.js
 
 const CRYPTO_FRAME_VERSION = 1;
@@ -7714,6 +12857,2629 @@ const verifyInclusion = async ({ leaf, index, size, path, root }) => {
   return sn === 0 && hash === root;
 };
 
+// permissions.js
+
+const SELECTORS = ['scope', 'entity', 'namespace', 'prefix'];
+const RIGHTS = ['read', 'write', 'delete'];
+const RULE_KEYS = SELECTORS.concat(RIGHTS, ['ids', 'fields']);
+
+const accessDenied = () => codedError('EACCESS', 'Globalstorage access denied');
+
+// Metacom names the calling connection client on servers and peer on peers
+const clientOf = (context) => context?.client ?? context?.peer ?? null;
+
+const isGrantValue = (value) => {
+  if (value === null) return true;
+  const type = typeof value;
+  if (type === 'number') return Number.isFinite(value);
+  return type === 'string' || type === 'boolean';
+};
+
+const checkFields = (fields) => {
+  if (!isPlainObject(fields)) return false;
+  const keys = Object.keys(fields);
+  for (let i = 0; i < keys.length; i++) {
+    if (!isGrantValue(fields[keys[i]])) return false;
+  }
+  return true;
+};
+
+const checkRule = (rule) => {
+  if (!isPlainObject(rule)) return false;
+  const keys = Object.keys(rule);
+  for (let i = 0; i < keys.length; i++) {
+    if (!RULE_KEYS.includes(keys[i])) return false;
+  }
+  for (let i = 0; i < SELECTORS.length; i++) {
+    const value = rule[SELECTORS[i]];
+    if (value !== undefined && typeof value !== 'string') return false;
+  }
+  for (let i = 0; i < RIGHTS.length; i++) {
+    const value = rule[RIGHTS[i]];
+    if (value !== undefined && typeof value !== 'boolean') return false;
+  }
+  const { ids, fields, namespace } = rule;
+  const isIds = Array.isArray(ids) && ids.every((id) => typeof id === 'string');
+  if (ids !== undefined && !isIds) return false;
+  if (fields !== undefined && !checkFields(fields)) return false;
+  const isRecordRule = rule.scope !== undefined || rule.entity !== undefined;
+  const isMixed =
+    namespace !== undefined && (isRecordRule || fields !== undefined);
+  return !isMixed;
+};
+
+// Sessions keep a private, checked copy of the caller's rules. A rule
+// key outside the selectors and rights, such as the removed `sync`, fails
+const copyPolicy = (rules) => {
+  const policy = Array.isArray(rules) ? structuredClone(rules) : null;
+  if (policy === null) throw new TypeError('Permission rules are required');
+  if (policy.every(checkRule)) return policy;
+  throw new TypeError('Unsupported or invalid permission rule');
+};
+
+const matchesRecord = (rule, resource) => {
+  if (rule.namespace !== undefined) return false;
+  if (rule.entity !== undefined && rule.entity !== resource.entity) {
+    return false;
+  }
+  if (rule.scope !== undefined && rule.scope !== resource.scope) return false;
+  if (rule.ids !== undefined && !rule.ids.includes(resource.id)) return false;
+  return rule.prefix === undefined || resource.id.startsWith(rule.prefix);
+};
+
+const matchesBinary = (rule, resource) => {
+  const isRecordRule = rule.entity !== undefined || rule.scope !== undefined;
+  if (isRecordRule || rule.fields !== undefined) return false;
+  const { namespace } = resource;
+  if (rule.namespace !== undefined && rule.namespace !== namespace) {
+    return false;
+  }
+  const id = binaryIdentity(resource);
+  if (id === null || (rule.ids !== undefined && !rule.ids.includes(id))) {
+    return false;
+  }
+  return rule.prefix === undefined || id.startsWith(rule.prefix);
+};
+
+const matchesFields = (fields, data) => {
+  if (!isPlainObject(data)) return false;
+  const keys = Object.keys(fields);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!Object.hasOwn(data, key) || data[key] !== fields[key]) return false;
+  }
+  return true;
+};
+
+const grantsRight = (rule, operation) => rule[operation] === true;
+
+// The caller names the category: a resource's own fields never select it
+const recordAllows = (rule, operation, resource, data) => {
+  if (!grantsRight(rule, operation)) return false;
+  if (!matchesRecord(rule, resource)) return false;
+  if (rule.fields === undefined) return true;
+  return data !== undefined && matchesFields(rule.fields, data);
+};
+
+const binaryAllows = (rule, operation, ref) =>
+  grantsRight(rule, operation) && matchesBinary(rule, ref);
+
+const anyRule = (rules, allows, operation, resource, data) => {
+  for (let i = 0; i < rules.length; i++) {
+    if (allows(rules[i], operation, resource, data)) return true;
+  }
+  return false;
+};
+
+// The application attests which replica holds a grant (D11.3); the label
+// grants nothing and is never read from a message
+const replicaOf = (options) => {
+  const { replica } = options;
+  if (replica === undefined) return null;
+  if (!isReplicaLabel(replica)) throw new TypeError('Invalid replica');
+  return replica;
+};
+
+// A grant that requires an upload of its own keeps the drafts of its
+// transfers by namespace, identity and size, so they are its own
+const uploadsOf = (options) => {
+  const { requireUpload } = options;
+  if (requireUpload === undefined || requireUpload === false) return null;
+  if (requireUpload === true) return new Map();
+  throw new TypeError('Invalid upload option');
+};
+
+class GrantSession {
+  token = '';
+  replica = null;
+  client = null;
+  cipher = null;
+  rules = [];
+  uploads = null;
+  controller = new AbortController();
+  release = null;
+
+  constructor(token, rules, options) {
+    this.token = token;
+    this.replica = replicaOf(options);
+    this.uploads = uploadsOf(options);
+    this.rules = rules;
+    this.validate = options.validate;
+    this.filter = options.filter;
+    this.resource = options.resource;
+    this.verifyBinary = options.verifyBinary;
+    this.publishedBinary = options.publishedBinary;
+    this.client = options.client ?? null;
+    this.cipher = options.cipher ?? null;
+  }
+}
+
+const createAccess = (session) => {
+  const { signal } = session.controller;
+  const { rules } = session;
+  const permit = (operation, resource, data) => {
+    if (signal.aborted) return false;
+    return anyRule(rules, recordAllows, operation, resource, data);
+  };
+  // Whether some rule grants the right on the record for some data: a check
+  // that needs no data, never stricter than permit
+  const mayPermit = (operation, resource) => {
+    if (signal.aborted) return false;
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      if (grantsRight(rule, operation) && matchesRecord(rule, resource)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const permitBinary = (operation, ref) => {
+    if (signal.aborted) return false;
+    return anyRule(rules, binaryAllows, operation, ref, undefined);
+  };
+  // Content grants release only the checked current snapshot; ancestry and
+  // historical deltas need an identity grant
+  const allowHistory = (resource) =>
+    !session.filter && permit('read', resource, undefined);
+  const needsData =
+    Boolean(session.filter) ||
+    rules.some((rule) => rule.read && rule.fields !== undefined);
+  const assert = (operation, resource, data) => {
+    if (!permit(operation, resource, data)) throw accessDenied();
+  };
+  const token = session.token;
+  const cipher = session.cipher;
+  const canRead = async (meta, data) => {
+    if (!permit('read', meta, data)) return false;
+    const allowed = session.filter ? await session.filter(meta, data) : true;
+    return allowed === true && !signal.aborted;
+  };
+  const validate = async (meta, data, previous) => {
+    if (session.validate) {
+      const ok = await session.validate(meta, data, previous);
+      if (ok !== true) throw accessDenied();
+    }
+    signal.throwIfAborted();
+  };
+  const binary = async (operation, ref) => {
+    if (!isSegment(ref?.namespace)) throw accessDenied();
+    if (!permitBinary(operation, ref)) throw accessDenied();
+    if (session.resource) {
+      const ok = await session.resource(operation, ref);
+      if (ok !== true) throw accessDenied();
+    }
+    signal.throwIfAborted();
+  };
+  return {
+    token,
+    replica: session.replica,
+    signal,
+    cipher,
+    permit,
+    mayPermit,
+    canRead,
+    hasReadFilter: !!session.filter,
+    hasValidator: !!session.validate,
+    allowHistory,
+    needsData,
+    assert,
+    validate,
+    binary,
+    verifyBinary: session.verifyBinary,
+    publishedBinary: session.publishedBinary,
+    uploads: session.uploads,
+  };
+};
+
+class Permissions {
+  #sessions = new Map();
+  #clients = new WeakMap();
+
+  #watch(client) {
+    if (typeof client?.on !== 'function') return;
+    const watched = this.#clients.get(client);
+    if (watched) {
+      watched.count++;
+      return;
+    }
+    const close = () => this.revokeClient(client);
+    try {
+      client.on('close', close);
+    } catch (error) {
+      // Metacom's emitter can add the listener before it rejects the call.
+      client.off?.('close', close);
+      throw error;
+    }
+    this.#clients.set(client, { count: 1, close });
+  }
+
+  #unwatch(client) {
+    const watched = this.#clients.get(client);
+    if (!watched || --watched.count > 0 || !client.off) return;
+    this.#clients.delete(client);
+    client.off('close', watched.close);
+  }
+
+  grant(rules, options = {}) {
+    if (rules?.length === 0) {
+      throw new TypeError('Permission rules are required');
+    }
+    const policy = copyPolicy(rules);
+    options.signal?.throwIfAborted();
+    const token = crypto.randomUUID() + crypto.randomUUID();
+    const session = new GrantSession(token, policy, options);
+    this.#watch(session.client);
+    this.#sessions.set(token, session);
+    const { signal } = options;
+    if (signal) {
+      const revoke = () => this.revoke(token);
+      signal.addEventListener('abort', revoke, { once: true });
+      session.release = () => signal.removeEventListener('abort', revoke);
+    }
+    return token;
+  }
+
+  revoke(token) {
+    const session = this.#sessions.get(token);
+    if (!session) return false;
+    this.#sessions.delete(token);
+    if (session.release) session.release();
+    this.#unwatch(session.client);
+    session.controller.abort(accessDenied());
+    return true;
+  }
+
+  revokeClient(client) {
+    let count = 0;
+    for (const session of this.#sessions.values()) {
+      if (session.client === client && this.revoke(session.token)) count++;
+    }
+    return count;
+  }
+
+  use(token, context) {
+    const session = this.#sessions.get(token);
+    const client = clientOf(context);
+    if (!session || client === null) throw accessDenied();
+    if (session.client !== null && session.client !== client) {
+      throw accessDenied();
+    }
+    if (session.client === null) {
+      this.#watch(client);
+      session.client = client;
+    }
+    return createAccess(session);
+  }
+
+  // Local access object for a direct peer attached without a token exchange
+  static local(rules, options = {}) {
+    options.signal?.throwIfAborted();
+    const policy = copyPolicy(rules);
+    const session = new GrantSession('', policy, options);
+    if (options.signal) {
+      // Capture only the controller: a long-lived signal must not pin rules
+      const { controller } = session;
+      const abort = () => controller.abort(accessDenied());
+      options.signal.addEventListener('abort', abort, { once: true });
+    }
+    return createAccess(session);
+  }
+}
+
+// editing.js
+
+const EDITS_FOLDER = 'edits';
+const EDITS_LOCK = 'edits';
+const EDIT_FORMAT = 1;
+const EDIT_DURATION = 600000;
+const EDIT_MAX_DURATION = 3600000;
+const EDIT_LOCAL_LIMIT = 1024;
+const EDIT_REPLICA_LIMIT = 64;
+const EDIT_REMOTE_LIMIT = 4096;
+const EDIT_BASE_LIMIT = 16;
+const EDIT_LIST_IDS = 64;
+const EDIT_LIST_ENTRIES = 64;
+const EDIT_KNOWN_LIMIT = 1024;
+const EDIT_SCOPE_LENGTH = 1024;
+const EDIT_ENTITY_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const EDIT_ORIGINS = ['local', 'remote'];
+// `local`: a `local` collection, never sent; `pending`: the uplink has not
+// acknowledged the current base and expiry; `released`: released here, the
+// uplink release is still to be sent
+const EDIT_REMOTE_STATES = ['local', 'pending', 'acknowledged', 'released'];
+const EDIT_ENTRY_KEYS = [
+  'format',
+  'session',
+  'origin',
+  'id',
+  'entity',
+  'scope',
+  'replica',
+  'base',
+  'started',
+  'expires',
+  'duration',
+  'reserve',
+  'remote',
+];
+const EDIT_REGISTRATION_KEYS = [
+  'session',
+  'replica',
+  'started',
+  'expires',
+  'reserve',
+];
+const EDIT_REQUEST_KEYS = {
+  register: [
+    'op',
+    'session',
+    'id',
+    'entity',
+    'scope',
+    'base',
+    'duration',
+    'reserve',
+  ],
+  renew: ['op', 'session', 'duration'],
+  release: ['op', 'session'],
+  list: ['op', 'ids'],
+};
+
+// Errors of a session or a base that is gone: a view opens its session
+// again after one
+const goneErrors = new WeakSet();
+
+const goneError = (error) => {
+  goneErrors.add(error);
+  return error;
+};
+
+const isGoneError = (error) => goneErrors.has(error);
+
+const unknownEditSession = () =>
+  goneError(new TypeError('Unknown edit session'));
+
+const editLimitError = () =>
+  codedError('ELIMIT', 'Edit registration limit reached');
+
+const editNotFound = () => codedError('ENOTFOUND', 'Edit session not found');
+
+const invalidEditing = () => codedError('EPROTOCOL', 'Invalid editing request');
+
+const editBaseUnavailable = () =>
+  goneError(codedError('ECONFLICT', 'Edit base is no longer available'));
+
+const isEditDuration = (value) =>
+  Number.isSafeInteger(value) && value > 0 && value <= EDIT_MAX_DURATION;
+
+const isEditEntity = (value) =>
+  typeof value === 'string' && EDIT_ENTITY_NAME.test(value);
+
+const isEditScope = (value) =>
+  typeof value === 'string' &&
+  value.length <= EDIT_SCOPE_LENGTH &&
+  isJson(value);
+
+// Revision hashes or version ids for versions, null for a mutable record
+const isEditBase = (base) =>
+  base === null || isSortedDigests(base, EDIT_BASE_LIMIT);
+
+const checkEditDuration = (duration) => {
+  if (isEditDuration(duration)) return duration;
+  throw new RangeError('Invalid edit duration');
+};
+
+const isEditEntry = (entry) => {
+  if (!hasExactKeys(entry, EDIT_ENTRY_KEYS)) return false;
+  const isShaped =
+    entry.format === EDIT_FORMAT &&
+    isUuid(entry.session) &&
+    EDIT_ORIGINS.includes(entry.origin) &&
+    isRecordId(entry.id) &&
+    isEditEntity(entry.entity) &&
+    isEditScope(entry.scope) &&
+    isReplicaLabel(entry.replica);
+  if (!isShaped || !isEditBase(entry.base)) return false;
+  const isTimed =
+    isNatural(entry.started) &&
+    isNatural(entry.expires) &&
+    isEditDuration(entry.duration);
+  const isRemote = entry.origin === 'remote';
+  const remoteState = isRemote
+    ? entry.remote === 'acknowledged'
+    : EDIT_REMOTE_STATES.includes(entry.remote);
+  return isTimed && typeof entry.reserve === 'boolean' && remoteState;
+};
+
+const isWireRegistration = (item) =>
+  hasExactKeys(item, EDIT_REGISTRATION_KEYS) &&
+  isUuid(item.session) &&
+  isReplicaLabel(item.replica) &&
+  isNatural(item.started) &&
+  isNatural(item.expires) &&
+  typeof item.reserve === 'boolean';
+
+const wireRegistration = (entry) => ({
+  session: entry.session,
+  replica: entry.replica,
+  started: entry.started,
+  expires: entry.expires,
+  reserve: entry.reserve,
+});
+
+const parseRegistrations = (list) => {
+  const isList = Array.isArray(list) && list.length <= EDIT_LIST_ENTRIES;
+  if (!isList || !list.every(isWireRegistration)) throw invalidEditing();
+  return list.map(wireRegistration);
+};
+
+const parseRegisterReply = (reply) => {
+  const isReply =
+    hasExactKeys(reply, ['expires', 'others']) && isNatural(reply.expires);
+  if (!isReply) throw invalidEditing();
+  return parseRegistrations(reply.others);
+};
+
+const parseListReply = (reply, ids) => {
+  if (!isPlainObject(reply)) throw invalidEditing();
+  const result = new Map();
+  const keys = Object.keys(reply);
+  for (let i = 0; i < keys.length; i++) {
+    const id = keys[i];
+    if (!ids.includes(id)) throw invalidEditing();
+    result.set(id, parseRegistrations(reply[id]));
+  }
+  return result;
+};
+
+const viewRegistration = (entry, origin) => ({
+  ...wireRegistration(entry),
+  origin,
+});
+
+// Reservations first, then the oldest: a capped reply keeps the warnings
+const byReservation = (a, b) =>
+  Number(b.reserve) - Number(a.reserve) ||
+  a.started - b.started ||
+  (a.session < b.session ? -1 : Number(a.session > b.session));
+
+const freezeEntry = (entry) => {
+  const base = entry.base === null ? null : Object.freeze(entry.base.slice());
+  return Object.freeze({ ...entry, base });
+};
+
+const editResource = (entry) => ({
+  id: entry.id,
+  entity: entry.entity,
+  scope: entry.scope,
+});
+
+const isLiveEntry = (entry, now) =>
+  entry.expires > now && entry.remote !== 'released';
+
+// Expiry ends every registration, local or remote, whichever process
+// opened it: a closed tab or a crash leaves nothing behind for good
+const isPurgeable = (entry, now) => entry.expires <= now;
+
+const checkRequest = (request) => {
+  const op = request?.op;
+  const isKnown =
+    typeof op === 'string' && Object.hasOwn(EDIT_REQUEST_KEYS, op);
+  if (!isKnown || !hasExactKeys(request, EDIT_REQUEST_KEYS[op])) {
+    throw invalidEditing();
+  }
+  const hasSession = op === 'list' || isUuid(request.session);
+  const needsDuration = op === 'register' || op === 'renew';
+  const { duration } = request;
+  const isDuration = Number.isSafeInteger(duration) && duration > 0;
+  if (!hasSession || (needsDuration && !isDuration)) throw invalidEditing();
+};
+
+const checkRegisterRequest = (request) => {
+  const isTarget =
+    isRecordId(request.id) &&
+    isEditEntity(request.entity) &&
+    isEditScope(request.scope) &&
+    isEditBase(request.base);
+  if (!isTarget || typeof request.reserve !== 'boolean') {
+    throw invalidEditing();
+  }
+};
+
+const checkListRequest = ({ ids }) => {
+  const isList =
+    Array.isArray(ids) &&
+    ids.length > 0 &&
+    ids.length <= EDIT_LIST_IDS &&
+    ids.every(isRecordId);
+  if (!isList) throw invalidEditing();
+};
+
+// Fail closed: a check allows only with exactly `true`
+const isAllowed = async (check, resource) => {
+  const allowed = await check(resource);
+  return allowed === true;
+};
+
+const readableEntries = async (entries, peer) => {
+  const visible = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (await isAllowed(peer.canRead, editResource(entry))) {
+      visible.push(entry);
+    }
+  }
+  return visible.toSorted(byReservation).slice(0, EDIT_LIST_ENTRIES);
+};
+
+const matchesBaseKind = (base, target) => {
+  if (target.strategy === 'versioned') return base !== null;
+  return target.strategy === 'mutable' && base === null;
+};
+
+const registerOperation = async (registry, request, peer) => {
+  checkRegisterRequest(request);
+  const resource = editResource(request);
+  const canWrite = await isAllowed(peer.canWrite, resource);
+  if (!canWrite) throw accessDenied();
+  const target = await peer.describe(resource);
+  if (!target || target.local !== false) throw accessDenied();
+  if (!matchesBaseKind(request.base, target)) throw invalidEditing();
+  const entry = await registry.registerRemote(peer.replica, request);
+  const others = registry.registrations(request.id, request.session);
+  const visible = await readableEntries(others, peer);
+  return { expires: entry.expires, others: visible.map(wireRegistration) };
+};
+
+const renewOperation = async (registry, request, peer) => {
+  const entry = registry.remoteEntry(peer.replica, request.session);
+  const canWrite = await isAllowed(peer.canWrite, editResource(entry));
+  if (!canWrite) throw accessDenied();
+  const renewed = await registry.renewRemote(peer.replica, request);
+  return { expires: renewed.expires };
+};
+
+const releaseOperation = (registry, request, peer) =>
+  registry.releaseRemote(peer.replica, request.session);
+
+const listOperation = async (registry, request, peer) => {
+  checkListRequest(request);
+  const reply = Object.create(null);
+  const ids = Array.from(new Set(request.ids));
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i];
+    const entries = registry.registrations(id, '');
+    const visible = await readableEntries(entries, peer);
+    if (visible.length > 0) reply[id] = visible.map(wireRegistration);
+  }
+  return reply;
+};
+
+const EDITING_OPERATIONS = {
+  register: registerOperation,
+  renew: renewOperation,
+  release: releaseOperation,
+  list: listOperation,
+};
+
+// Serves one decoded `editing` route request. `peer` carries the attested
+// replica of the grant and its checks: `canWrite` and `canRead` on
+// `{ id, entity, scope }`, and `describe` resolving that target to
+// `{ strategy, local }`, or null when it does not exist as named
+const editingRoute = async (registry, request, peer) => {
+  if (!isReplicaLabel(peer?.replica)) throw accessDenied();
+  checkRequest(request);
+  const operation = EDITING_OPERATIONS[request.op];
+  return operation(registry, request, peer);
+};
+
+// The parents of a write made with an edit session: its stored base, or
+// ECONFLICT when any of it is gone, so the caller keeps its draft
+const editParents = async (registry, session, id, isStored) => {
+  const { base } = registry.own(session, id);
+  if (base === null) return null;
+  for (let i = 0; i < base.length; i++) {
+    const stored = await isStored(base[i]);
+    if (stored !== true) throw editBaseUnavailable();
+  }
+  return base;
+};
+
+class EditSession {
+  #registry = null;
+  #session = '';
+  #last = null;
+
+  constructor(registry, entry) {
+    this.#registry = registry;
+    this.#session = entry.session;
+    this.#last = entry;
+  }
+
+  #entry() {
+    const entry = this.#registry.sessionOf(this.#session);
+    if (entry) this.#last = entry;
+    return entry ?? this.#last;
+  }
+
+  get session() {
+    return this.#session;
+  }
+
+  get id() {
+    return this.#last.id;
+  }
+
+  get entity() {
+    return this.#last.entity;
+  }
+
+  get scope() {
+    return this.#last.scope;
+  }
+
+  get base() {
+    const { base } = this.#entry();
+    return base === null ? null : base.slice();
+  }
+
+  get started() {
+    return this.#last.started;
+  }
+
+  get expires() {
+    return this.#entry().expires;
+  }
+
+  get reserve() {
+    return this.#last.reserve;
+  }
+
+  get remote() {
+    const entry = this.#registry.sessionOf(this.#session);
+    return entry ? entry.remote : 'released';
+  }
+
+  get others() {
+    const all = this.#registry.editing(this.#last.id);
+    return all.filter((item) => item.session !== this.#session);
+  }
+
+  renew(options = {}) {
+    return this.#registry.renew(this.#session, options);
+  }
+
+  release() {
+    return this.#registry.release(this.#session);
+  }
+}
+
+// Advisory edit registrations: this replica's sessions (`origin: 'local'`),
+// those that clients registered here (`origin: 'remote'`), both kept in
+// `edits/`, and what the uplink reported (in memory). Nothing here refuses
+// or delays a write: write paths reach only their own session through
+// `own`, and retention only reads `bases`.
+//
+// Lock: `files.lock('edits')`, local to this context, held only around a
+// memory update and at most one file operation: a purge takes it once per
+// file it removes. It is never held across a remote call, and never taken
+// before the records lock, so callers holding `records` may enter it
+class EditRegistry {
+  #files = null;
+  #replica = '';
+  #now = null;
+  #changed = null;
+  #entries = new Map();
+  #records = new Map();
+  #replicas = new Map();
+  #remote = 0;
+  #known = new Map();
+  #attempted = new Set();
+  #send = null;
+  #onError = null;
+  // The file removals a full table started, which a purge waits for
+  #removals = Promise.resolve();
+  // The uplink sends of each session: the one running and the one waiting
+  // for it, which every later request joins
+  #sending = new Map();
+
+  constructor(files, options = {}) {
+    if (!isReplicaLabel(options.replica)) {
+      throw new TypeError('Invalid replica');
+    }
+    this.#files = files;
+    this.#replica = options.replica;
+    this.#now = options.now ?? Date.now;
+    this.#changed = options.changed ?? null;
+    this.#onError = options.onError ?? null;
+  }
+
+  get replica() {
+    return this.#replica;
+  }
+
+  get size() {
+    return this.#entries.size;
+  }
+
+  get #local() {
+    return this.#entries.size - this.#remote;
+  }
+
+  // A damaged file never fails the storage: it is removed and returned as
+  // an ECORRUPT error, as damaged progress files are. Its session is lost,
+  // which costs only the base it kept and its notice to others
+  async load() {
+    const names = await this.#files.list(EDITS_FOLDER);
+    const now = this.#now();
+    const problems = [];
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      const session = jsonStem(name);
+      if (session === '') continue;
+      const entry = await readJsonOrNull(this.#files, EDITS_FOLDER, name);
+      if (!isEditEntry(entry) || entry.session !== session) {
+        const message = `Edit registration is malformed: ${name}`;
+        problems.push(codedError('ECORRUPT', message));
+        await this.#files.remove(EDITS_FOLDER, name);
+        continue;
+      }
+      if (isPurgeable(entry, now)) {
+        await this.#files.remove(EDITS_FOLDER, name);
+        continue;
+      }
+      // A send before the restart may have reached the uplink
+      if (entry.remote !== 'local') this.#attempted.add(session);
+      this.#add(freezeEntry(entry));
+    }
+    return problems;
+  }
+
+  #locked(task) {
+    return this.#files.lock(EDITS_LOCK, 'exclusive', task);
+  }
+
+  #add(entry) {
+    this.#entries.set(entry.session, entry);
+    nestedSet(this.#records, entry.id).add(entry.session);
+    if (entry.origin === 'local') return;
+    this.#remote++;
+    const count = this.#replicas.get(entry.replica) ?? 0;
+    this.#replicas.set(entry.replica, count + 1);
+  }
+
+  #drop(entry) {
+    this.#entries.delete(entry.session);
+    const sessions = this.#records.get(entry.id);
+    sessions.delete(entry.session);
+    if (sessions.size === 0) this.#records.delete(entry.id);
+    if (entry.origin === 'local') return;
+    this.#remote--;
+    const count = this.#replicas.get(entry.replica) - 1;
+    if (count === 0) this.#replicas.delete(entry.replica);
+    else this.#replicas.set(entry.replica, count);
+  }
+
+  // Entries are frozen and replaced, never changed: memory follows the file
+  async #store(entry) {
+    await this.#write(entry);
+    return this.#put(entry);
+  }
+
+  #write(entry) {
+    const name = `${entry.session}.json`;
+    return writeJsonState(this.#files, EDITS_FOLDER, name, entry);
+  }
+
+  #put(entry) {
+    const previous = this.#entries.get(entry.session);
+    if (previous) this.#drop(previous);
+    const stored = freezeEntry(entry);
+    this.#add(stored);
+    return stored;
+  }
+
+  async #erase(entry) {
+    await this.#files.remove(EDITS_FOLDER, `${entry.session}.json`);
+    this.#drop(entry);
+    this.#attempted.delete(entry.session);
+  }
+
+  // Memory only, under the lock: the files go later by `#removeFiles`
+  #dropExpired() {
+    const now = this.#now();
+    const dropped = [];
+    for (const entry of this.#entries.values()) {
+      if (!isPurgeable(entry, now)) continue;
+      this.#drop(entry);
+      this.#attempted.delete(entry.session);
+      dropped.push(entry.session);
+    }
+    for (const entry of this.#known) {
+      const live = entry[1].filter((item) => item.expires > now);
+      if (live.length === 0) this.#known.delete(entry[0]);
+      else this.#known.set(entry[0], live);
+    }
+    return dropped;
+  }
+
+  // One file at a time, each in its own short hold of the lock: there the
+  // session is checked to be gone still, so a removal never takes the file
+  // of a session stored again. A failed removal is reported; the file
+  // left behind expired, and the next load drops it
+  async #removeFiles(sessions) {
+    for (let i = 0; i < sessions.length; i++) {
+      const session = sessions[i];
+      try {
+        await this.#locked(async () => {
+          if (this.#entries.has(session)) return;
+          await this.#files.remove(EDITS_FOLDER, `${session}.json`);
+        });
+      } catch (error) {
+        this.#report(error);
+      }
+    }
+  }
+
+  #report(error) {
+    if (!this.#onError) return;
+    try {
+      this.#onError(error);
+    } catch (failure) {
+      throwLater(failure);
+    }
+  }
+
+  // A purge that a full table needs removes its files in the background
+  #purgeLater() {
+    const dropped = this.#dropExpired();
+    if (dropped.length === 0) return;
+    const removals = this.#removals.then(() => this.#removeFiles(dropped));
+    this.#removals = removals;
+  }
+
+  #notify(entry) {
+    if (!this.#changed) return;
+    try {
+      this.#changed(editResource(entry));
+    } catch (error) {
+      throwLater(error);
+    }
+  }
+
+  sessionOf(session) {
+    const entry = typeof session === 'string' && this.#entries.get(session);
+    const isOwn = entry && entry.origin === 'local';
+    return isOwn && entry.remote !== 'released' ? entry : null;
+  }
+
+  // This replica's own unreleased session of the record, also expired
+  // until a purge drops it. The only registry call a write path makes
+  own(session, id) {
+    const entry = this.sessionOf(session);
+    if (!entry || entry.id !== id) throw unknownEditSession();
+    const base = entry.base === null ? null : entry.base.slice();
+    return { id, entity: entry.entity, scope: entry.scope, base };
+  }
+
+  // Bases that retention keeps: unexpired local and remote registrations
+  bases(id) {
+    const sessions = this.#records.get(id);
+    if (!sessions) return [];
+    const now = this.#now();
+    const found = new Set();
+    for (const session of sessions) {
+      const entry = this.#entries.get(session);
+      if (!isLiveEntry(entry, now) || entry.base === null) continue;
+      for (let i = 0; i < entry.base.length; i++) found.add(entry.base[i]);
+    }
+    return Array.from(found).sort();
+  }
+
+  // Unexpired registrations stored here, except one session
+  registrations(id, except) {
+    const sessions = this.#records.get(id);
+    if (!sessions) return [];
+    const now = this.#now();
+    const result = [];
+    for (const session of sessions) {
+      const entry = this.#entries.get(session);
+      if (session !== except && isLiveEntry(entry, now)) result.push(entry);
+    }
+    return result;
+  }
+
+  // The record of this replica's unreleased session of `id`, or null: the
+  // uplink session refreshes only the registrations of records edited here
+  localTarget(id) {
+    const sessions = this.#records.get(id);
+    if (!sessions) return null;
+    for (const session of sessions) {
+      const entry = this.sessionOf(session);
+      if (entry) return editResource(entry);
+    }
+    return null;
+  }
+
+  // Every known registration of the record: stored here and reported by
+  // the uplink, unexpired
+  editing(id) {
+    const now = this.#now();
+    const stored = this.registrations(id, '');
+    const result = stored.map((entry) => viewRegistration(entry, entry.origin));
+    const seen = new Set(stored.map((entry) => entry.session));
+    const known = this.#known.get(id) ?? [];
+    for (let i = 0; i < known.length; i++) {
+      const item = known[i];
+      const isShown = seen.has(item.session) || item.expires <= now;
+      if (!isShown) result.push(viewRegistration(item, 'uplink'));
+    }
+    return result.toSorted(byReservation);
+  }
+
+  remember(id, registrations) {
+    const now = this.#now();
+    const live = registrations.filter((item) => item.expires > now);
+    this.#known.delete(id);
+    if (live.length === 0) return;
+    trimOldest(this.#known, EDIT_KNOWN_LIMIT - 1);
+    this.#known.set(id, live);
+  }
+
+  attach(send) {
+    if (typeof send !== 'function') throw new TypeError('Invalid edit send');
+    this.#send = send;
+    return () => {
+      if (this.#send === send) this.#send = null;
+    };
+  }
+
+  async open(target, options = {}) {
+    const { id, entity, scope, base, local } = target;
+    const duration = checkEditDuration(options.duration ?? EDIT_DURATION);
+    const reserve = options.reserve ?? false;
+    const isTarget =
+      isRecordId(id) &&
+      isEditEntity(entity) &&
+      isEditScope(scope) &&
+      isEditBase(base) &&
+      typeof local === 'boolean';
+    if (!isTarget) throw new TypeError('Invalid edit target');
+    if (typeof reserve !== 'boolean') throw new TypeError('Invalid reserve');
+    options.signal?.throwIfAborted();
+    const entry = await this.#locked(async () => {
+      if (this.#local >= EDIT_LOCAL_LIMIT) this.#purgeLater();
+      if (this.#local >= EDIT_LOCAL_LIMIT) throw editLimitError();
+      const now = this.#now();
+      return this.#store({
+        format: EDIT_FORMAT,
+        session: createUuid(),
+        origin: 'local',
+        id,
+        entity,
+        scope,
+        replica: this.#replica,
+        base: base === null ? null : base.slice(),
+        started: now,
+        expires: now + duration,
+        duration,
+        reserve,
+        remote: local ? 'local' : 'pending',
+      });
+    });
+    this.#notify(entry);
+    if (entry.remote === 'pending') this.#queue(entry.session, 'register');
+    return new EditSession(this, entry);
+  }
+
+  // A session's sends go to the uplink strictly in order, each after the
+  // previous one settled: a release never overtakes its registration and
+  // leaves it behind there. At most one send runs and one waits: requests
+  // made meanwhile join the waiting one, which reads the session when it
+  // runs. Only `flush` waits: opening, renewing and releasing a session
+  // never wait on the network
+  #queue(session, kind, signal = null) {
+    let sends = this.#sending.get(session);
+    if (!sends) {
+      sends = { running: null, waiting: null };
+      this.#sending.set(session, sends);
+    }
+    const joined = sends.waiting;
+    if (joined) {
+      joined.kinds.add(kind);
+      // A send that more than one signal asked for runs to its end
+      if (joined.signal !== signal) joined.signal = null;
+      return untilAborted(joined.done, signal);
+    }
+    const waiting = { kinds: new Set([kind]), signal, done: null };
+    const previous = sends.running ?? Promise.resolve();
+    waiting.done = previous.then(() => {
+      sends.waiting = null;
+      sends.running = waiting.done;
+      return this.#sendNow(session, waiting.kinds, waiting.signal);
+    });
+    sends.waiting = waiting;
+    const settle = () => {
+      if (sends.running === waiting.done) sends.running = null;
+      const isIdle = !sends.running && !sends.waiting;
+      if (isIdle && this.#sending.get(session) === sends) {
+        this.#sending.delete(session);
+      }
+    };
+    waiting.done.then(settle, settle);
+    return untilAborted(waiting.done, signal);
+  }
+
+  // Each send reads the session as it is when its turn comes: a released
+  // one is released there, a pending one registered, or renewed when only
+  // renewals asked for it
+  async #sendNow(session, kinds, signal) {
+    const entry = this.#entries.get(session);
+    if (entry?.remote === 'released') {
+      await this.#sendRelease(entry, signal);
+      return;
+    }
+    if (entry?.origin !== 'local' || entry.remote !== 'pending') return;
+    const isRenewal = !kinds.has('register');
+    if (isRenewal) await this.#renewRemote(entry, signal);
+    else await this.#register(entry, signal);
+  }
+
+  // Sends the current base and expiry; a failure leaves the session pending
+  async #register(entry, signal) {
+    const send = this.#send;
+    const remaining = entry.expires - this.#now();
+    if (!send || remaining <= 0) return;
+    this.#attempted.add(entry.session);
+    const request = {
+      op: 'register',
+      session: entry.session,
+      id: entry.id,
+      entity: entry.entity,
+      scope: entry.scope,
+      base: entry.base,
+      duration: Math.min(remaining, EDIT_MAX_DURATION),
+      reserve: entry.reserve,
+    };
+    try {
+      const reply = await untilAborted(send(request, { signal }), signal);
+      const others = parseRegisterReply(reply);
+      const isCurrent = await this.#acknowledge(entry);
+      if (isCurrent) this.remember(entry.id, others);
+    } catch {
+      // ignore: the session stays pending until the next flush
+    }
+  }
+
+  #acknowledge(sent) {
+    return this.#locked(async () => {
+      const entry = this.#entries.get(sent.session);
+      const isSame =
+        entry?.remote === 'pending' &&
+        entry.expires === sent.expires &&
+        entry.reserve === sent.reserve &&
+        sameJson(entry.base, sent.base);
+      if (!isSame) return false;
+      await this.#store({ ...entry, remote: 'acknowledged' });
+      return true;
+    });
+  }
+
+  // Resolves with the session before and after the change
+  #update(session, change) {
+    return this.#locked(async () => {
+      const previous = this.sessionOf(session);
+      if (!previous) throw unknownEditSession();
+      const next = change(previous, this.#now());
+      const entry = await this.#store({ ...previous, ...next });
+      return { previous, entry };
+    });
+  }
+
+  async renew(session, options = {}) {
+    const requested = options.duration;
+    if (requested !== undefined) checkEditDuration(requested);
+    const { previous, entry } = await this.#update(session, (current, now) => {
+      const duration = requested ?? current.duration;
+      const remote = current.remote === 'local' ? 'local' : 'pending';
+      return { expires: now + duration, duration, remote };
+    });
+    this.#notify(entry);
+    if (entry.remote === 'local') return entry.expires;
+    const kind = previous.remote === 'acknowledged' ? 'renew' : 'register';
+    this.#queue(session, kind);
+    return entry.expires;
+  }
+
+  // An uplink that no longer knows the session gets it registered again
+  async #renewRemote(entry, signal) {
+    const send = this.#send;
+    if (!send) return;
+    const { session, duration } = entry;
+    const request = { op: 'renew', session, duration };
+    try {
+      const reply = await untilAborted(send(request, { signal }), signal);
+      const isReply =
+        hasExactKeys(reply, ['expires']) && isNatural(reply.expires);
+      if (isReply) await this.#acknowledge(entry);
+    } catch (error) {
+      if (error?.code === 'ENOTFOUND') await this.#register(entry, signal);
+    }
+  }
+
+  // After a write with the session: its base moves to the new head and it
+  // renews. May run under the records lock, so the uplink is told later.
+  // Memory moves with the commit even when the file write fails, which
+  // rejects after the session advanced: the next write takes the new base
+  async advance(session, id, base) {
+    if (!isEditBase(base)) throw new TypeError('Invalid edit base');
+    let failure = null;
+    const entry = await this.#locked(async () => {
+      const current = this.sessionOf(session);
+      if (!current || current.id !== id) throw unknownEditSession();
+      const isLocal = current.remote === 'local';
+      const advanced = this.#put({
+        ...current,
+        base: base === null ? null : base.slice(),
+        expires: this.#now() + current.duration,
+        remote: isLocal ? 'local' : 'pending',
+      });
+      try {
+        await this.#write(advanced);
+      } catch (error) {
+        failure = error;
+      }
+      return advanced;
+    });
+    this.#notify(entry);
+    if (entry.remote === 'pending') this.#queue(session, 'register');
+    if (failure) throw failure;
+    return entry;
+  }
+
+  // After a restart: the publication frontier names the base that its
+  // committed write moved the session to, which a crash before the session
+  // file kept from it. Resolves with whether the session changed
+  settle(session, id, base) {
+    if (!isEditBase(base)) throw new TypeError('Invalid edit base');
+    return this.#locked(async () => {
+      const current = this.sessionOf(session);
+      const isBehind = current?.id === id && !sameJson(current.base, base);
+      if (!isBehind) return false;
+      const isLocal = current.remote === 'local';
+      const remote = isLocal ? 'local' : 'pending';
+      await this.#store({ ...current, base: base.slice(), remote });
+      return true;
+    });
+  }
+
+  async release(session) {
+    const released = await this.#locked(async () => {
+      const entry = this.sessionOf(session);
+      if (!entry) return null;
+      const isSent = this.#attempted.has(session);
+      if (entry.remote === 'local' || !isSent) {
+        await this.#erase(entry);
+        return entry;
+      }
+      return this.#store({ ...entry, remote: 'released' });
+    });
+    if (!released) return false;
+    this.#notify(released);
+    if (released.remote === 'released') this.#queue(session, 'release');
+    return true;
+  }
+
+  async #sendRelease(entry, signal) {
+    const send = this.#send;
+    if (!send) return;
+    const request = { op: 'release', session: entry.session };
+    try {
+      await untilAborted(send(request, { signal }), signal);
+      await this.#locked(async () => {
+        const current = this.#entries.get(entry.session);
+        if (current?.remote === 'released') await this.#erase(current);
+      });
+    } catch {
+      // ignore: the release is sent again at the next flush
+    }
+  }
+
+  // Sends what the uplink has not acknowledged: pending registrations and
+  // renewals as `register`, and releases
+  async flush(signal) {
+    const entries = Array.from(this.#entries.values());
+    for (let i = 0; i < entries.length; i++) {
+      signal?.throwIfAborted();
+      const entry = this.#entries.get(entries[i].session);
+      if (entry?.remote === 'pending') {
+        await this.#queue(entry.session, 'register', signal);
+      }
+      if (entry?.remote === 'released') {
+        await this.#queue(entry.session, 'release', signal);
+      }
+    }
+  }
+
+  // Asks the uplink for the registrations of these records
+  async refresh(ids, signal) {
+    const send = this.#send;
+    if (!send) throw codedError('ENOTCONN', 'No uplink for edit sessions');
+    const request = { op: 'list', ids: Array.from(new Set(ids)) };
+    checkListRequest(request);
+    const reply = await untilAborted(send(request, { signal }), signal);
+    const found = parseListReply(reply, request.ids);
+    for (let i = 0; i < request.ids.length; i++) {
+      const id = request.ids[i];
+      this.remember(id, found.get(id) ?? []);
+    }
+  }
+
+  // Resolves with the count of expired registrations dropped, once their
+  // files and those of earlier purges are gone
+  async purge() {
+    const dropped = await this.#locked(async () => this.#dropExpired());
+    await this.#removeFiles(dropped);
+    await this.#removals;
+    return dropped.length;
+  }
+
+  // Server side: a client's registration of its own session
+  registerRemote(replica, request) {
+    const duration = Math.min(request.duration, EDIT_MAX_DURATION);
+    return this.#locked(async () => {
+      const found = this.#entries.get(request.session);
+      // An expired one is replaced: the file is written over below
+      if (found && isPurgeable(found, this.#now())) this.#drop(found);
+      const previous = this.#entries.get(request.session);
+      if (previous) {
+        const isTheirs =
+          previous.origin === 'remote' && previous.replica === replica;
+        if (!isTheirs) throw accessDenied();
+        const isSameRecord =
+          previous.id === request.id &&
+          previous.entity === request.entity &&
+          previous.scope === request.scope;
+        if (!isSameRecord) throw invalidEditing();
+      } else {
+        this.#checkRemoteLimits(replica);
+      }
+      const now = this.#now();
+      const entry = await this.#store({
+        format: EDIT_FORMAT,
+        session: request.session,
+        origin: 'remote',
+        id: request.id,
+        entity: request.entity,
+        scope: request.scope,
+        replica,
+        base: request.base === null ? null : request.base.slice(),
+        started: previous?.started ?? now,
+        expires: now + duration,
+        duration,
+        reserve: request.reserve,
+        remote: 'acknowledged',
+      });
+      this.#notify(entry);
+      return entry;
+    });
+  }
+
+  #checkRemoteLimits(replica) {
+    const isFull = () =>
+      (this.#replicas.get(replica) ?? 0) >= EDIT_REPLICA_LIMIT ||
+      this.#remote >= EDIT_REMOTE_LIMIT;
+    if (isFull()) this.#purgeLater();
+    if (isFull()) throw editLimitError();
+  }
+
+  // An unexpired registration of this replica's, else ENOTFOUND or EACCESS
+  remoteEntry(replica, session) {
+    const entry = this.#entries.get(session);
+    if (!entry || !isLiveEntry(entry, this.#now())) throw editNotFound();
+    const isTheirs = entry.origin === 'remote' && entry.replica === replica;
+    if (!isTheirs) throw accessDenied();
+    return entry;
+  }
+
+  renewRemote(replica, request) {
+    return this.#locked(async () => {
+      const entry = this.remoteEntry(replica, request.session);
+      const duration = Math.min(request.duration, EDIT_MAX_DURATION);
+      const expires = this.#now() + duration;
+      const renewed = await this.#store({ ...entry, expires, duration });
+      this.#notify(renewed);
+      return renewed;
+    });
+  }
+
+  // Idempotent: an unknown or expired session is already released
+  releaseRemote(replica, session) {
+    return this.#locked(async () => {
+      const entry = this.#entries.get(session);
+      if (!entry) return true;
+      if (isPurgeable(entry, this.#now())) {
+        await this.#erase(entry);
+        return true;
+      }
+      const isTheirs = entry.origin === 'remote' && entry.replica === replica;
+      if (!isTheirs) throw accessDenied();
+      await this.#erase(entry);
+      this.#notify(entry);
+      return true;
+    });
+  }
+}
+
+// conflicts.js
+
+const CONFLICT_DOMAIN = 'gs:conflict:1';
+const CONFLICTS_FOLDER = 'conflicts';
+const CONFLICT_FORMAT = 1;
+const CONFLICT_PAGE = 100;
+const CONFLICT_MAX_PAGE = 1024;
+const CONFLICT_ORIGINS = ['local', 'remote', 'unknown'];
+const CONFLICT_ANNOTATION_KEYS = [
+  'format',
+  'id',
+  'heads',
+  'origins',
+  'stale',
+  'kept',
+  'since',
+];
+const REFUSED_FOLDER = 'refused';
+// Entries of a page looked up at once
+const REFUSED_LOOKUPS = 16;
+const REFUSED_KEYS = [
+  'id',
+  'entity',
+  'scope',
+  'revision',
+  'code',
+  'message',
+  'peer',
+  'source',
+  'direction',
+  'time',
+];
+const REFUSED_DIRECTIONS = ['pull', 'push'];
+const UNATTENDED_POLICIES = ['automatic', 'keep-both'];
+const INTERACTIVE_POLICIES = ['manual', 'prefer-local', 'prefer-remote'];
+// The side a three-way merge takes at a conflicting path
+const MERGE_BASE = 0;
+const MERGE_LEFT = 1;
+const MERGE_RIGHT = 2;
+const PREFERRED_ORIGIN = {
+  'prefer-local': 'local',
+  'prefer-remote': 'remote',
+  'prefer-authority': 'local',
+};
+
+const conflictChanged = () => codedError('ECONFLICT', 'Conflict changed');
+
+const unresolvedConflict = () =>
+  codedError('ECONFLICT', 'Conflict cannot be merged automatically');
+
+const strategyNotApplicable = () =>
+  codedError('EINVALID', 'Conflict strategy does not apply');
+
+const ambiguousPreference = () =>
+  codedError('EINVALID', 'Preferred version is ambiguous');
+
+// Binds the record to the conflicting versions (D11.9)
+const conflictKey = (record, heads) => {
+  const { id, entity, scope } = record;
+  const sorted = heads.toSorted();
+  return digest(CONFLICT_DOMAIN, [id, entity, scope, sorted]);
+};
+
+const isOrigins = (origins, heads) => {
+  if (!isPlainObject(origins)) return false;
+  const keys = Object.keys(origins);
+  if (keys.length !== heads.length) return false;
+  for (let i = 0; i < heads.length; i++) {
+    const origin = origins[heads[i]];
+    if (!CONFLICT_ORIGINS.includes(origin)) return false;
+  }
+  return true;
+};
+
+const isAnnotation = (annotation) => {
+  if (!hasExactKeys(annotation, CONFLICT_ANNOTATION_KEYS)) return false;
+  const { heads, since } = annotation;
+  const isHeads = isSortedDigests(heads) && heads.length > 1;
+  return (
+    annotation.format === CONFLICT_FORMAT &&
+    isRecordId(annotation.id) &&
+    isHeads &&
+    isOrigins(annotation.origins, heads) &&
+    typeof annotation.stale === 'boolean' &&
+    typeof annotation.kept === 'boolean' &&
+    isNatural(since)
+  );
+};
+
+const sameConflictHeads = (a, b) =>
+  a.length === b.length && a.every((head, i) => head === b[i]);
+
+const hasCommonHead = (a, b) => a.some((head) => b.includes(head));
+
+// Paths are reported within the record value; the whole record is `[]`
+const valuePath = (path) => (path[0] === 'value' ? path.slice(1) : []);
+
+const mergeConflictStates = (base, left, right, side) => {
+  const found = [];
+  const pick = (...sides) => sides[side];
+  const state = mergeRevisionValue(base, left, right, [], found, pick);
+  const paths = found.map(valuePath);
+  return { state, paths, isValid: isRevisionState(state) };
+};
+
+const stateView = (revision, state) => ({
+  revision,
+  value: state.present ? copyJson(state.value) : null,
+  deleted: !state.present,
+});
+
+const annotationFor = (annotation, heads) => {
+  const isCurrent = annotation && sameConflictHeads(annotation.heads, heads);
+  return isCurrent ? annotation : null;
+};
+
+const loadHeadStates = async (heads, graph) => {
+  const states = new Map();
+  for (let i = 0; i < heads.length; i++) {
+    const state = await graph.state(heads[i]);
+    if (!state) throw historyChanged();
+    states.set(heads[i], state);
+  }
+  return states;
+};
+
+// A strict merge base of two heads, else the reason there is none
+const findConflictBase = async (heads, graph) => {
+  if (heads.length !== 2) {
+    return { base: null, state: null, reason: 'ambiguous' };
+  }
+  const found = await graph.base(heads[0], heads[1]);
+  if (!found.base) return { base: null, state: null, reason: found.reason };
+  const state = await graph.state(found.base);
+  if (!state) return { base: null, state: null, reason: 'missing' };
+  return { base: found.base, state, reason: '' };
+};
+
+// Everything known about a versioned conflict. `record` is
+// `{ id, entity, scope, heads }`; `graph` reads the versions:
+// `state(hash)` → `{ present, value }` or null when not stored, and
+// `base(left, right)` → `{ base, reason }`, the strict merge base of the
+// record's sync policy (the unique LCA under `history`, the witnessed base
+// under `snapshot`)
+const analyzeConflict = async (record, annotation, graph) => {
+  const heads = record.heads.toSorted();
+  if (heads.length < 2) return null;
+  const key = await conflictKey(record, heads);
+  const states = await loadHeadStates(heads, graph);
+  const found = await findConflictBase(heads, graph);
+  let paths = [[]];
+  let merged = null;
+  let reason = found.reason;
+  if (found.base) {
+    const left = states.get(heads[0]);
+    const right = states.get(heads[1]);
+    const result = mergeConflictStates(found.state, left, right, MERGE_BASE);
+    paths = result.isValid ? result.paths : [[]];
+    const isPresent = result.isValid && result.state.present;
+    merged = isPresent ? result.state : null;
+    reason = paths.length > 0 ? 'conflict' : '';
+  }
+  return {
+    record: { id: record.id, entity: record.entity, scope: record.scope },
+    key,
+    heads,
+    states,
+    base: found.base,
+    baseState: found.state,
+    reason,
+    paths,
+    merged,
+    annotation: annotationFor(annotation, heads),
+  };
+};
+
+const originOf = (analysis, head) =>
+  analysis.annotation?.origins[head] ?? 'unknown';
+
+const conflictDescriptor = (analysis) => {
+  const { record, key, reason, annotation, base, baseState } = analysis;
+  const heads = analysis.heads.map((revision) => {
+    const view = stateView(revision, analysis.states.get(revision));
+    return { ...view, origin: originOf(analysis, revision) };
+  });
+  return {
+    id: record.id,
+    entity: record.entity,
+    scope: record.scope,
+    key,
+    reason,
+    stale: annotation?.stale ?? false,
+    kept: annotation?.kept ?? false,
+    since: annotation?.since ?? null,
+    heads,
+    base: base ? stateView(base, baseState) : null,
+    merged: analysis.merged ? copyJson(analysis.merged.value) : null,
+    paths: analysis.paths.map((path) => path.slice()),
+  };
+};
+
+// The input of a resolver: no time, no replica, no origin, so a
+// deterministic resolver gives the same result on every replica
+const resolverInput = (analysis) => {
+  const { record, base, baseState } = analysis;
+  const heads = analysis.heads.map((revision) =>
+    stateView(revision, analysis.states.get(revision)),
+  );
+  return freezeRecord({
+    id: record.id,
+    entity: record.entity,
+    scope: record.scope,
+    base: base ? stateView(base, baseState) : null,
+    heads,
+    paths: analysis.paths.map((path) => path.slice()),
+  });
+};
+
+const automaticState = (analysis) => {
+  const hasMerge = analysis.base !== null && analysis.paths.length === 0;
+  if (!hasMerge) return null;
+  if (analysis.merged) return analysis.merged;
+  return { present: false };
+};
+
+// Identical competing states converge under every policy (N4)
+const identicalState = (analysis) => {
+  const first = analysis.states.get(analysis.heads[0]);
+  for (let i = 1; i < analysis.heads.length; i++) {
+    const state = analysis.states.get(analysis.heads[i]);
+    if (!sameJson(first, state)) return null;
+  }
+  return first;
+};
+
+const resolutionState = (output) => {
+  if (output === null || output === undefined) return null;
+  if (hasExactKeys(output, ['deleted']) && output.deleted === true) {
+    return { present: false };
+  }
+  const hasValue =
+    hasExactKeys(output, ['value']) && output.value !== undefined;
+  if (!hasValue || !isJson(output.value)) {
+    throw new TypeError('Invalid conflict resolution');
+  }
+  return { present: true, value: copyJson(output.value) };
+};
+
+const preferredHead = (analysis, origin, prefer) => {
+  if (prefer !== undefined) {
+    if (!analysis.heads.includes(prefer)) throw strategyNotApplicable();
+    return prefer;
+  }
+  const isPreferred = (head) => originOf(analysis, head) === origin;
+  const matching = analysis.heads.filter(isPreferred);
+  if (matching.length !== 1) throw ambiguousPreference();
+  return matching[0];
+};
+
+// Compatible changes first, then the preferred head at each conflicting
+// path; without a base, or where the merge cannot hold a state (an edit
+// against a deletion), the preferred head as a whole
+const preferredState = (analysis, head) => {
+  const whole = analysis.states.get(head);
+  if (analysis.base === null) return whole;
+  const left = analysis.states.get(analysis.heads[0]);
+  const right = analysis.states.get(analysis.heads[1]);
+  const side = head === analysis.heads[0] ? MERGE_LEFT : MERGE_RIGHT;
+  const merged = mergeConflictStates(analysis.baseState, left, right, side);
+  return merged.isValid ? merged.state : whole;
+};
+
+// `identical`: the heads hold the same state, which converges without
+// authorship (a version without a dot under `snapshot`)
+const decided = (analysis, state, identical = false) => ({
+  kept: false,
+  state,
+  parents: analysis.heads.slice(),
+  identical,
+});
+
+const resolveAutomatic = async (analysis) => {
+  if (analysis.heads.length !== 2) throw strategyNotApplicable();
+  const state = automaticState(analysis);
+  if (!state) throw unresolvedConflict();
+  return decided(analysis, state);
+};
+
+const resolveManual = async (analysis, options) => {
+  const { value } = options;
+  if (value === undefined || !isJson(value)) {
+    throw new TypeError('Manual resolution requires a value');
+  }
+  return decided(analysis, { present: true, value: copyJson(value) });
+};
+
+const resolvePreferred = async (analysis, options) => {
+  const origin = PREFERRED_ORIGIN[options.strategy];
+  const head = preferredHead(analysis, origin, options.prefer);
+  return decided(analysis, preferredState(analysis, head));
+};
+
+// Only the authority's own path is built: on the authority replica its
+// local heads are the authority's versions; anywhere else it does not apply
+const resolveAuthority = async (analysis, options, context) => {
+  if (context.authority !== 'self') throw strategyNotApplicable();
+  return resolvePreferred(analysis, options);
+};
+
+const resolveKeepBoth = async (analysis) => ({
+  kept: true,
+  state: null,
+  parents: analysis.heads.slice(),
+  identical: false,
+});
+
+const resolveCustom = async (analysis, options, context) => {
+  if (analysis.heads.length !== 2) throw strategyNotApplicable();
+  const merged = automaticState(analysis);
+  if (merged) return decided(analysis, merged);
+  const input = resolverInput(analysis);
+  const state = await context.resolvers.run(options.resolver, input);
+  return state ? decided(analysis, state) : null;
+};
+
+const RESOLUTIONS = {
+  automatic: resolveAutomatic,
+  manual: resolveManual,
+  'prefer-local': resolvePreferred,
+  'prefer-remote': resolvePreferred,
+  'prefer-authority': resolveAuthority,
+  'keep-both': resolveKeepBoth,
+  custom: resolveCustom,
+};
+
+// A user's decision on an analyzed conflict. Resolves with null when a
+// resolver keeps the heads, `{ kept: true }` for keep-both, or the state to
+// write with `parents` equal to the heads. `context.authority` is 'none',
+// 'self' (this replica signs as the collection authority) or 'other'.
+// A resolver is application code: call this outside the records lock and
+// check the key again under it before writing
+const decideResolution = async (analysis, options, context) => {
+  const { key, strategy } = options;
+  if (!analysis || key !== analysis.key) throw conflictChanged();
+  if (!Object.keys(RESOLUTIONS).includes(strategy)) {
+    throw new TypeError('Unknown conflict strategy');
+  }
+  return RESOLUTIONS[strategy](analysis, options, context);
+};
+
+// Unattended reconciliation of two competing heads under an entity policy:
+// `automatic`, `keep-both` or `{ custom }`, without running a resolver.
+// Resolves with `{ decision }`, the state to write with `parents` equal to
+// the heads, with `{ input }` when a custom resolver should decide over a
+// strict base, or null to keep both heads. Takes no lock, and a resolver
+// runs where the caller holds none
+const reconcilePlan = async (policy, record, graph) => {
+  if (record.heads.length !== 2 || policy === 'prefer-authority') return null;
+  const analysis = await analyzeConflict(record, null, graph);
+  const identical = identicalState(analysis);
+  if (identical) return { decision: decided(analysis, identical, true) };
+  if (policy === 'keep-both') return null;
+  const merged = automaticState(analysis);
+  if (merged) return { decision: decided(analysis, merged) };
+  if (policy === 'automatic' || analysis.base === null) return null;
+  const parents = analysis.heads.slice();
+  return { input: resolverInput(analysis), parents, resolver: policy.custom };
+};
+
+// A refused automatic merge, reported as `error`: it names the record that
+// keeps both heads and carries the refusal as its cause and code
+const mergeRefusal = (record, cause) => {
+  const message = `Automatic merge of record ${record.id} refused`;
+  const error = codedError(cause?.code, message, { cause });
+  error.id = record.id;
+  error.entity = record.entity;
+  return error;
+};
+
+// Runs a planned custom resolver: a throw or null keeps both heads, and a
+// throw is reported (fail closed)
+const runResolver = async (plan, resolvers, onError) => {
+  try {
+    const state = await resolvers.run(plan.resolver, plan.input);
+    if (!state) return null;
+    return { kept: false, state, parents: plan.parents, identical: false };
+  } catch (error) {
+    onError?.(error);
+    return null;
+  }
+};
+
+// `custom` runs only over a strict base: resolvers that disagree leave two
+// resolutions with two common ancestors, an ambiguous base, so the next
+// pair stays a conflict and nothing loops
+const reconcile = async (policy, record, graph, options = {}) => {
+  const plan = await reconcilePlan(policy, record, graph);
+  if (!plan) return null;
+  if (plan.decision) return plan.decision;
+  return runResolver(plan, options.resolvers, options.onError);
+};
+
+const checkResolver = (resolver) => {
+  if (typeof resolver !== 'function') {
+    throw new TypeError('Invalid conflict resolvers');
+  }
+};
+
+// The entity option `conflicts`, checked against the registered resolvers
+const conflictPolicyOf = (entity, resolvers) => {
+  const { strategy, authority } = entity;
+  const conflicts = entity.conflicts ?? undefined;
+  if (strategy !== 'versioned') {
+    if (conflicts === undefined) return null;
+    throw schemaError('Conflict policy requires versioned records');
+  }
+  if (authority) {
+    const isAuthority =
+      conflicts === undefined || conflicts === 'prefer-authority';
+    if (isAuthority) return 'prefer-authority';
+    throw schemaError('Authority collections resolve by their authority');
+  }
+  if (conflicts === undefined) return 'automatic';
+  if (UNATTENDED_POLICIES.includes(conflicts)) return conflicts;
+  if (INTERACTIVE_POLICIES.includes(conflicts)) {
+    throw schemaError('Conflict policy needs a user');
+  }
+  const isCustom =
+    hasExactKeys(conflicts, ['custom']) && typeof conflicts.custom === 'string';
+  if (!isCustom) throw schemaError('Invalid conflict policy');
+  if (!resolvers.has(conflicts.custom)) {
+    throw schemaError('Unknown conflict resolver');
+  }
+  return { custom: conflicts.custom };
+};
+
+const checkPageCursor = (cursor) => {
+  if (cursor === undefined || cursor === null) return '';
+  if (isDigest(cursor)) return cursor;
+  throw new TypeError('Invalid page cursor');
+};
+
+const checkPageLimit = (limit = CONFLICT_PAGE) => {
+  const isLimit =
+    Number.isSafeInteger(limit) && limit > 0 && limit <= CONFLICT_MAX_PAGE;
+  if (!isLimit) throw new RangeError('Invalid page limit');
+  return limit;
+};
+
+// Files `<slot>.json` of a folder in slot order after `cursor`; `load`
+// gives an item or null for one that is gone or damaged
+const slotPage = async (files, folder, query, load) => {
+  const after = checkPageCursor(query.cursor);
+  const size = checkPageLimit(query.limit);
+  const names = await files.list(folder);
+  const slots = [];
+  for (let i = 0; i < names.length; i++) {
+    const slot = jsonStem(names[i]);
+    if (isDigest(slot) && slot > after) slots.push(slot);
+  }
+  const chosen = slots.sort().slice(0, size);
+  const items = [];
+  for (let i = 0; i < chosen.length; i++) {
+    const item = await load(`${chosen[i]}.json`);
+    if (item) items.push(item);
+  }
+  const isFull = chosen.length === size && slots.length > size;
+  return { items, cursor: isFull ? chosen[size - 1] : null };
+};
+
+const matchesConflictQuery = (meta, query) =>
+  (query.entity === undefined || query.entity === meta.entity) &&
+  (query.scope === undefined || query.scope === meta.scope);
+
+const isText = (value) => typeof value === 'string';
+
+const isRefusedEntry = (entry) =>
+  hasExactKeys(entry, REFUSED_KEYS) &&
+  isRecordId(entry.id) &&
+  isText(entry.entity) &&
+  isText(entry.scope) &&
+  (entry.revision === null || isDigest(entry.revision)) &&
+  isText(entry.code) &&
+  isText(entry.message) &&
+  isText(entry.peer) &&
+  isText(entry.source) &&
+  REFUSED_DIRECTIONS.includes(entry.direction) &&
+  isNatural(entry.time);
+
+// One entry per record and direction: a pull and a push can refuse the
+// same record for different reasons
+const refusedName = async (id, direction) => {
+  const name = await digest('gs:refused:1', [direction, id]);
+  return `${name}.json`;
+};
+
+// Local application code registered at open: never code from a message
+class ConflictResolvers {
+  #resolvers = new Map();
+
+  constructor(resolvers = {}) {
+    if (!isPlainObject(resolvers)) {
+      throw new TypeError('Invalid conflict resolvers');
+    }
+    const names = Object.keys(resolvers);
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      checkResolver(resolvers[name]);
+      this.#resolvers.set(name, resolvers[name]);
+    }
+  }
+
+  has(name) {
+    return this.#resolvers.has(name);
+  }
+
+  async run(name, input) {
+    const resolver = this.#resolvers.get(name);
+    if (!resolver) throw new TypeError('Unknown conflict resolver');
+    return resolutionState(await resolver(input));
+  }
+}
+
+// `conflicts/<slot>.json`: origins and flags of a record's competing heads.
+// Written under the records lock before the commit that leaves more than
+// one head; readers match it against the current heads, so a crash can
+// leave a stale annotation but never lose one. Takes no lock itself.
+// A damaged file reads as none and goes to `onError`: the next write that
+// leaves competing heads writes it again from them, and a page skips it
+class ConflictAnnotations {
+  #files = null;
+  #now = null;
+  #onError = null;
+
+  constructor(files, options = {}) {
+    this.#files = files;
+    this.#now = options.now ?? Date.now;
+    this.#onError = options.onError ?? null;
+  }
+
+  async #load(name) {
+    let annotation;
+    try {
+      annotation = await readJsonState(this.#files, CONFLICTS_FOLDER, name);
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      annotation = null;
+    }
+    if (annotation === undefined || isAnnotation(annotation)) {
+      return annotation ?? null;
+    }
+    const message = `Conflict annotation is malformed: ${name}`;
+    this.#onError?.(codedError('ECORRUPT', message));
+    return null;
+  }
+
+  async read(id) {
+    const name = `${recordSlot(id)}.json`;
+    const annotation = await this.#load(name);
+    return annotation?.id === id ? annotation : null;
+  }
+
+  async #write(annotation) {
+    const name = `${recordSlot(annotation.id)}.json`;
+    await writeJsonState(this.#files, CONFLICTS_FOLDER, name, annotation);
+    return annotation;
+  }
+
+  // Annotates these heads. `origins` names 'local' or 'remote' heads; a
+  // conflict that goes on (a head in common) keeps its origins, `since`
+  // and `stale`, and `kept` while the heads are the same
+  async mark(id, heads, options = {}) {
+    const sorted = heads.toSorted();
+    const isHeads = isSortedDigests(sorted) && sorted.length > 1;
+    if (!isHeads) throw new TypeError('Invalid conflict heads');
+    const given = options.origins ?? {};
+    const previous = await this.read(id);
+    const isOngoing =
+      previous !== null && hasCommonHead(previous.heads, sorted);
+    const origins = {};
+    for (let i = 0; i < sorted.length; i++) {
+      const head = sorted[i];
+      const earlier = isOngoing ? previous.origins[head] : undefined;
+      const origin = given[head] ?? earlier ?? 'unknown';
+      if (!CONFLICT_ORIGINS.includes(origin)) {
+        throw new TypeError('Invalid conflict origin');
+      }
+      origins[head] = origin;
+    }
+    const isSame = isOngoing && sameConflictHeads(previous.heads, sorted);
+    return this.#write({
+      format: CONFLICT_FORMAT,
+      id,
+      heads: sorted,
+      origins,
+      stale: options.stale === true || (isOngoing && previous.stale),
+      kept: isSame && previous.kept,
+      since: isOngoing ? previous.since : this.#now(),
+    });
+  }
+
+  async keep(id, heads) {
+    const stored = await this.read(id);
+    const current = annotationFor(stored, heads.toSorted());
+    if (current) return this.#write({ ...current, kept: true });
+    const marked = await this.mark(id, heads);
+    return this.#write({ ...marked, kept: true });
+  }
+
+  clear(id) {
+    return this.#files.remove(CONFLICTS_FOLDER, `${recordSlot(id)}.json`);
+  }
+
+  // Conflicted records with their flags, `readMeta(id)` giving current
+  // metadata or null. A page is bounded by `limit` annotations read
+  async list(readMeta, query = {}) {
+    const load = (name) => this.#load(name);
+    const page = await slotPage(this.#files, CONFLICTS_FOLDER, query, load);
+    const { items, cursor } = page;
+    const found = [];
+    for (let i = 0; i < items.length; i++) {
+      const meta = await readMeta(items[i].id);
+      if (!meta || !isConflicted(meta)) continue;
+      if (!matchesConflictQuery(meta, query)) continue;
+      const annotation = annotationFor(items[i], meta.heads);
+      found.push({
+        id: meta.id,
+        entity: meta.entity,
+        scope: meta.scope,
+        key: await conflictKey(meta, meta.heads),
+        heads: meta.heads.slice(),
+        stale: annotation?.stale ?? false,
+        kept: annotation?.kept ?? false,
+        since: annotation?.since ?? null,
+      });
+    }
+    return { items: found, cursor };
+  }
+}
+
+// `refused/<digest>.json`: the last refusal of a record that a pull or a
+// push skipped, without its content. The exchange goes on, so its cursor
+// means "applied or listed here". The entry goes when the record passes
+// later, when a retry no longer finds it offered, or on a dismissal. A
+// damaged entry reads as none
+class RefusedRecords {
+  #files = null;
+
+  constructor(files) {
+    this.#files = files;
+  }
+
+  async #load(name) {
+    const entry = await readJsonOrNull(this.#files, REFUSED_FOLDER, name);
+    return isRefusedEntry(entry) ? entry : null;
+  }
+
+  // `record` is the refused message, `origin` names the session
+  async save(record, error, origin) {
+    const { id, entity, scope, revision } = record ?? {};
+    const isNamed = isRecordId(id) && isText(entity) && isText(scope);
+    if (!isNamed) throw error;
+    const { peer, source, direction } = origin;
+    const entry = {
+      id,
+      entity,
+      scope,
+      revision: isDigest(revision) ? revision : null,
+      code: error.code,
+      message: isText(error.message) ? error.message : '',
+      peer,
+      source,
+      direction,
+      time: Date.now(),
+    };
+    const name = await refusedName(id, direction);
+    const write = () =>
+      writeJsonState(this.#files, REFUSED_FOLDER, name, entry);
+    await this.#files.protect(write);
+    return entry;
+  }
+
+  async remove(id, direction) {
+    const name = await refusedName(id, direction);
+    const remove = () => this.#files.remove(REFUSED_FOLDER, name);
+    return this.#files.protect(remove);
+  }
+
+  // The ids of `ids` that have an entry, each looked up by its name: a
+  // page costs the same however many entries are kept
+  async listed(ids, direction) {
+    const tasks = ids.map((id) => () => this.has(id, direction));
+    const isKept = await runAll(tasks, REFUSED_LOOKUPS);
+    return new Set(ids.filter((id, i) => isKept[i]));
+  }
+
+  async removeMany(ids, direction) {
+    const found = await this.listed(ids, direction);
+    for (const id of found) await this.remove(id, direction);
+  }
+
+  // A damaged entry counts too: it still means the record was refused
+  async has(id, direction) {
+    const name = await refusedName(id, direction);
+    const text = await this.#files.read(REFUSED_FOLDER, name);
+    return text !== undefined;
+  }
+
+  // A step of a session's retry, from one listing: up to `count` entries
+  // in name order after the name `after`, the ids of those of `source`
+  // and `direction` among them, and the name the next step goes on from,
+  // null at the end
+  async step({ source, direction, after, count }) {
+    const names = await this.#files.list(REFUSED_FOLDER);
+    const slots = [];
+    for (let i = 0; i < names.length; i++) {
+      const slot = jsonStem(names[i]);
+      if (isDigest(slot) && slot > after) slots.push(slot);
+    }
+    const chosen = slots.sort().slice(0, count);
+    const ids = [];
+    for (let i = 0; i < chosen.length; i++) {
+      const entry = await this.#load(`${chosen[i]}.json`);
+      const isOwn = entry?.source === source && entry.direction === direction;
+      if (isOwn) ids.push(entry.id);
+    }
+    const cursor = slots.length > count ? chosen.at(-1) : null;
+    return { ids, cursor };
+  }
+
+  // Entries in name order, filtered by `entity`, `scope`, `source` and
+  // `direction`; a page is bounded by `limit` entries read
+  async list(query = {}) {
+    const load = (name) => this.#load(name);
+    const page = await slotPage(this.#files, REFUSED_FOLDER, query, load);
+    const { source, direction } = query;
+    const matches = (entry) =>
+      matchesConflictQuery(entry, query) &&
+      (source === undefined || source === entry.source) &&
+      (direction === undefined || direction === entry.direction);
+    return { items: page.items.filter(matches), cursor: page.cursor };
+  }
+}
+
+// record-auth.js
+
+const RECORD_SIGNATURE = 'gs:record-signature:1';
+
+const authorityOf = (entity) => {
+  if (typeof entity.authority === 'string') {
+    return { keyId: entity.authority, epoch: 1 };
+  }
+  return entity.authority;
+};
+
+const signatureData = (meta, proof) => [
+  meta.id,
+  meta.entity,
+  meta.scope,
+  meta.strategy,
+  meta.schema,
+  meta.revision,
+  meta.deleted,
+  meta.heads,
+  proof.keyId,
+  proof.version,
+  proof.epoch,
+  proof.serial,
+  proof.parent,
+];
+
+// The signer is normalized by keySigner: its own private key, or a key of
+// the store used for each signature without waiting for unlock
+const verifyRecordProof = async (meta, entity, options, keys) => {
+  const proof = meta.proof;
+  const authority = authorityOf(entity);
+  if (!proof) {
+    if (authority || entity.sign === 'required') throw accessDenied();
+    return;
+  }
+  if (
+    !isSegment(proof.keyId) ||
+    !Number.isSafeInteger(proof.version) ||
+    proof.version < 1 ||
+    !Number.isSafeInteger(proof.epoch) ||
+    proof.epoch < 0 ||
+    !Number.isSafeInteger(proof.serial) ||
+    proof.serial < 1 ||
+    (proof.parent !== null && !isDigest(proof.parent))
+  ) {
+    throw accessDenied();
+  }
+  if (
+    authority &&
+    (authority.keyId !== proof.keyId || authority.epoch !== proof.epoch)
+  ) {
+    throw accessDenied();
+  }
+  const { signer } = options;
+  const isOwn = signer?.keyId === proof.keyId;
+  const isRaw = isOwn && !signer.isStored;
+  let publicKey;
+  if (options.resolveSigner) {
+    publicKey = await options.resolveSigner(
+      proof.keyId,
+      proof.version,
+      meta,
+      proof.epoch,
+    );
+  } else if (isRaw && (signer.version ?? 1) === proof.version) {
+    publicKey = signer.publicKey;
+  } else if ((isOwn && signer.isStored) || authority) {
+    // Public keys verify in any lock state; only an endorsed version of a
+    // signing key of the store is accepted, any other is no proof
+    publicKey = await storedPublic(keys, proof.keyId, proof.version);
+  }
+  if (!publicKey) throw accessDenied();
+  const valid = await verify(
+    publicKey,
+    RECORD_SIGNATURE,
+    signatureData(meta, proof),
+    proof.signature,
+  );
+  if (!valid) throw accessDenied();
+};
+
+const recordProof = async (fields, entity, previous, plan, options, keys) => {
+  const authority = authorityOf(entity);
+  if (plan.origin === 'remote') {
+    const proof = plan.proof;
+    await verifyRecordProof({ ...fields, proof }, entity, options, keys);
+    if (previous?.proof && !proof) throw accessDenied();
+    return proof;
+  }
+  if (
+    !authority &&
+    entity.sign !== 'required' &&
+    !plan.sign &&
+    !previous?.proof
+  ) {
+    return null;
+  }
+  const signer = options.signer;
+  if (!signer || (authority && signer.keyId !== authority.keyId)) {
+    throw accessDenied();
+  }
+  return signer.use(async (keys) => {
+    const proof = {
+      keyId: signer.keyId,
+      version: keys.version,
+      epoch: authority?.epoch ?? signer.epoch ?? 0,
+      serial: (previous?.proof?.serial ?? 0) + 1,
+      parent: previous?.revision ?? null,
+    };
+    const data = signatureData(fields, proof);
+    proof.signature = await keys.sign(RECORD_SIGNATURE, data);
+    return proof;
+  });
+};
+
+// publication.js
+
+const STATE_FOLDER = 'state';
+const FRONTIER_FILE = 'frontier.json';
+// A record time further ahead of this device is refused, so one forged
+// stamp cannot move the clock of the store towards its limit
+const MAX_AHEAD_MS = 86400000;
+
+const checkTime = (time) => {
+  if (time <= Date.now() + MAX_AHEAD_MS) return;
+  throw codedError('ECLOCK', 'Record time is ahead of the local clock');
+};
+
+const scopeOf = (command, entity, before) =>
+  before?.meta.scope ?? command.options.scope ?? entity.scope;
+
+const LOCAL_MODES = ['policy', 'evict'];
+
+// A record is local or follows its collection's policy
+const planOf = (command, entity, before, state, isDeleted) => {
+  const options = command.options;
+  const policy = before?.meta.sync ?? options.sync ?? entity.sync;
+  if (policy !== 'local' && policy !== entity.sync) {
+    throw schemaError('Invalid synchronization policy for this entity');
+  }
+  return {
+    id: command.id,
+    entity,
+    scope: scopeOf(command, entity, before),
+    state,
+    deleted: isDeleted,
+    heads: before?.meta.heads ?? [],
+    nodes: [],
+    // This replica's highest dot counter for a versioned snapshot record,
+    // kept before its heads are dropped
+    counter: 0,
+    sync: policy,
+    before,
+    signal: options.signal,
+    evidence: options.evidence,
+    sign: options.sign,
+    proof: options.proof,
+    origin: options.origin ?? 'local',
+    // Policy changes and evictions only rewrite local state
+    mode: LOCAL_MODES.includes(command.op) ? command.op : 'write',
+  };
+};
+
+// Local changes and imports publish under the same records lock. The
+// frontier describes one in-flight write. Only the record file decides
+// whether to finish that write or undo its new revision files on recovery.
+class Publication {
+  #files;
+  #records;
+  #report;
+  #changed;
+  #invoked;
+  #clock = 0;
+  #lists = new Set();
+  replica = '';
+  sequence = 0;
+  eviction = 0;
+  interrupted = null;
+
+  // `changed(meta)` puts a committed write into its change list; a repeat
+  // for the same write changes nothing. `invoked(evidence, meta)` writes
+  // the entry of a contract call after its target record; recovery repeats
+  // both for a write that committed
+  constructor(files, records, options, hooks) {
+    const { report, changed, invoked } = hooks;
+    this.#files = files;
+    this.#records = records;
+    this.#report = report;
+    this.#changed = changed;
+    this.#invoked = invoked;
+    this.journal = new Journal(files, options);
+  }
+
+  // A record stamped ahead, by this device while its clock ran fast, keeps
+  // its order, but the store clock stays within the bound for the others,
+  // also when the device clock went back while the store was open
+  tick(latest) {
+    const limit = Date.now() + MAX_AHEAD_MS;
+    const clock = this.#clock <= limit ? this.#clock : Date.now();
+    const next = Math.max(clock + 1, Date.now(), latest + 1);
+    if (next <= limit) this.#clock = next;
+    return next;
+  }
+
+  get failure() {
+    return this.interrupted?.error;
+  }
+
+  // A copy restored from a backup writes under a new replica id: the old
+  // one may have issued stamps, version dots and counters after the backup
+  async openMeta(isRestored = false) {
+    const files = this.#files;
+    const meta = await readJsonState(files, STATE_FOLDER, 'meta.json');
+    if (meta !== undefined) {
+      if (
+        !Number.isSafeInteger(meta?.format) ||
+        meta.format < 1 ||
+        !isUuid(meta.replica)
+      ) {
+        throw codedError('ECORRUPT', 'Invalid storage metadata');
+      }
+      if (meta.format !== RECORD_FORMAT) {
+        throw codedError('ECORRUPT', 'Unsupported storage metadata');
+      }
+      if (isRestored) {
+        meta.replica = createUuid();
+        await writeJsonState(files, STATE_FOLDER, 'meta.json', meta);
+      }
+      this.replica = meta.replica;
+      return;
+    }
+    // Consumers give reset instructions for an incompatible format. A
+    // damaged current root may still contain recoverable records.
+    const entries = await files.measure();
+    const has = (kind, name) =>
+      entries.some((entry) => entry.kind === kind && entry.name === name);
+    if (has('folder', 'records') || has('folder', 'journal')) {
+      throw codedError('ECORRUPT', 'Missing storage metadata');
+    }
+    if (has('file', 'meta.json') || has('folder', 'blockchain')) {
+      throw codedError('ECORRUPT', 'Unsupported storage metadata');
+    }
+    const replica = createUuid();
+    const value = { format: RECORD_FORMAT, replica, created: Date.now() };
+    await writeJsonState(files, STATE_FOLDER, 'meta.json', value);
+    this.replica = replica;
+  }
+
+  async open() {
+    const { edit, kept } = await this.#recover();
+    // No other import survives across opens. Keep the list needed if
+    // recovery itself gets interrupted, until a new frontier replaces it.
+    const files = this.#files;
+    const swept = await files.protect(() => this.#records.sweepStaging(kept));
+    if (kept !== null) this.#lists.add(kept);
+    await files.protect(() => this.journal.load(this.sequence));
+    return { edit, swept };
+  }
+
+  async reload() {
+    this.#records.forget();
+    const { record, edit, kept } = await this.#recover();
+    await this.#dropLists(kept);
+    await this.#files.protect(() => this.journal.reload(this.sequence));
+    return { record, edit };
+  }
+
+  // Only the frontier record is read: generation comes from the frontier.
+  // Reading it may ask the application to resolve a signer, so the repair
+  // that follows is a boundary of its own
+  async #recover() {
+    const files = this.#files;
+    const frontier = await readJsonState(files, STATE_FOLDER, FRONTIER_FILE);
+    if (frontier === undefined) {
+      if (this.sequence) {
+        throw codedError('ECORRUPT', 'Missing publication frontier');
+      }
+      return { record: null, edit: null, kept: null };
+    }
+    if (
+      !isPlainObject(frontier) ||
+      !isRecordId(frontier.id) ||
+      !isDigest(frontier.revision) ||
+      (frontier.previous !== null && !isDigest(frontier.previous)) ||
+      !Number.isSafeInteger(frontier.seq) ||
+      frontier.seq < 1 ||
+      !isNatural(frontier.eviction) ||
+      frontier.eviction >= frontier.seq ||
+      !Array.isArray(frontier.nodes) ||
+      !frontier.nodes.every(isDigest) ||
+      (frontier.staged !== undefined && !isUuid(frontier.staged)) ||
+      (frontier.evidence !== undefined && !isPlainObject(frontier.evidence))
+    ) {
+      throw codedError('ECORRUPT', 'Invalid publication frontier');
+    }
+    const envelope = await this.#records.inspect(frontier.id);
+    if (envelope && envelope.meta.seq > frontier.seq) {
+      throw codedError('ECORRUPT', 'Record is ahead of its frontier');
+    }
+    const isCommitted =
+      frontier.evicted === true
+        ? !envelope
+        : envelope?.meta.seq === frontier.seq;
+    if (
+      !isCommitted &&
+      (envelope?.meta.revision ?? null) !== frontier.previous
+    ) {
+      throw codedError('ECORRUPT', 'Previous record contradicts frontier');
+    }
+    if (
+      isCommitted &&
+      envelope &&
+      envelope.meta.revision !== frontier.revision
+    ) {
+      throw codedError('ECORRUPT', 'Record contradicts publication frontier');
+    }
+    this.sequence = isCommitted ? frontier.seq : frontier.seq - 1;
+    const isStaged = !isCommitted && frontier.staged !== undefined;
+    const kept = isStaged ? frontier.staged : null;
+    this.eviction = frontier.eviction;
+    // Advisory: checked when the registry takes it, never failing recovery
+    const hasEdit = isCommitted && frontier.edit !== undefined;
+    const edit = hasEdit ? { id: frontier.id, edit: frontier.edit } : null;
+    if (isCommitted && frontier.evicted) this.eviction = frontier.seq;
+    // A damaged clock starts from the device time: a new stamp is above
+    // every one in the record it changes, so no other record needs it
+    const now = Date.now();
+    const isSane =
+      isNatural(frontier.clock) && frontier.clock <= now + MAX_AHEAD_MS;
+    this.#clock = isSane ? frontier.clock : now;
+    const repair = () => this.#repair(frontier, isCommitted);
+    await this.#files.protect(repair);
+    // A write committed before its change entry, or a contract call before
+    // its entry, gets it now
+    if (isCommitted && envelope !== null) {
+      await this.#changed(envelope.meta);
+      const { evidence } = frontier;
+      if (evidence !== undefined) await this.#invoked(evidence, envelope.meta);
+    }
+    return { record: isCommitted ? envelope : null, edit, kept };
+  }
+
+  async #repair(frontier, isCommitted) {
+    // A commit cut before its record write leaves only the nodes it added,
+    // which nothing reaches; a node stored before it is never listed. Those
+    // it moved from an import's staging are named in the staged list
+    if (!isCommitted) {
+      const { id } = frontier;
+      const staged = frontier.staged;
+      const moved = staged
+        ? await this.#records.readStagedList(staged, id)
+        : [];
+      for (const hash of frontier.nodes.concat(moved)) {
+        await this.#records.removeNode(id, hash);
+      }
+    }
+    if (isCommitted && frontier.evicted && frontier.strategy === 'versioned') {
+      await this.#records.purgeNodes(frontier.id);
+    }
+  }
+
+  // Best effort: a list left behind is swept by the next open
+  async #dropLists(kept) {
+    for (const stage of [...this.#lists]) {
+      if (stage === kept) continue;
+      try {
+        await this.#records.dropStagedList(stage);
+        this.#lists.delete(stage);
+      } catch (error) {
+        if (isFilesGone(error)) return;
+        this.#report(error);
+      }
+    }
+  }
+
+  // Seal nodes before the first persistent effect. Recovery removes only
+  // newly added nodes. For a single edit, probing the proposed hash avoids
+  // enumerating the record's entire history on every write.
+  async prepareNodes(plan, fields) {
+    const { id, staged } = plan;
+    if (!plan.nodes.length && !staged?.hashes.length) return null;
+    const nodes = [];
+    for (const [hash, node] of plan.nodes) {
+      const text = await this.#records.sealNode(id, hash, node, fields);
+      nodes.push([hash, text]);
+    }
+    if (nodes.length === 1 && !staged) {
+      const hash = nodes[0][0];
+      const exists = await this.#records.hasNode(id, hash);
+      return { nodes, added: exists ? [] : [hash], moved: [] };
+    }
+    const stored = new Set(await this.#records.listNodes(id));
+    const fresh = (hash) => !stored.has(hash);
+    const added = nodes.map(([hash]) => hash).filter(fresh);
+    const moved = staged?.hashes.filter(fresh) ?? [];
+    return { nodes, added, moved };
+  }
+
+  async #publish({ plan, envelope, nodes: changes }) {
+    const { id, entity, before, staged } = plan;
+    const { seq } = envelope.meta;
+    const isEvict = plan.mode === 'evict';
+    const { nodes = [], added = [], moved = [] } = changes ?? {};
+    const frontier = {
+      id,
+      seq,
+      previous: before?.meta.revision ?? null,
+      revision: envelope.meta.revision,
+      clock: this.#clock,
+      eviction: this.eviction,
+      nodes: added,
+    };
+    if (isEvict) {
+      Object.assign(frontier, { evicted: true, strategy: entity.strategy });
+    }
+    if (plan.edit) frontier.edit = plan.edit;
+    if (moved.length > 0) frontier.staged = staged.stage;
+    // A contract call keeps its evidence in the intent: recovery writes the
+    // entry of a call whose write committed, and none of one it undid
+    if (plan.evidence) frontier.evidence = plan.evidence;
+    const record = isEvict ? null : prepareRecord(envelope);
+    plan.signal?.throwIfAborted();
+    const files = this.#files;
+    if (moved.length > 0) {
+      this.#lists.add(staged.stage);
+      await this.#records.writeStagedList(staged.stage, id, moved);
+    }
+    await writeJsonState(files, STATE_FOLDER, FRONTIER_FILE, frontier);
+    // Every chunk settled before the record write, and a durable root
+    // flushed the record's node folder
+    if (moved.length > 0) {
+      await this.#records.publishStaged(staged.stage, id, moved);
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const [hash, text] = nodes[i];
+      await this.#records.writeSealedNode(id, hash, text);
+    }
+    if (plan.counter > 0) {
+      await this.#records.saveCounter(id, this.replica, plan.counter);
+    }
+    if (plan.boundaries) {
+      await this.#records.saveBoundaries(id, plan.boundaries);
+    }
+    if (isEvict) {
+      await this.#records.evict(id, plan.signal);
+    } else {
+      await this.#records.write(record, plan.signal);
+    }
+  }
+
+  async #append(plan, meta, entry) {
+    const { id, entity } = plan;
+    const { seq } = meta;
+    const isLocal = plan.sync === 'local';
+    const { delta, ...details } = entry;
+    const journalEntry = {
+      seq,
+      time: Date.now(),
+      id,
+      entity: entity.name,
+      scope: plan.scope,
+      strategy: entity.strategy,
+      deleted: plan.deleted,
+      local: isLocal,
+      ...details,
+    };
+    if (!isLocal && !entity.encrypt && !meta.proof && delta) {
+      journalEntry.delta = delta;
+    }
+    await this.journal.append(journalEntry);
+    if (plan.mode === 'evict' && entity.strategy === 'versioned') {
+      await this.#records.purgeNodes(id);
+    }
+  }
+
+  // The owner holds one boundary from the frontier through the derived
+  // indexes. A locked signer can fail before any of the write reached disk.
+  async commit(write, index) {
+    const { plan, envelope, entry } = write;
+    const { meta } = envelope;
+    const interrupt = (cause) => {
+      const message = 'Commit interrupted, verify the persisted revision';
+      const error = codedError('ERECOVER', message, { cause });
+      this.interrupted = { meta, error };
+      throw cause;
+    };
+    const step = async () => {
+      try {
+        await this.#publish(write);
+        await this.#changed(meta);
+        if (plan.evidence) await this.#invoked(plan.evidence, meta);
+        await this.#append(plan, meta, entry);
+      } catch (error) {
+        interrupt(error);
+      }
+      this.sequence = meta.seq;
+      if (plan.mode === 'evict') this.eviction = meta.seq;
+      await index();
+    };
+    await this.#files.protect(step, { signal: plan.signal });
+    await this.#dropLists(null);
+  }
+}
+
 // owner.js
 
 const OWNER_DISCOVERY_TIMEOUT = 5000;
@@ -8547,12 +16313,23 @@ export {
   verifyKeyHistory,
   BinaryStore,
   serveMedia,
+  Permissions,
   canonical,
   compoundId,
   digest,
   createUuid,
   createMemoryFiles,
   openFiles,
+  KINDS,
+  diff,
+  merge,
+  setAdd,
+  setRemove,
+  rgaInsert,
+  materialize,
+  isDelta,
+  assign,
+  latestTime,
   createHash,
   generateKeys,
   importKey,
