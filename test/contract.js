@@ -1,122 +1,98 @@
 'use strict';
 
-const path = require('node:path');
 const test = require('node:test');
-const assert = require('node:assert');
+const assert = require('node:assert/strict');
+const {
+  open,
+  createMemoryFiles,
+  createUuid,
+  DataReader,
+  SmartContract,
+} = require('..');
 
-const globalStorage = require('..');
-const { SmartContract, DataReader, Blockchain } = globalStorage;
-const { useTemp } = require('./utils/temp.js');
+const setup = () =>
+  open({ files: createMemoryFiles(), schema: { entities: { Item: {} } } });
 
-test('Contract module', async (t) => {
-  await t.test('DataReader get reads storage', async (t) => {
-    const tempDir = await useTemp(t);
-    const storage = await globalStorage.open({ path: tempDir });
-    const reader = new DataReader(storage);
-
-    assert.strictEqual(await reader.get('missing'), null);
-
-    await storage.saveData('doc-1', { x: 1 });
-    assert.deepStrictEqual(await reader.get('doc-1'), { x: 1 });
+test('contracts bind verified local code to its store', async (t) => {
+  const storage = await setup();
+  const other = await setup();
+  t.after(() => Promise.all([storage.close(), other.close()]));
+  const target = await storage.insert({ count: 2 }, { entity: 'Item' });
+  const increment = async (reader, input, ctx) => {
+    const { count } = await reader.get(ctx.target);
+    return { count: count + input };
+  };
+  const hash = await SmartContract.save(storage, increment, {
+    name: 'increment',
+    version: 1,
   });
-
-  await t.test('SmartContract execute method', async (t) => {
-    const tempDir = await useTemp(t);
-    const storage = await globalStorage.open({ path: tempDir });
-    const context = { storage };
-
-    const testProc = async (reader, args) => ({
-      processed: args.input,
-      doubled: args.input * 2,
-    });
-
-    const contract = new SmartContract('test-contract', testProc, context);
-    assert.strictEqual(contract.name, 'test-contract');
-    assert.ok(contract instanceof SmartContract);
-
-    const args = { id: 'test-1', input: 42 };
-
-    const result = await contract.execute(args);
-    assert.deepStrictEqual(result, { processed: 42, doubled: 84 });
-
-    const savedData = await storage.loadData('test-1');
-    assert.deepStrictEqual(savedData, { processed: 42, doubled: 84 });
+  const contract = await SmartContract.load(storage, hash);
+  const result = await contract.execute(storage, { target, input: 3 });
+  assert.deepEqual(result.result, { count: 5 });
+  assert.equal((await storage.readRecord(target)).revision, result.revision);
+  assert.equal(result.evidence.observed.length, 1);
+  await assert.rejects(contract.execute(other, { target }), {
+    code: 'EUNTRUSTED',
   });
-
-  await t.test('SmartContract execute method with error', async (t) => {
-    const tempDir = await useTemp(t);
-    const storage = await globalStorage.open({ path: tempDir });
-    const blockchain = storage.chain;
-    const context = { storage };
-
-    const testProc = async () => {
-      throw new Error('Test error');
-    };
-
-    const contract = new SmartContract('test-contract', testProc, context);
-    const args = { id: 'test-1', input: 42 };
-
-    await assert.rejects(() => contract.execute(args), /Test error/);
-
-    const blocks = [];
-    let currentHash = blockchain.tailHash;
-    while (currentHash && currentHash !== '0') {
-      const block = await blockchain.readBlock(currentHash);
-      blocks.push(block);
-      currentHash = block.prev;
-    }
-
-    const isContractError = (block) => {
-      const data = block.data;
-      const isContract = data.contract === 'test-contract';
-      const isFailed = data.error === 'Test error';
-      return isContract && isFailed;
-    };
-    const errorBlock = blocks.find(isContractError);
-    assert.ok(errorBlock);
+  const copied = { readRecord: (id) => storage.readRecord(id) };
+  await assert.rejects(SmartContract.load(copied, hash), {
+    code: 'EUNTRUSTED',
   });
+  await assert.rejects(
+    SmartContract.load(copied, hash, { loader: () => () => ({ count: 9 }) }),
+    { code: 'EUNTRUSTED' },
+  );
+  assert.equal(
+    (await SmartContract.load(copied, hash, { loader: () => increment })).hash,
+    hash,
+  );
+});
 
-  await t.test('SmartContract save and load static methods', async (t) => {
-    const tempDir = await useTemp(t);
-    const storage = await globalStorage.open({ path: tempDir });
-    const blockchain = storage.chain;
-    const context = { storage };
-
-    const testProc = async (reader, args) => ({
-      result: args.input * 2,
-    });
-
-    const hash = await globalStorage.SmartContract.save(
-      'test-contract',
-      blockchain,
-      testProc,
-    );
-    assert.strictEqual(typeof hash, 'string');
-    assert.strictEqual(hash.length, 64);
-
-    const loadedContract = await SmartContract.load(hash, context);
-    assert.ok(loadedContract instanceof SmartContract);
-    assert.strictEqual(loadedContract.name, 'test-contract');
-
-    const result = await loadedContract.execute({
-      id: 'test-1',
-      input: 21,
-    });
-    assert.deepStrictEqual(result, { result: 42 });
+test('reader bounds concurrent reads and enforces grants', async (t) => {
+  const storage = await setup();
+  t.after(() => storage.close());
+  const id = await storage.insert({ field: 1 }, { entity: 'Item' });
+  const limited = new DataReader(storage, { maxReads: 1 });
+  const reading = limited.get(id);
+  await assert.rejects(limited.get(createUuid()), { code: 'ELIMIT' });
+  assert.deepEqual(await reading, { field: 1 });
+  await storage.update(id, { field: 2 });
+  await assert.rejects(limited.get(id), { code: 'ECONFLICT' });
+  limited.close();
+  await assert.rejects(limited.get(id), { code: 'ECLOSED' });
+  const reader = new DataReader(storage, {
+    access: { canRead: async () => false },
   });
+  await assert.rejects(reader.get(id), { code: 'EACCESS' });
+});
 
-  await t.test('SmartContract.load rejects non-contract block', async (t) => {
-    const tempDir = await useTemp(t);
-    const storage = await globalStorage.open({ path: tempDir });
-    const chainPath = path.join(tempDir, 'extra-chain');
-    const blockchain = await new Blockchain(chainPath);
-    const context = { storage, chain: blockchain };
-
-    const plainHash = await blockchain.addBlock({ kind: 'not-a-contract' });
-
-    await assert.rejects(
-      () => SmartContract.load(plainHash, context),
-      /Not a smart contract block/,
-    );
+test('contract conflicts leave only minimal audit evidence', async (t) => {
+  const storage = await setup();
+  t.after(() => storage.close());
+  const target = await storage.insert({ count: 0 }, { entity: 'Item' });
+  const source = await storage.insert({ count: 5 }, { entity: 'Item' });
+  const read = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const procedure = async (reader) => {
+    const value = await reader.get(source);
+    read.resolve();
+    await resume.promise;
+    return value;
+  };
+  const hash = await SmartContract.save(storage, procedure, {
+    name: 'copy',
+    version: 1,
   });
+  const contract = await SmartContract.load(storage, hash);
+  const pending = contract.execute(storage, { target });
+  await read.promise;
+  await storage.update(source, { count: 6 });
+  resume.resolve();
+  await assert.rejects(pending, { code: 'ECONFLICT' });
+  assert.deepEqual(await storage.get(target), { count: 0 });
+  const { data } = await storage.chain.readBlock(
+    (await storage.chain.head()).hash,
+  );
+  assert.equal(data.status, 'conflict');
+  assert.equal(data.error, undefined);
 });

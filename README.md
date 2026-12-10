@@ -4,197 +4,291 @@
 [![NPM Downloads/Month](https://img.shields.io/npm/dm/globalstorage.svg)](https://www.npmjs.com/package/globalstorage)
 [![NPM Downloads](https://img.shields.io/npm/dt/globalstorage.svg)](https://www.npmjs.com/package/globalstorage)
 
-## The Concept
+Globalstorage is a local-first database for Node.js and browsers. Open one
+Storage for a database root. Records, collections, revision history, binaries
+and keys use that instance. Applications can attach synchronization to a
+selected Metacom connection.
 
-📦 `globalstorage` is a modular distributed database for JavaScript and the Web—featuring blockchain integrity, local-first sync, CRDTs, and smart contracts.
+## Open a database
 
-### Key Features
-
-- **Distributed architecture** with global unique IDs and deterministic replication
-- **Blockchain log** for tamper-proof operation history
-- **JavaScript Smart Contracts** executed within your app
-- **CRDT synchronization** for offline-first and P2P support
-- **Local-first storage**: supports `fs`, `IndexedDB`, and `OPFS`
-- **Metaschema-driven domain modeling** for validation and sync
-- **CAS operations** for consistency and concurrency safety
-- **Web-ready**: works in Web browsers and Node.js runtime
-- **Secure transport** via `metacom` protocol and WebSocket
-- **Crypto support**: RSA, SHA-256, and more
-- **Built-in integration** with [Impress Application Server](https://github.com/metarhia/impress)
-
-### Install
-
-Requires **Node.js 22+**.
-
-```bash
-npm install globalstorage
-```
-
-### Usage
-
-- **Node.js** loads the CommonJS entry `globalstorage.js`.
-- **Browser** exports `globalstorage.mjs` (ESM).
-- **TypeScript** types for development are maintained in [`globalstorage.d.ts`](./globalstorage.d.ts).
-
-### CRDT
-
-Records are synchronized with delta-state CRDT: a delta is a part of a
-record state, and `merge(state, delta)` joins them. For CRDT values the join
-is idempotent, commutative, and associative, so replicas reach the same state
-when they receive the same deltas, repeated or in any order. A full state is a
-delta too.
-
-| Value    | Shape                                        | Join                       | `materialize`           |
-| -------- | -------------------------------------------- | -------------------------- | ----------------------- |
-| Register | `{ $lww: { value, time, replica } }`         | later `time`, then replica | `value`, `null` removes |
-| Counter  | `{ $counter: { inc: { r1: 3 }, dec: { } } }` | maximum for each replica   | sum of `inc` - `dec`    |
-| Set      | `[1, 'a', true]` primitives                  | sorted union               | array                   |
-| Map      | `{ key: value }` of values above             | join for each key          | object                  |
-
-Plain values outside CRDT shapes follow merge patch rules: the delta replaces
-them and `undefined` removes a key. They never replace a register or counter.
+The Node CommonJS entry is `globalstorage.js`. The browser ES module is
+`globalstorage.mjs`. Both export `open`. Pass `{ memory: true }` for a
+disposable database, `{ path }` for a Node directory, or `{ name }` for a
+browser OPFS root. The default is persistent. Use a browser Service Worker to
+own the database and its connections. Await `close()` to release resources.
 
 ```js
-const { assign, increment, merge, materialize, diff } = globalStorage;
+const { open } = require('globalstorage');
 
-const stamp = { time: Date.now(), replica: 'r1' };
-let state = merge({}, assign({ title: 'Hello' }, stamp));
-const previous = state;
-state = merge(state, increment(state, ['likes'], 1, 'r1'));
-materialize(state); // { title: 'Hello', likes: 1 }
-diff(previous, state); // { likes: { $counter: { inc: { r1: 1 }, dec: {} } } }
+const storage = await open({
+  path: './library',
+  schema: {
+    entities: {
+      Author: { name: 'string' },
+      Book: {
+        fields: {
+          title: { type: 'string', text: true },
+          author: { one: 'Author' },
+        },
+        indexes: ['author'],
+      },
+    },
+  },
+});
+
+try {
+  const author = await storage.collection('Author').insert({ name: 'Ada' });
+  const book = await storage.collection('Book').insert({
+    title: 'Collected notes',
+    author: author.id,
+  });
+  book.title = 'Working notes';
+  await book.save();
+  const page = await storage.query({
+    entity: 'Book',
+    text: 'working',
+    limit: 20,
+  });
+  console.log(page.items[0].data, (await book.author.record()).name);
+} finally {
+  await storage.close();
+}
 ```
 
-| Function                                  | Result                                       |
-| ----------------------------------------- | -------------------------------------------- |
-| `merge(state, delta)`                     | Joined state, `state` itself when unchanged  |
-| `apply(state, deltas)`                    | State after merging deltas in order          |
-| `diff(source, target)`                    | Delta of what `target` adds to `source`      |
-| `materialize(state)`                      | Plain JSON value of a state                  |
-| `assign(fields, { time, replica })`       | Delta with a register for each field         |
-| `increment(state, path, amount, replica)` | Delta raising this replica's counter entry   |
-| `latestTime(state)`                       | Latest register time, for a hybrid clock     |
-| `isDelta(value)`                          | Whether a value from network is a CRDT delta |
+Use the example inside an async function in CommonJS. A runnable equivalent is
+provided in [example.js](./example.js).
 
-### Replica
+Entity declarations support a flat field map and options such as
+`{ sign: 'optional' }`. When a policy name and value also describe a field
+type, the flat field declaration takes precedence. Use an explicit `fields`
+map to select the policy, for example `{ fields: {}, authority: 'operator' }`.
 
-`Replica` keeps records as CRDT states and logs every delta that changed
-them. Deltas are envelopes `{ id, entity, target, data }`: `target` is the
-record id and `data` is a CRDT delta for it. A delta that adds nothing to the
-state is not logged, so deltas going around between replicas stop.
+## Browser and server ownership
+
+Register the root in the application's module Service Worker. Keep the schema,
+keys, subscriptions, Metacom connection and application callbacks in the owner.
+Expose the operations that clients need as commands. For example, a note
+application can expose its existing indexed query:
 
 ```js
-const chat = await new Replica({ path: 'chat', validate }).open();
-chat.assign('message', id, { username, content, timestamp });
-chat.increment('message', id, ['reactions', 'like']);
-chat.get(id); // { username, content, timestamp, reactions: { like: 1 } }
-chat.on('log', ({ deltas, position, origin }) => {});
-const fresh = chat.merge(deltasFromPeer, 'peer');
+import { installStorageOwner, open } from './globalstorage.mjs';
+
+installStorageOwner(
+  'library',
+  () => open({ name: 'library', schema }),
+  (storage, command, input) => {
+    if (command === 'searchBooks') {
+      return storage.query({ entity: 'Book', text: input });
+    }
+    throw new Error('Unknown library command');
+  },
+);
 ```
 
-Without `path` the replica lives in memory. With `path` it is stored by
-`fsi`: OPFS in browsers and the file system in Node.js. The log is split into
-segments of 256 deltas, `meta.json` keeps the replica id, log length, and link
-cursors. Segments are read in parallel on open; cursors are saved with the
-next log write or a second later, a stale cursor only repeats a pull or push. On open the log is replayed, and a log shorter than recorded gets a
-new replica id, so other replicas send their data again.
-
-| Member                                     | Description                                     |
-| ------------------------------------------ | ----------------------------------------------- |
-| `open()`                                   | Loads a stored replica, required before changes |
-| `id`                                       | Replica id, used for own registers and counters |
-| `position`                                 | Log length                                      |
-| `get(target)`, `keys(entity?)`, `size`     | Materialized records, ids of an entity          |
-| `state(target)`                            | CRDT state of a record                          |
-| `assign(entity, target, fields)`           | Own write of registers, returns the delta       |
-| `increment(entity, target, path, amount?)` | Own counter change, returns the delta           |
-| `merge(deltas, origin?)`                   | Applies deltas from elsewhere, returns fresh    |
-| `since(position, limit?)`                  | `{ deltas, position }` for other replicas       |
-| `origin(position)`                         | Where a logged delta came from                  |
-| `getLink(name)`, `setLink(name, link)`     | Stored `{ source, pulled, pushed }` cursors     |
-| `clear()`                                  | Removes data and takes a new replica id         |
-| `cleared`                                  | Ids of logs cleared on purpose, the latest last |
-| `save()`                                   | Waits for pending writes                        |
-
-Events: `log` with `{ deltas, position, origin }` after fresh deltas,
-`clear`, and `error` for failed background writes. `validate(delta)` is an
-optional application check, it runs after the CRDT shape check.
-
-### Sync over Metacom
-
-`SyncService` serves a replica as a [metacom](https://github.com/metarhia/metacom)
-unit and `Uplink` syncs another replica with it. Globalstorage does not
-create connections: pass a metacom server, `MetacomProxy`, `MetacomPeer`, or
-client connection you already have, so one protocol works from server to
-service worker, to tabs, and between peers over WebRTC.
+A controlled page can call the worker with a structured-cloneable payload:
 
 ```js
-// Node.js: metacom application unit
-const replica = await new Replica({ path: './data' }).open();
-const service = new SyncService(replica, { unit: 'sync' });
-const api = { sync: service.api };
+import { connectStorageOwner } from './globalstorage.mjs';
 
-// Browser or Node.js client
-const local = new Replica();
-const metacom = Metacom.create('wss://example.com/api');
-const uplink = new Uplink(local, metacom, { unit: 'sync', name: 'server' });
-uplink.start();
-await metacom.open();
+const client = await connectStorageOwner('library');
+try {
+  const { items } = await client.request('searchBooks', 'notes');
+  console.log(items);
+} finally {
+  await client.close();
+}
 ```
 
-| Call                         | Result                                           |
-| ---------------------------- | ------------------------------------------------ |
-| `subscribe()`                | Caller's `context.client` receives `<unit>/log`  |
-| `pull({ source, position })` | `{ source, deltas, position, more, cleared }`    |
-| `push({ deltas })`           | `{ source, position, applied }` after merge      |
-| event `log`                  | `{ source, deltas, position }` with fresh deltas |
+For the tab fallback, run the installation in the designated tab with
+`{ target: 'tab' }`. The owner holds a Web Lock while the root is open.
+An owner that hangs or is frozen keeps the lock: no other context takes over
+until it closes or the browser ends it.
+The client uses the designated tab when there is no controlling Service Worker.
+A restarted worker has a fresh identity. Reconnect after an `ESTALE` response.
+Commands accept `signal` and a timeout in milliseconds (60 seconds by default).
+Service Worker commands can transfer streams and buffers. Tab commands use
+structured cloning over BroadcastChannel.
+In Node, open the root in the designated Impress worker and route application
+requests to that worker. Node guards against duplicate opens within the process.
+Use a fresh root for this pre-release storage format.
 
-`source` is the served replica id: a cursor is a position in that replica's
-log. When the id changes, the uplink cleared, lost, or replaced its log:
-`Uplink` pulls from zero and pushes its whole log again. With option
-`clear: 'follow'` an uplink cleared on purpose (its old id is in `cleared`)
-clears this replica too, so a local cache follows the clear instead of
-filling the uplink again. SyncService sends an empty `log` event with the
-new id when its replica is cleared, so subscribers learn it at once. An event that does not
-continue the cursor makes `Uplink` pull. Own deltas are pushed after each
-connect and each change, deltas received from the uplink are not pushed back.
-Cursors are kept in replica links under the uplink `name`.
+## Data and concurrency
 
-`SyncService` options: `unit` (`'sync'`) names the `log` event, and `name`
-(`'downlink'`) marks the origin of pushed deltas. `subscribe` keeps
-`context.client` of the caller until its `close` event: metacom server,
-`MetacomProxy`, and `MetacomPeer` handlers all have it. Event data is frozen,
-so metacom serializes an event once for all subscribers. `Uplink` options: `unit`
-(`'sync'`), `name` (`'uplink'`), and `clear` (`'resend'` or `'follow'`). `start()` and `stop()` attach and detach
-its listeners; `sync()`, `pull()`, and `flush()` resolve to `true` when
-everything is sent.
+Records have UUID identities, scopes, schema versions and content revisions.
+The default schema includes a general-purpose `record` collection. A mutable
+collection can declare LWW registers, maps, grow-only or PN counters,
+grow-only, observed-remove, add-wins and remove-wins sets, multi-value
+registers and RGA sequences. Immutable records accept identical retries.
+`setAdd`, `setRemove` and `rgaInsert` build deltas for `merge` or local
+`joinDelta`. `rgaInsert` inserts at an index, even among equal values.
+Versioned collections retain independently addressed snapshots and deltas.
+`heads()`, `describeHistory()`, `merge()` and `compact()` expose the history.
+Competing heads raise `ECONFLICT` on record reads and saves. Pending edits on
+an open view remain available through `delta()` while the history is resolved.
 
-### Ideal For
+`set`, `update`, `delete` and `swap` can compare the observed revision under
+the writer lock. A failed comparison returns false. Collection record views
+keep pending edits until `save` succeeds. Changes appear in subscription
+events after publication. A mutation batch reports the successful prefix on
+failure. After a native write error, a fresh read verifies the durable
+publication and audit tail before returning the stored value. Use that
+revision when deciding whether to retry a mutation. Writes already queued
+at interruption reject with `ERECOVER`.
 
-- Local-first apps
-- Real-time collaboration tools
-- P2P distributed systems
-- Full-stack JavaScript projects
-- Blockchain-based data pipelines
+To move an existing collection to a new declared schema version,
+call `upgrade(entity, { from, to, transform })`. Each transformed record
+uses its observed revision and the ordinary validation and audit path.
+Versioned records with competing heads are skipped; after the other records
+are upgraded, `upgrade` rejects with `ECONFLICT`, the upgraded `count` and
+the `conflicts` ids. Merge them and call `upgrade` again.
+A schema-only change also publishes a new revision. Historical versioned
+nodes retain their original schema and content. A change to an immutable
+payload requires a separate immutable record.
 
-### Additional features
+OPFS and the native Node filesystem hold authoritative records. Browser
+IndexedDB contains rebuildable index entries. Node builds its indexes on
+demand. Queries can use compound indexes, external keys, references and
+tokenized text fields. Inspect the returned `truncated` flag when a selection
+must be complete. Encrypted collections keep record values out of persistent
+derived indexes.
 
-- Built-in database engine will minimize interprocess communication to access data
-- Minimize data transformations: all data should be stored, transmitted, handled and placed in RAM in the same format
-- Maximum memory usage, read-ahead and lazy-write, minimizing data conversion
-- Using metadata everywhere, special declarative format for subject domein representation (including fields, relations, and indices), memory structures, GUI, API, etc.
-- The same API for client-side runtime and server-side runtime:
-  - server-side storage engine
-  - client-side storage engine (multiple implementations for different platforms including mobile, desktop and browser)
-  - sharding for distributed storage of large data amounts, geo-distribution, save backup copies, access load balancing
-  - allows user to exchange data in P2P mode
-- Synchronization between client and server in realtime (close to realtime) and in lazy mode
-- Offline-first approach: applications can work in online and offline (with locally stored data)
-- Bidirectional data sync with CRDT and hierarchical versioning like git have
-- Global data structures unification for applications working with [Metarhia](https://github.com/metarhia/Metarhia) technological stack and [Impress](https://github.com/metarhia/impress) application server
-- Ability to work with non-unified data structures (custom schemas), specific to certain subject domain
-- Data structures have global distributed identification system, so data can be inserted anywhere and will not bring ID conflicts
-- Data reliability is provided by distributed storage facilities, so each data structure should have master server and multiple backup and cache servers; using those servers globalstorage supports addressing, versioning and branching
+## Binaries, integrity and synchronization
+
+Open a named binary draft with `storage.binary.open`. Write bytes with
+`draft.write(bytes, offset)` or pipe a stream into `draft.writer()`. Sealing
+verifies the object SHA-256 and chunk hashes. Publish the returned reference
+in a record before discarding its draft receipt. The browser stores physical
+fragments and Node uses positional access to one payload file. Use
+`openSealed` for bounded reads and `serveMedia` for authorized byte ranges.
+Pass an open reader as `serveMedia(..., { reader })` to serve many ranges
+without reopening it; the caller closes it. `reader.blob()` returns a lazy
+`Blob` over the stored fragments that can be posted to a page or worker. It
+is not protected by the reader, so reads fail once the binary is removed.
+
+Sealed references and input manifests require an explicit hash algorithm.
+Use the entire sealed reference for publication, downloads, pins and garbage
+collection. To grant access to one object, set the rule's `namespace` to
+`ref.namespace` and its `ids` to `[ref.hash + '-' + ref.digest]`.
+Drafts without a manifest or hash option use `sha256`, which can be checked
+against external tools.
+Pass `hash: 'tree'` to hash 64 KiB leaves with an RFC 6962 Merkle tree.
+Tree chunks are power-of-two multiples of 64 KiB up to 16 MiB. A receiver
+verifies their combined root against the requested identity before transfer.
+With ordinary SHA-256, the receiver checks incoming chunks against the manifest
+and verifies the complete stored bytes against the requested digest at publication.
+Resealing an existing identity preserves its published chunk size. If the draft
+uses a different chunk size, sealing hashes the new body at the published size
+before replacing it.
+
+Call `await storage.binary.estimate()` to query the browser origin's storage
+estimate or the Node filesystem's capacity. It returns
+`{ usage, quota, available }` in bytes, or `null` when the filesystem has no
+native estimate. Allocation failures surface through the native storage error.
+
+In a window, the browser adapter writes fragments in place through
+`FileSystemSyncAccessHandle` in its own dedicated I/O worker, and it uses
+the handles directly when it runs inside a dedicated worker. Service workers
+cannot start workers, so they keep writing through `createWritable`.
+
+Use a collection's audit, encryption, signing and authority options to
+establish its publication policy. The KeyStore manages named key versions.
+Audited mutations link content to a blockchain, and signed checkpoints
+summarize elapsed periods. Audited record reads check the persisted checksum
+and block hash against the latest commitment for that UUID. The audit chain
+routes lookups by UUID prefix. Pruning keeps the authenticated routing
+headers so reads can still detect missing or stale records.
+Trusted JavaScript contracts use registered local
+implementations and a bounded reader with commit-time read-set validation.
+
+Keys from `generateKeys` and `importKey` are native Web Crypto keys in
+Node.js and browsers. The `sign` and `agree` profiles use ECDSA and ECDH on
+P-256. Use `ed25519` keys with `crypto.subtle.sign` and `verify`, and
+`x25519` keys with `crypto.subtle.deriveBits`. Generated keys are extractable.
+Imported private and secret keys default to non-extractable. Pass
+`{ extractable: true }` to `importKey` when you need to export them again.
+
+Use the `wrap` profile for RSA-OAEP with SHA-256 and `data` for AES-256-GCM.
+The native operations can encrypt a short message and wrap an AES key. The
+`false` argument to `unwrapKey` makes the recovered key non-extractable.
+
+```js
+import { generateKeys } from 'globalstorage';
+
+const { subtle } = globalThis.crypto;
+const { publicKey, privateKey } = await generateKeys('wrap');
+const { secretKey } = await generateKeys('data');
+const oaep = { name: 'RSA-OAEP' };
+
+const message = new TextEncoder().encode('hello');
+const ciphertext = await subtle.encrypt(oaep, publicKey, message);
+const plaintext = await subtle.decrypt(oaep, privateKey, ciphertext);
+
+const wrapped = await subtle.wrapKey('raw', secretKey, publicKey, oaep);
+const receivedKey = await subtle.unwrapKey(
+  'raw',
+  wrapped,
+  privateKey,
+  oaep,
+  'AES-GCM',
+  false,
+  ['encrypt', 'decrypt'],
+);
+```
+
+See the [Web Crypto examples for wrapping and unwrapping keys](https://nodejs.org/api/webcrypto.html#wrapping-and-unwrapping-keys).
+
+Servers expose `registerStorage` on a Metacom host and issue revocable grants
+from `Permissions` after authenticating the connection. Clients use
+`storage.sync.attach` with a token, local policy and peer identity.
+`detach` retires the current session. Explicit peer exchanges use the same
+grant and record formats. Local-only records remain on their installation.
+A private versioned record keeps its private history. To publish its current
+value, read it with `get` and `insert` that value under the public entity and
+scope. The new record has its own UUID and an independent initial revision.
+Each acknowledged import saves the remote journal position with the local
+outbound cursor. An authenticated restore that moves backward reconciles the
+eligible inventory in both directions. A changed identity or conflicting
+signed history suspends synchronization for manual recovery. Accepting a
+replacement checkpoint requires the configured recovery verifier and retains
+the previous anchor.
+
+Versioned inventory entries advertise their heads. The receiver requests
+missing ancestors in bounded batches, using an opaque continuation for each
+subsequent batch. It stops at revisions already in its published history.
+A network session performs this exchange automatically. When copying a page
+directly between stores, use the exporting grant for the revision resolver.
+
+```js
+const page = await source.sync.exportPage(cursor, { access: sourceAccess });
+await target.sync.importPage(page.records, {
+  access: targetAccess,
+  revisionNodes: (offer, cursor, request) =>
+    source.sync.revisionNodes(offer, cursor, {
+      access: sourceAccess,
+      ...request,
+    }),
+});
+```
+
+See [public declarations](./globalstorage.d.ts) for operation arguments,
+grants, key management, checkpoint proofs and binary streams.
+
+A peer that serves only byte ranges can register the unit with
+`registerStorage(host, storage, { permissions, unit, binaryOnly: true })`.
+The application grants access to each permitted binary reference and manages
+its connection lifetime. Await the registration’s `close()` to drain inbound work.
+The worker uses the same manifest and range methods as the selected uplink.
+Each transfer carries its authorized byte ranges on one Metacom stream.
+An upload can send disjoint ranges that cross hash-chunk boundaries. The
+receiver tracks incomplete fragments separately until it verifies a whole chunk. Ordinary downloads retain confirmed ranges for
+resumption. Use `retainPartial: false` when a transient peer transfer must
+discard its incomplete local draft on failure.
+
+## Development
+
+Run `npm ci`, `npm run build` and `npm test` from the checkout. The build
+regenerates the browser module from the shared source. Node.js 22 or later is
+required.
 
 ## Contributors
 

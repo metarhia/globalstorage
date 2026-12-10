@@ -19,6 +19,50 @@ const until = async (check, attempts = 200) => {
   throw new Error('Condition is not reached');
 };
 
+// One in-memory byte stream shared by both ends of a connection
+class Stream {
+  #chunks = [];
+  #wake = null;
+  #failure = null;
+  #ended = false;
+
+  constructor(id, size) {
+    this.id = id;
+    this.size = size;
+  }
+
+  #notify() {
+    this.#wake?.();
+    this.#wake = null;
+  }
+
+  write(chunk) {
+    if (this.#failure) throw this.#failure;
+    this.#chunks.push(chunk.slice());
+    this.#notify();
+    return true;
+  }
+
+  end() {
+    this.#ended = true;
+    this.#notify();
+  }
+
+  async terminate() {
+    this.#failure ??= new Error('Stream terminated');
+    this.#notify();
+  }
+
+  async *[Symbol.asyncIterator]() {
+    while (!this.#failure) {
+      if (this.#chunks.length > 0) yield this.#chunks.shift();
+      else if (this.#ended) return;
+      else await new Promise((resolve) => void (this.#wake = resolve));
+    }
+    throw this.#failure;
+  }
+}
+
 class HubClient extends Emitter {
   #connection = null;
 
@@ -32,6 +76,14 @@ class HubClient extends Emitter {
     this.#connection.deliver(name, data);
     return Promise.resolve();
   }
+
+  getStream(id) {
+    return this.#connection.getStream(id);
+  }
+
+  createStream(name, size, id) {
+    return this.#connection.createStream(name, size, id);
+  }
 }
 
 class Connection extends Emitter {
@@ -39,8 +91,8 @@ class Connection extends Emitter {
   #client = null;
   api = {};
   active = false;
-  isDropping = false;
   calls = [];
+  streams = new Map();
 
   constructor(units) {
     super();
@@ -59,6 +111,24 @@ class Connection extends Emitter {
     this.#client = null;
     if (client) client.emit('close');
     this.emit('close');
+  }
+
+  // A server stream may fill a readable the client announced by its id
+  createStream(name, size, id = crypto.randomUUID()) {
+    const stream = this.streams.get(id) ?? new Stream(id, size);
+    stream.size = size;
+    this.streams.set(id, stream);
+    return stream;
+  }
+
+  createReadable() {
+    return this.createStream('', 0);
+  }
+
+  getStream(id) {
+    const stream = this.streams.get(id);
+    if (!stream) throw new Error(`Stream ${id} is not initialized`);
+    return stream;
   }
 
   async load(...names) {
@@ -81,6 +151,7 @@ class Connection extends Emitter {
     const context = { client: this.#client };
     await tick();
     const result = await handler(copy(args), context);
+    if (result instanceof Error) throw result;
     if (!this.active) throw new Error('Connection closed');
     return copy(result);
   }
@@ -88,7 +159,7 @@ class Connection extends Emitter {
   deliver(name, data) {
     const packet = copy(data);
     setImmediate(() => {
-      if (!this.active || this.isDropping) return;
+      if (!this.active) return;
       const index = name.indexOf('/');
       const unit = name.slice(0, index);
       const event = name.slice(index + 1);

@@ -1,50 +1,53 @@
 'use strict';
 
-const globalStorage = require('./globalstorage.js');
-const xxii = require('xxii-schema');
+const { open } = require('./globalstorage.js');
+
+const schema = {
+  entities: {
+    Author: { name: 'string', email: 'string' },
+    Post: {
+      fields: {
+        title: 'string',
+        content: { type: 'string', text: true },
+        author: { one: 'Author' },
+      },
+      audit: true,
+    },
+  },
+};
 
 const main = async () => {
-  const xxiiSchema = await xxii.load();
-  console.log(xxiiSchema);
-  const storage = await globalStorage.open({ schema: xxiiSchema });
+  const storage = await open({ path: './gs-example', schema });
 
-  const authorData = { name: 'Timur', email: 'timur@example.com' };
-  const authorId = await storage.insert(authorData);
-  const authorRecord = await storage.record(authorId);
-  authorRecord.email = 'timur.shemsedinov@gmail.com';
-  await authorRecord.save();
+  const author = await storage.Author.insert({
+    name: 'Timur',
+    email: 'timur@example.com',
+  });
+  author.email = 'timur.shemsedinov@gmail.com';
+  await author.save();
 
-  const post = { title: 'Example', content: 'Text', author: authorId };
+  const post = { title: 'Example', content: 'Text', author: author.id };
   const postRecord = await storage.Post.insert(post);
 
-  postRecord.on('update', ({ data, delta }) => {
-    console.log('Record updated:', { id: postRecord.id, data, delta });
+  postRecord.on('change', ({ id, revision }) => {
+    console.log('Record committed:', { id, revision });
   });
 
   console.log('Title:', postRecord.title);
-  console.log('Content:', postRecord.content);
-  console.log('Author:', postRecord.author);
-
-  postRecord.content += 'example';
+  postRecord.content += ' example';
   postRecord.title = 'Updated Example';
-
-  const delta = postRecord.delta();
-  console.log('Delta before save:', delta);
-
+  console.log('Delta before save:', postRecord.delta());
   await postRecord.save();
 
   const postAuthor = await postRecord.author.record();
   console.log('Author name:', postAuthor.name);
 
-  const exists = await storage.has(postRecord.id);
-  if (exists) {
-    const data = await storage.get(postRecord.id);
-    data.content += ' more changes';
-    await storage.set(postRecord.id, data);
-  }
+  const page = await storage.query({ entity: 'Post', text: 'example' });
+  console.log('Found posts:', page.items.length);
 
   const valid = await storage.validate({ last: 10 });
-  console.log('Storage valid after adding:', valid);
+  console.log('Audit chain:', valid);
+  await storage.close();
 };
 
 main();
