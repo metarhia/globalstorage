@@ -696,6 +696,10 @@ test('a tampered delta version is corrupt on read', async (t) => {
   const heads = await db.heads(id);
   assert.equal(heads.length, 1);
   const folder = nodeFolder(id);
+  const stored = JSON.parse(await files.read(folder, `${heads[0]}.json`));
+  assert.equal(stored.node.kind, 'delta');
+  stored.node.data = [[['value', 'text'], 'forged']];
+  await files.write(folder, `${heads[0]}.json`, JSON.stringify(stored));
   await assert.rejects(db.get(id), { code: 'ECORRUPT' });
 });
 

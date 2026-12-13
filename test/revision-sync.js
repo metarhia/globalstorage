@@ -107,6 +107,8 @@ test('exports omit orphans and imports reject unrelated cuts', async (t) => {
   };
   const detached = await revisionId(meta, node);
   const dir = nodeFolder(id);
+  const text = JSON.stringify({ node, time: Date.now() });
+  await raw.write(dir, `${detached}.json`, text);
   const [head] = meta.heads;
   assert.equal(await a.readRecord(id, { revision: detached }), null);
   await assert.rejects(a.update(id, { count: 0 }, { parents: [detached] }), {

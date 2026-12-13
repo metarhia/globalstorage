@@ -685,9 +685,79 @@ message claim the authority.
 Content grants, with field rules or a read filter, never receive versioned
 records; an export page skips them and sends the rest.
 
+An export page sends each record once: the join of its deltas in that page,
+or its full state when an entry carries none. A session keeps its pull
+cursor per peer, `selection` and `policyId`. Change `policyId` whenever the
+grant's read rules change: a delta already sent under the old rules is not
+sent again.
+
+### Retention
+
+A collection's `retention` option says how much editing history its
+versioned records keep:
+
+| Policy    | Default for        | Keeps                                                                      |
+| --------- | ------------------ | -------------------------------------------------------------------------- |
+| `full`    | versioned          | every revision                                                             |
+| `compact` | none               | each head and its delta chain down to the nearest snapshot                 |
+| `bounded` | none               | revisions within `bounds`: `count` levels below the deepest head, `age` ms |
+| `state`   | mutable, immutable | the heads; every revision is written as a snapshot                         |
+
+Mutable and immutable collections accept only `state`, since they have no
+editing history. `bounded` requires `bounds: { count, age }` with at least
+one positive integer; `bounds` with another policy is `ESCHEMA`. Every policy
+
+| Data                                          | Kept by                                              |
+| --------------------------------------------- | ---------------------------------------------------- |
+| Editing history and local `snapshot` versions | the collection's `retention`                         |
+| Revision graph exchanged under `history`      | what retention keeps is what is exchanged            |
+| Delta exchange buffer                         | `journalEntries`, `journalAgeMs`, `journalBytes`     |
+| CRDT causal metadata                          | the record state; never reclaimed                    |
+| Deletion markers                              | the record state or a deletion head; never reclaimed |
+| Audit blocks and checkpoints                  | the storage `retention` option                       |
+
+Retention compacts a record only once it is settled: every live replica
+holds its last change and, when any uplink is known, one uplink does. A
+commit compacts its record at once when it is already settled. Call
+`retain({ cursor, limit, signal })` periodically to sweep the rest: each call
+scans up to `limit` records (default 256) and returns
+`{ cursor, compacted, removed, deferred }`; repeat with `cursor` until it is
+null. Records not settled yet and encrypted records while keys are locked
+are `deferred` to a later sweep, so `retain` never waits for unlock. An
+explicit `compact(id, retain)` ignores the policy and the settled rule but
+
+A grant can attest the replica that holds it:
+`permissions.grant(rules, { replica: 'phone-1' })`, at most 256 bytes. When
+such a client presents a journal cursor to `exportPage`, the server records
+it as that replica's progress for that selection. A replica keeps at most 16
+selections, and its new ones never displace another replica's entries. An
+uplink session records how far the remote acknowledged its pushes. Of 4,096
+entries in all, a full table drops the client entry acknowledged longest ago,
+never an uplink's. A replica is live while it acknowledged
+within `open({ absence })` (default 30 days) and at or past where this
+storage was `absence` ago. A replica that stops, or keeps acknowledging an
+old position, stops holding history back. Absence revokes nothing. An ack
+is recorded for any grant that attests a replica, whatever its rights, and
+grants with the same `replica` label and selection share one entry, so one
+of them can advance it for another. That only costs the label's own merges:
+attest a distinct label for each replica.
+`sync.replicas()` lists the entries and `sync.forget(key)` drops one. A
+damaged progress file never fails `open()` and is reported as an `error`
+event once `open()` has resolved. A damaged client entry is dropped, which
+costs only compaction; a damaged uplink entry is kept at position 0, so
+changes not yet pushed stay unsettled until the uplink acknowledges them.
+
+An uplink session that starts more than `absence` after its last completed
+cycle, or whose pull position the remote journal no longer holds, emits
+`stale` with `{ replica, since, reason, unsent }`; `reason` is `absence` or
+`horizon` and `unsent` says the uplink lacks local changes. The session then
+recovers by its normal cycle, pull before push, and emits `recovered` with
+`{ replica, conflicts }`: the versioned records it changed that were left
+with competing heads. When the remote compacted the common base, `merge`
 lock; an edit write whose resolver or validator ran while another write of
 the same record committed starts again from the current state, up to 8
 times, before it rejects with `ECONFLICT`.
+
 ## Development
 
 Run `npm ci`, `npm run build` and `npm test` from the checkout. The build

@@ -300,6 +300,11 @@ export interface StorageOptions {
   journalAgeMs?: number;
   journalBytes?: number;
   /**
+   * How long a replica may go without acknowledging progress before it is
+   * absent (ms, default 30 days): retention stops keeping history for it.
+   */
+  absence?: number;
+  /**
    * A function of its arguments: it may run more than once for one write,
    * and reads of other records inside it are not fenced.
    */
@@ -466,6 +471,8 @@ export class Storage {
     },
   ): Promise<boolean>;
   on(name: 'change', listener: (event: StorageEvent) => void): this;
+  on(name: 'stale', listener: (event: StaleEvent) => void): this;
+  on(name: 'recovered', listener: (event: RecoveredEvent) => void): this;
   on(name: string, listener: (event: any) => void): this;
   off(name: string, listener: (event: any) => void): this;
   subscribe(id: string, listener: (event: StorageEvent) => void): () => void;
@@ -507,6 +514,12 @@ export class Storage {
     right: string,
     options?: MutationOptions,
   ): Promise<{ hash?: string | null; conflicts?: unknown[]; reason?: string }>;
+  /**
+   * Compacts one page of settled versioned records under their collection's
+   * retention policy. Encrypted history waits for unlock as `deferred`;
+   * call again with the returned cursor until it is null.
+   */
+  retain(options?: RetainOptions): Promise<RetainResult>;
   compact(
     id: string,
     retain?: string[],
@@ -568,6 +581,12 @@ type Right = 'read' | 'write' | 'delete';
 type RecordResource = { id: string; scope?: string; entity?: string };
 export interface GrantOptions {
   signal?: AbortSignal;
+  /**
+   * The replica that holds the grant, attested by the application from its
+   * own authentication (1 to 256 UTF-8 bytes). It grants no right; without
+   * it the grant is anonymous and its progress is not recorded.
+   */
+  replica?: string;
   client?: object;
   cipher?: CryptoKey;
   validate?(
@@ -585,6 +604,7 @@ export interface GrantOptions {
 }
 export interface Access {
   readonly token: string;
+  readonly replica: string | null;
   readonly signal: AbortSignal;
   readonly needsData: boolean;
   readonly cipher: CryptoKey | null;
@@ -699,7 +719,56 @@ type BinaryTransferConnection =
       unit?: string;
       key?: CryptoKey;
     };
+/**
+ * An uplink session found this replica stale (D11.4): away longer than
+ * `absence`, or its pull cursor behind the remote journal. The cycle
+ * recovers as usual, pull before push; `unsent` says this replica holds
+ * changes the uplink has not acknowledged.
+ */
+export interface StaleEvent {
+  replica: string;
+  /** End of the last completed cycle, or null when never synced. */
+  since: number | null;
+  reason: 'absence' | 'horizon';
+  unsent: boolean;
+}
+/** The stale cycle completed; `conflicts` lists versioned records it left
+ * with competing heads. */
+export interface RecoveredEvent {
+  replica: string;
+  conflicts: string[];
+}
+export interface RetainOptions {
+  signal?: AbortSignal;
+  /** A cursor returned by the previous page, or null to start. */
+  cursor?: string | null;
+  /** Records scanned per page, 1 to 4096 (default 256). */
+  limit?: number;
+}
+export interface RetainResult {
+  cursor: string | null;
+  compacted: number;
+  removed: number;
+  /** Records not settled yet, or encrypted while keys are locked. */
+  deferred: number;
+}
+/**
+ * A replica's acknowledged position in this storage's sequence: a client
+ * acks the journal cursor it presents, an uplink acks this replica's pushes.
+ */
+export interface ReplicaProgressEntry {
+  readonly key: string;
+  readonly kind: 'client' | 'uplink';
+  readonly replica: string;
+  readonly seq: number;
+  readonly acked: number;
+  /** Acked within `absence`, and past where this storage was then. */
+  readonly live: boolean;
+}
 export interface Synchronization {
+  replicas(): ReplicaProgressEntry[];
+  /** Drops an entry, so retention stops keeping history for it. */
+  forget(key: string): Promise<boolean>;
   anchor(): Promise<import('./lib/checkpoints').AnchorReceipt | null>;
   invokeContract(
     request: import('./lib/contract').InvokeContract,

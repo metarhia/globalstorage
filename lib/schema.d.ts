@@ -47,6 +47,21 @@ export type IndexDeclaration =
  */
 export type SyncPolicy = 'local' | 'snapshot' | 'history';
 
+/**
+ * Editing history kept for versioned records (D11.1): `full` keeps every
+ * revision, `compact` each head's chain down to its keyframe, `bounded`
+ * what is within `bounds`, `state` the heads only. Heads, merge bases and
+ * deletion heads are always kept. Mutable and immutable records accept only
+ * `state`.
+ */
+export type RetentionPolicy = 'full' | 'compact' | 'bounded' | 'state';
+
+/** Positive limits, at least one: revision levels below the heads, and ms. */
+export interface RetentionBounds {
+  count?: number;
+  age?: number;
+}
+
 export interface EntityOptions {
   fields?: Entries<Field>;
   strategy?: RecordStrategy;
@@ -58,6 +73,10 @@ export interface EntityOptions {
   authority?: string | { keyId: string; epoch: number } | null;
   /** Defaults to `history` for versioned records, else `snapshot`. */
   sync?: SyncPolicy;
+  /** Defaults to `full` for versioned records, else `state`. */
+  retention?: RetentionPolicy;
+  /** Required with `bounded`, refused with any other policy. */
+  bounds?: RetentionBounds;
   scope?: string;
   strict?: boolean;
 }
@@ -94,6 +113,8 @@ export interface Entity {
   readonly encrypt: string;
   readonly authority: EntityOptions['authority'];
   readonly sync: SyncPolicy;
+  readonly retention: RetentionPolicy;
+  readonly bounds: Readonly<RetentionBounds> | null;
   readonly scope: string;
   readonly isStrict: boolean;
 }
