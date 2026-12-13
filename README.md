@@ -193,6 +193,9 @@ Versioned collections retain independently addressed snapshots and deltas.
 Competing heads raise `ECONFLICT` on record reads and saves. Pending edits on
 an open view remain available through `delta()` while the history is resolved.
 
+Only `delete` removes a record: the data of `insert`, `set` and `update`,
+and the changes of `swap`, must be a plain object. Anything else, null
+included, is `ESCHEMA` and writes nothing.
 `set`, `update`, `delete` and `swap` can compare the observed revision under
 the writer lock. A failed comparison returns false. Collection record views
 keep pending edits until `save` succeeds. Changes appear in subscription
@@ -457,8 +460,6 @@ from `Permissions` after authenticating the connection. Clients use
 `storage.sync.attach` with a token, local policy and peer identity.
 `detach` retires the current session. Explicit peer exchanges use the same
 grant and record formats. Local-only records remain on their installation.
-A private versioned record keeps its private history. To publish its current
-value, read it with `get` and `insert` that value under the public entity and
 Each acknowledged import saves the remote journal position with the local
 outbound cursor. An authenticated restore that moves backward reconciles the
 eligible inventory in both directions. A changed identity or conflicting
@@ -466,9 +467,6 @@ signed history suspends synchronization for manual recovery. Accepting a
 replacement checkpoint requires the configured recovery verifier and retains
 the previous anchor.
 
-Versioned inventory entries advertise their heads. The receiver requests
-missing ancestors in bounded batches, using an opaque continuation for each
-subsequent batch. It stops at revisions already in its published history.
 `registerStorage(host, storage, { permissions, methods })` exposes only the
 routes that `methods` lists, each with the access value that the host receives
 as `options.access`. The routes are `release`, `manifest`, `prepare`,
@@ -490,6 +488,10 @@ workers do not open it. Duplicate-open protection covers one isolate only, not
 other processes or programs on the same directory, and there is no lock file
 or cross-process coordination.
 
+Versioned inventory entries of a `history` collection advertise their heads.
+The receiver requests missing ancestors in bounded batches, using an opaque
+continuation for each subsequent batch. It stops at revisions already in its
+published history.
 A network session performs this exchange automatically. When copying a page
 directly between stores, use the exporting grant for the revision resolver.
 
@@ -521,10 +523,71 @@ receiver tracks incomplete fragments separately until it verifies a whole chunk.
 resumption. Use `retainPartial: false` when a transient peer transfer must
 discard its incomplete local draft on failure.
 
+### Synchronization policies
+
 A collection's `sync` option names what leaves the installation. Grants
 decide who may exchange it: each rule names its `read`, `write` and `delete`
 rights, and a network operation needs only its own right. A rule with any
 other key, such as a `sync` right, is refused with `TypeError`.
+
+| Policy     | Default for        | Mutable and immutable records                | Versioned records                |
+| ---------- | ------------------ | -------------------------------------------- | -------------------------------- |
+| `local`    | none               | never synchronized                           | never synchronized               |
+| `snapshot` | mutable, immutable | delta-state exchange, full states to recover | head versions with causal clocks |
+| `history`  | versioned          | not allowed (`ESCHEMA`)                      | the retained revision graph      |
+
+Any other name, including the former `'sync'`, is `ESCHEMA`. A record is
+`local` or follows its collection: `sync: 'local'` on a write or
+`setPolicy(id, 'local')` keeps one record private. `setPolicy` with a name
+outside the three is a `TypeError`, with another collection's policy
+`ESCHEMA`. A private versioned record of a `snapshot` collection can be
+published with `setPolicy(id, 'snapshot')`: only its head versions leave,
+though their clocks show how many edits preceded them. In a `history`
+collection the same change is `EPRIVATEHISTORY`, because it would publish
+the private graph. To publish such a value, read it with `get` and `insert` it
+as a new record. Changing a versioned collection between `snapshot` and
+`history` on an existing root is unsupported: its stored nodes then fail
+verification with `ECORRUPT`.
+
+In a versioned `snapshot` collection each version carries a clock: the
+edits it has seen, by replica. Its id hashes the record identity, schema,
+clock and state, not the parents, so the same version has the same id and
+record revision on every replica. Each replica keeps its own local history
+of the versions it stored. An export sends the current heads with their
+states and clocks; `revisionNodes` answers `EACCESS` for these records. The
+receiver drops versions that its heads have seen, adopts successors and keeps
+concurrent versions as competing heads; `get` then answers `ECONFLICT`. Two
+competing heads reconcile automatically only when their states are equal,
+or when this replica holds every common version both clocks witnessed and
+A deletion is a version without a state: versions it has seen cannot bring
+the record back, while a concurrent edit stays as a second head.
+A clock lists, by replica, the edit counters it has seen as closed intervals
+`[[start, end], ...]`: ascending, neither overlapping nor adjacent, so a gap
+costs one interval. It holds at most 256 replicas and 64 intervals per
+replica; a local edit beyond that is `ELIMIT`, and a received one
+`EPROTOCOL`. A resolution whose `parents` cover all heads keeps clocks
+compact. The heads witness every edit this replica committed; an eviction
+keeps the highest edit counter they show beside the record's nodes. So the
+replica never reuses a counter, and an evicted record comes back from any
+copy, older or newer; a lineage started on the id after eviction continues
+past the kept counter. A copy that claims edits of this replica it never
+issued is `EPROTOCOL`.
+A received version that reuses the edit of a different version is
+`EPROTOCOL` too. Each version is always checked against the current heads
+and the other versions of its message; older stored versions are checked
+only as far as the bounded search of one message reaches.
+
+With an `authority`, only that key writes, and its signed heads replace the
+receiver's when their clocks have seen every local head; a concurrent or
+stale authority state is `EACCESS` and changes nothing. Other signed records
+adopt only a successor of the local state: concurrent signed versions are
+`ECONFLICT` and change nothing. A `resolveSigner` callback receives the
+record metadata and must not derive a public key from it: that would let a
+message claim the authority.
+
+Content grants, with field rules or a read filter, never receive versioned
+records; an export page skips them and sends the rest.
+
 lock; an edit write whose resolver or validator ran while another write of
 the same record committed starts again from the current state, up to 8
 times, before it rejects with `ECONFLICT`.

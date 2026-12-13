@@ -400,3 +400,63 @@ test('journal keeps its epoch for an oversized mutable delta', async () => {
   assert.equal(Object.hasOwn(page.entries[0], 'delta'), false);
   await files.close();
 });
+
+test('local writes refuse data that is not an object', async (t) => {
+  const schema = {
+    entities: {
+      Mutable: { strategy: 'mutable' },
+      Fixed: { strategy: 'immutable' },
+      Draft: { strategy: 'versioned' },
+    },
+  };
+  const storage = await open({ memory: true, schema });
+  t.after(() => storage.close());
+  const refused = { code: 'ESCHEMA', message: 'Record data must be an object' };
+  for (const entity of Object.keys(schema.entities)) {
+    const id = await storage.insert({ n: 1 }, { entity });
+    const before = await storage.metadata(id);
+    const fresh = `${entity}-fresh`;
+    for (const data of [null, [1], 'text']) {
+      const context = `${entity} ${JSON.stringify(data)}`;
+      const writes = [
+        () => storage.insert(data, { entity }),
+        () => storage.insert(data, { entity, id: fresh }),
+        () => storage.set(id, data),
+        () => storage.set(fresh, data, { entity }),
+        () => storage.update(id, data),
+        () => storage.mutate([{ op: 'set', id, data }]),
+      ];
+      if (entity === 'Mutable') {
+        writes.push(() => storage.swap(id, data));
+        writes.push(() => storage.mutate([{ op: 'swap', id, data }]));
+      }
+      for (const write of writes) {
+        await assert.rejects(write(), refused, context);
+      }
+      assert.deepEqual(await storage.metadata(id), before, context);
+      assert.equal(await storage.has(fresh), false, context);
+    }
+  }
+});
+
+test('a field given as undefined is absent in every strategy', async (t) => {
+  const schema = {
+    entities: {
+      Mutable: { strategy: 'mutable' },
+      Draft: { strategy: 'versioned', sync: 'snapshot' },
+      Log: { strategy: 'versioned' },
+    },
+  };
+  const storage = await open({ memory: true, schema });
+  t.after(() => storage.close());
+  for (const entity of Object.keys(schema.entities)) {
+    const id = await storage.insert({ a: 1, b: undefined }, { entity });
+    assert.deepEqual(await storage.get(id), { a: 1 }, entity);
+    await storage.set(id, { a: 2, c: 3, b: undefined });
+    assert.deepEqual(await storage.get(id), { a: 2, c: 3 }, entity);
+    await storage.mutate([{ op: 'set', id, data: { a: 4, d: undefined } }]);
+    assert.deepEqual(await storage.get(id), { a: 4 }, entity);
+    await storage.update(id, { a: undefined, e: 5 });
+    assert.deepEqual(await storage.get(id), { e: 5 }, entity);
+  }
+});

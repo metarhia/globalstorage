@@ -250,3 +250,29 @@ test('a peer exchange closes with its connection', async (t) => {
   socket.close();
   await until(() => peer.status === 'detached');
 });
+
+test('a sealed uplink pushes record pages', async (t) => {
+  const [local, remote] = await Promise.all([
+    open({ memory: true }),
+    open({ memory: true }),
+  ]);
+  const server = serve(remote);
+  const { socket, options } = server.connect();
+  const { secretKey: key } = await generateKeys('data');
+  const token = server.permissions.grant(rules, { cipher: key });
+  t.after(async () => {
+    await local.close();
+    server.service.close();
+    await remote.close();
+  });
+  await local.sync.attach(socket, { ...options, token, key });
+  const id = await local.insert({ sealed: true }, { scope: 'room' });
+  await local.sync.sync();
+  assert.deepEqual(await remote.get(id), { sealed: true });
+  const pushed = socket.calls.filter((call) =>
+    call.method.endsWith('/importPage'),
+  );
+  assert.equal(pushed.length, 1);
+  assert.equal(JSON.stringify(pushed).includes('sealed'), false);
+  await local.sync.detach();
+});

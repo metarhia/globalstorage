@@ -4,9 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, Permissions, generateKeys } = require('..');
 
-const access = Permissions.local([
-  { read: true, write: true, delete: true, sync: true },
-]);
+const access = Permissions.local([{ read: true, write: true, delete: true }]);
 const resolveFrom = (source) => ({
   revisionNodes: (offer, cursor, request) =>
     source.sync.revisionNodes(offer, cursor, { access, ...request }),
@@ -101,7 +99,7 @@ test('paged revisions publish complete, concurrent heads', async (t) => {
   assert.deepEqual(await a.heads(id), await b.heads(id));
 });
 
-test('a private version publishes as an independent snapshot', async (t) => {
+test('a private history publishes as an independent record', async (t) => {
   const schema = { entities: { draft: { strategy: 'versioned' } } };
   const source = await open({ memory: true, schema });
   const peer = await open({ memory: true, schema });
@@ -113,7 +111,7 @@ test('a private version publishes as an independent snapshot', async (t) => {
   );
   const privateHeads = await source.heads(id);
   await source.update(id, { text: 'published' });
-  await assert.rejects(source.setPolicy(id, 'sync'), {
+  await assert.rejects(source.setPolicy(id, 'history'), {
     code: 'EPRIVATEHISTORY',
   });
   const shared = await source.insert(await source.get(id), { entity });
@@ -135,13 +133,16 @@ test('a record cannot publish a device-local collection', async (t) => {
   const db = await open({ memory: true, schema });
   t.after(() => db.close());
   await assert.rejects(
-    db.insert({ key: 1 }, { entity: 'Secret', sync: 'sync' }),
+    db.insert({ key: 1 }, { entity: 'Secret', sync: 'snapshot' }),
     {
       code: 'ESCHEMA',
     },
   );
   const id = await db.insert({ key: 1 }, { entity: 'Secret' });
-  await assert.rejects(db.setPolicy(id, 'sync'), { code: 'ESCHEMA' });
+  await assert.rejects(db.setPolicy(id, 'snapshot'), {
+    code: 'ESCHEMA',
+    message: 'Local-only entity',
+  });
   assert.equal((await db.sync.exportPage(null, { access })).records.length, 0);
 });
 
@@ -203,7 +204,7 @@ test('export cursors resume in a new grant session', async (t) => {
   const a = await open({ memory: true });
   t.after(() => a.close());
   for (let i = 0; i < 6; i++) await a.insert({ i });
-  const rules = [{ read: true, sync: true }];
+  const rules = [{ read: true }];
   const exportFrom = (cursor, options = {}) =>
     a.sync.exportPage(cursor, {
       access: Permissions.local(rules),

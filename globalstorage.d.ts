@@ -10,6 +10,7 @@ import type {
 } from './lib/binary';
 import type { RecordView, RecordFields, Collection } from './lib/views';
 import type { Entity, Schema, RecordStrategy, CrdtKind } from './lib/schema';
+import type { SyncPolicy } from './lib/schema';
 import type { Query, QueryResult } from './lib/query';
 import type {
   Blockchain,
@@ -307,7 +308,8 @@ export interface Snapshot<T extends RecordFields = RecordFields> {
 }
 export interface RecordMeta extends Omit<Snapshot, 'data'> {
   seq: number;
-  sync: 'sync' | 'local';
+  /** `local`, or the policy of the record's collection. */
+  sync: SyncPolicy;
   deleted: boolean;
   checksum: string;
   audit: string | null;
@@ -332,7 +334,8 @@ export interface MutationOptions {
   scope?: string;
   revision?: string | null;
   parents?: string[];
-  sync?: 'local' | 'sync';
+  /** `local`, or the collection's policy; anything else is `ESCHEMA`. */
+  sync?: SyncPolicy;
   sign?: boolean;
   signal?: AbortSignal;
 }
@@ -342,7 +345,7 @@ export interface StorageEvent {
   scope: string;
   revision: string;
   deleted: boolean;
-  sync: 'local' | 'sync';
+  sync: SyncPolicy;
   origin: string;
   delta: RecordFields | null;
 }
@@ -422,9 +425,14 @@ export class Storage {
     delta: CrdtState,
     options: MutationOptions & { sync: 'local' },
   ): Promise<string | false>;
+  /**
+   * A record is `local` or follows its collection. Another name is a
+   * `TypeError`, another collection's policy `ESCHEMA`; a versioned record
+   * becoming `history` is `EPRIVATEHISTORY`.
+   */
   setPolicy(
     id: string,
-    policy: 'local' | 'sync',
+    policy: SyncPolicy,
     options?: MutationOptions,
   ): Promise<string | false>;
   evict(
@@ -462,6 +470,12 @@ export class Storage {
       ) => Awaitable<boolean>;
     },
   ): Promise<QueryResult<T>>;
+  /**
+   * Without a merge, `reason` says why: `unrelated` (no common history),
+   * `limit` (search exhausted), `missing` (the base is not stored here),
+   * `ambiguous` (bases disagree), `conflict` (fields changed on both sides),
+   * `stale` (the target revision changed, or a head already covers it).
+   */
   merge(
     id: string,
     left: string,

@@ -40,6 +40,13 @@ export type IndexDeclaration =
       text?: boolean;
     };
 
+/**
+ * `local`: never synchronized. `snapshot`: current states only; versioned
+ * records travel as head versions with causal clocks. `history`: the
+ * revision graph, versioned records only.
+ */
+export type SyncPolicy = 'local' | 'snapshot' | 'history';
+
 export interface EntityOptions {
   fields?: Entries<Field>;
   strategy?: RecordStrategy;
@@ -49,7 +56,8 @@ export interface EntityOptions {
   sign?: false | 'optional' | 'required';
   encrypt?: string;
   authority?: string | { keyId: string; epoch: number } | null;
-  sync?: 'sync' | 'local';
+  /** Defaults to `history` for versioned records, else `snapshot`. */
+  sync?: SyncPolicy;
   scope?: string;
   strict?: boolean;
 }
@@ -85,7 +93,7 @@ export interface Entity {
   readonly sign: NonNullable<EntityOptions['sign']>;
   readonly encrypt: string;
   readonly authority: EntityOptions['authority'];
-  readonly sync: NonNullable<EntityOptions['sync']>;
+  readonly sync: SyncPolicy;
   readonly scope: string;
   readonly isStrict: boolean;
 }
