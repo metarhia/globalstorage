@@ -22,14 +22,14 @@ test('Node adapter rejects symlink traversal below its root', async (t) => {
   await symlink(outside, path.join(root, 'binaries', 'remote'), 'dir');
   const files = await openFiles(root);
   t.after(() => files.close());
-  await assert.rejects(
-    files.read('binaries/remote', 'item.json'),
-    /Not a directory/,
-  );
-  await assert.rejects(
-    files.write('binaries/remote', 'item.json', 'outside'),
-    /Not a directory/,
-  );
+  await assert.rejects(files.read('binaries/remote', 'item.json'), {
+    code: 'ECORRUPT',
+    message: /Not a directory/,
+  });
+  await assert.rejects(files.write('binaries/remote', 'item.json', 'outside'), {
+    code: 'ECORRUPT',
+    message: /Not a directory/,
+  });
   await assert.rejects(readFile(path.join(outside, 'item.json')), {
     code: 'ENOENT',
   });

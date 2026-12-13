@@ -61,10 +61,10 @@ test('encrypted file replays a torn overwrite after rotation', async (t) => {
   const payload = await fs.readFile(path.join(folder, `${id}.bin`));
   assert.equal(payload.includes(Buffer.alloc(50, 65)), false);
   const omitted = await open({ path: root });
-  await assert.rejects(
-    omitted.binary.manifest(reference),
-    /key does not match/,
-  );
+  await assert.rejects(omitted.binary.manifest(reference), {
+    code: 'ECONFLICT',
+    message: /key does not match/,
+  });
   await omitted.close();
   const reopened = await open({ path: root, binary: { encryption } });
   t.after(() => reopened.close());

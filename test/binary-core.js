@@ -39,7 +39,7 @@ test('concurrent downloads share a completed destination', async (t) => {
     connection.close();
     await store.close();
   });
-  const rules = [{ namespace: 'media', write: true, sync: true }];
+  const rules = [{ namespace: 'media', write: true }];
   const options = { connection, access: Permissions.local(rules) };
   const first = store.sync.download(ref, options);
   await entered.promise;
@@ -91,7 +91,7 @@ test('aborting a range request during startup drains the stream', async (t) => {
     };
     return stream;
   };
-  const access = Permissions.local([{ namespace, write: true, sync: true }]);
+  const access = Permissions.local([{ namespace, write: true }]);
   await assert.rejects(
     store.sync.download(ref, {
       connection,
@@ -188,7 +188,7 @@ test('temporary downloads discard interrupted ranges', async (t) => {
   t.after(() => connection.close());
   for (const retainPartial of [true, false]) {
     const namespace = retainPartial ? 'resumable' : 'transit';
-    const access = Permissions.local([{ namespace, write: true, sync: true }]);
+    const access = Permissions.local([{ namespace, write: true }]);
     const destination = { ...ref, namespace };
     const options = { connection, access, destination, retainPartial };
     interrupted = true;
@@ -209,7 +209,7 @@ test('temporary downloads discard interrupted ranges', async (t) => {
   }
   const namespace = 'rejected';
   const destination = { ...ref, namespace };
-  const access = Permissions.local([{ namespace, write: true, sync: true }]);
+  const access = Permissions.local([{ namespace, write: true }]);
   const options = { connection, access, destination, retainPartial: false };
   for (const synchronous of [false, true]) {
     if (synchronous) {
@@ -263,10 +263,10 @@ test('sparse transfers expose only verified chunks', async (t) => {
     await assert.rejects(draft.read(1, 4), /not confirmed/i);
     await draft.close();
     draft = await binary.open({ namespace, id, existing: true });
-    await assert.rejects(
-      draft.write(Uint8Array.of(255), 0),
-      /chunk hash mismatch/,
-    );
+    await assert.rejects(draft.write(Uint8Array.of(255), 0), {
+      code: 'EINVALID',
+      message: /chunk hash mismatch/,
+    });
     await draft.write(bytes.subarray(0, 1), 0);
     assert.deepEqual((await draft.progress()).ranges, []);
     await draft.write(bytes.subarray(1, 4), 1);
@@ -330,10 +330,10 @@ test('verified ranges and frozen publications survive reopening', async (t) => {
   const id = draft.id;
   await draft.write(bytes.subarray(4), 4);
   assert.deepEqual((await draft.progress()).ranges, [[4, 7]]);
-  await assert.rejects(
-    draft.write(Uint8Array.of(1, 1, 1, 1), 0),
-    /chunk hash mismatch/,
-  );
+  await assert.rejects(draft.write(Uint8Array.of(1, 1, 1, 1), 0), {
+    code: 'EINVALID',
+    message: /chunk hash mismatch/,
+  });
   const input = bytes.slice(0, 4);
   const writing = draft.write(input, 0);
   input.fill(9);
@@ -381,7 +381,7 @@ test('verified ranges and frozen publications survive reopening', async (t) => {
   assert.deepEqual(published, ref);
   await pending.close();
   await assert.rejects(reopened.open({ namespace, id, existing: true }), {
-    code: 'BINARY_MISSING',
+    code: 'ENOTFOUND',
   });
 });
 
@@ -451,7 +451,10 @@ test('sealing checks durable chunks after reopening', async (t) => {
   const bodies = `binaries/${namespace}/bodies`;
   await reopenedFiles.binary.write(bodies, id, 0, Uint8Array.of(255));
   const pending = await reopened.open({ namespace, id, existing: true });
-  await assert.rejects(pending.seal(), /does not match its manifest/);
+  await assert.rejects(pending.seal(), {
+    code: 'EINVALID',
+    message: /does not match its manifest/,
+  });
   assert.deepEqual(
     await reopenedFiles.list(`binaries/${namespace}/sealed`),
     [],
@@ -508,7 +511,10 @@ test('seal drains an outstanding read and releases its budget', async (t) => {
       return fail();
     },
   });
-  await assert.rejects(pending.seal(), /Incomplete binary read/);
+  await assert.rejects(pending.seal(), {
+    code: 'ECORRUPT',
+    message: /Incomplete binary read/,
+  });
   fail = () => {
     throw new Error('prefetch failed');
   };
@@ -565,7 +571,10 @@ test('resealing repairs a body and preserves its manifest', async (t) => {
 
   const next = await replacement.open({ namespace });
   await next.write(bytes);
-  await assert.rejects(next.seal({ authorize: () => false }), /not authorized/);
+  await assert.rejects(next.seal({ authorize: () => false }), {
+    code: 'EACCESS',
+    message: /not authorized/,
+  });
   const stillDamaged = await original.openSealed(ref);
   assert.deepEqual(await stillDamaged.read(0, 1), damaged);
   await stillDamaged.close();
@@ -657,7 +666,10 @@ test('tree hash seals an RFC 6962 root over 64 KiB leaves', async (t) => {
       if (at === 0) {
         const wrong = chunk.slice();
         wrong[0] ^= 1;
-        await assert.rejects(copy.write(wrong, 0), /chunk hash mismatch/);
+        await assert.rejects(copy.write(wrong, 0), {
+          code: 'EINVALID',
+          message: /chunk hash mismatch/,
+        });
       }
       await copy.write(chunk, at);
     }
@@ -668,7 +680,7 @@ test('tree hash seals an RFC 6962 root over 64 KiB leaves', async (t) => {
   await plain.write(patterned(10), 0);
   await assert.rejects(
     binary.open({ namespace, id: plain.id, existing: true, hash: 'tree' }),
-    /options conflict/,
+    { code: 'ECONFLICT', message: /options conflict/ },
   );
   const ref = await plain.seal();
   assert.equal(ref.digest, hash(patterned(10)));
@@ -703,10 +715,10 @@ test('tree hash checks chunk sizes, options and recovery', async (t) => {
     binary.open({ namespace, manifest: { ...manifest, chunkSize: 3 * LEAF } }),
     /Invalid binary manifest/,
   );
-  await assert.rejects(
-    binary.open({ namespace, manifest, hash: 'sha256' }),
-    /conflicts with its manifest/,
-  );
+  await assert.rejects(binary.open({ namespace, manifest, hash: 'sha256' }), {
+    code: 'ECONFLICT',
+    message: /conflicts with its manifest/,
+  });
   const validated = await binary.validateManifest(
     { namespace, ...manifest },
     manifest,
@@ -776,7 +788,7 @@ test('media ranges and cancellation keep reader protection', async (t) => {
       lifetime = promise;
     },
   });
-  await assert.rejects(binary.remove(ref), { code: 'BINARY_BUSY' });
+  await assert.rejects(binary.remove(ref), { code: 'EBUSY' });
   control.abort();
   await assert.rejects(response.arrayBuffer(), { name: 'AbortError' });
   await lifetime;
@@ -821,7 +833,7 @@ test('media reuses a caller reader and readers make blobs', async (t) => {
   const blob = await reader.blob({ type: 'video/mp4' });
   assert.equal(blob.type, 'video/mp4');
   assert.deepEqual(await blob.bytes(), payload);
-  await assert.rejects(binary.remove(ref), { code: 'BINARY_BUSY' });
+  await assert.rejects(binary.remove(ref), { code: 'EBUSY' });
   await reader.close();
   assert.equal(await binary.remove(ref), true);
 });
@@ -847,7 +859,7 @@ test('hash schemes name different binaries', async (t) => {
   assert.equal(tree.digest, plain.digest);
   assert.deepEqual([tree.hash, plain.hash], ['tree', 'sha256']);
   const allowed = Permissions.local([
-    { namespace, read: true, sync: true, ids: [`tree-${tree.digest}`] },
+    { namespace, read: true, ids: [`tree-${tree.digest}`] },
   ]);
   await allowed.binary('read', tree);
   await assert.rejects(allowed.binary('read', plain), { code: 'EACCESS' });
@@ -883,7 +895,7 @@ test('hash schemes name different binaries', async (t) => {
   });
   connection.open();
   t.after(() => connection.close());
-  const access = Permissions.local([{ namespace, write: true, sync: true }]);
+  const access = Permissions.local([{ namespace, write: true }]);
   await assert.rejects(
     store.sync.download(tree, { connection, access }),
     /Manifest does not match/,
@@ -947,7 +959,7 @@ test('binary close releases previews before pending opens', async () => {
   isWaiting = true;
   const pending = assert.rejects(
     binary.open({ namespace, id, existing: true }),
-    /Binary store is closed/,
+    { code: 'ECLOSED', message: /Binary store is closed/ },
   );
   await started.promise;
   const closing = binary.close();

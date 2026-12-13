@@ -50,9 +50,13 @@ test('named keys enforce purpose and private material protection', async () => {
   const { secretKey: unlockKey } = await generateKeys('data');
   const value = await store.loadOrCreate('secret', 'data');
   assert.equal(value.secretKey.extractable, false);
-  await assert.rejects(store.export('secret'));
-  await assert.rejects(new KeyStore(files, { unlockKey }).load('secret'));
-  await assert.rejects(store.loadOrCreate('secret', 'agree'));
+  await assert.rejects(store.export('secret'), { code: 'EINVALID' });
+  await assert.rejects(new KeyStore(files, { unlockKey }).load('secret'), {
+  });
+  await assert.rejects(store.loadOrCreate('secret', 'agree'), {
+    code: 'ECONFLICT',
+  });
+  await assert.rejects(store.rotate('absent'), { code: 'ENOTFOUND' });
   await assert.rejects(
     store.import('signing', 'sign', await generateKeys('agree')),
   );

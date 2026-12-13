@@ -309,6 +309,10 @@ receiver tracks incomplete fragments separately until it verifies a whole chunk.
 resumption. Use `retainPartial: false` when a transient peer transfer must
 discard its incomplete local draft on failure.
 
+A collection's `sync` option names what leaves the installation. Grants
+decide who may exchange it: each rule names its `read`, `write` and `delete`
+rights, and a network operation needs only its own right. A rule with any
+other key, such as a `sync` right, is refused with `TypeError`.
 ## Development
 
 Run `npm ci`, `npm run build` and `npm test` from the checkout. The build

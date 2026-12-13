@@ -105,10 +105,11 @@ export type BinaryRead = (
 
 export interface BinarySealOptions {
   signal?: AbortSignal;
+  /** Publishes the binary only when it returns `true`. */
   authorize?: (
     reference: SealedBinaryReference,
     read: BinaryRead,
-  ) => boolean | void | Promise<boolean | void>;
+  ) => boolean | Promise<boolean>;
   published?: (reference: SealedBinaryReference) => unknown;
 }
 

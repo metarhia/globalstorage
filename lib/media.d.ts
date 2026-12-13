@@ -15,8 +15,11 @@ export interface MediaOptions<Resource, Reader> {
    * resource; it stays open. Any other reader is rejected before any bytes.
    */
   reader?: Reader;
-  /** Called for every request with the resource actually served. */
-  authorize?: (resource: Resource) => boolean | void | Promise<boolean | void>;
+  /**
+   * Called for every request with the resource actually served; the
+   * resource is served only when it returns `true`.
+   */
+  authorize?: (resource: Resource) => boolean | Promise<boolean>;
   /** Receives a promise settled when the body ends, fails or is cancelled. */
   waitUntil?: (lifetime: Promise<void>) => void;
 }

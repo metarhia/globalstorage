@@ -424,24 +424,22 @@ export interface GrantRule {
   prefix?: string;
   ids?: readonly string[];
   fields?: Record<string, string | number | boolean | null>;
-  sync?: boolean;
   read?: boolean;
   write?: boolean;
   delete?: boolean;
 }
 type Right = 'read' | 'write' | 'delete';
-type Resource =
-  { id: string; scope?: string; entity?: string } | BinaryReference;
+type RecordResource = { id: string; scope?: string; entity?: string };
 export interface GrantOptions {
   signal?: AbortSignal;
   client?: object;
   cipher?: CryptoKey;
   validate?(
-    meta: Resource,
+    meta: RecordResource,
     data: unknown,
     previous: unknown,
   ): Awaitable<boolean>;
-  filter?(meta: Resource, data: unknown): Awaitable<boolean>;
+  filter?(meta: RecordResource, data: unknown): Awaitable<boolean>;
   resource?(right: Right, ref: BinaryReference): Awaitable<boolean>;
   verifyBinary?(
     ref: SealedBinaryReference,
@@ -454,11 +452,15 @@ export interface Access {
   readonly signal: AbortSignal;
   readonly needsData: boolean;
   readonly cipher: CryptoKey | null;
-  permit(right: Right, resource: Resource, data?: unknown): boolean;
-  assert(right: Right, resource: Resource, data?: unknown): void;
-  canRead(meta: Resource, data?: unknown): Promise<boolean>;
-  validate(meta: Resource, data: unknown, previous: unknown): Promise<void>;
-  allowHistory(meta: Resource): boolean;
+  permit(right: Right, resource: RecordResource, data?: unknown): boolean;
+  assert(right: Right, resource: RecordResource, data?: unknown): void;
+  canRead(meta: RecordResource, data?: unknown): Promise<boolean>;
+  validate(
+    meta: RecordResource,
+    data: unknown,
+    previous: unknown,
+  ): Promise<void>;
+  allowHistory(meta: RecordResource): boolean;
   binary(right: Right, ref: BinaryReference): Promise<void>;
 }
 export class Permissions {
