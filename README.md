@@ -63,6 +63,22 @@ Entity declarations support a flat field map and options such as
 type, the flat field declaration takes precedence. Use an explicit `fields`
 map to select the policy, for example `{ fields: {}, authority: 'operator' }`.
 
+`open({ files })` also takes a custom file system that implements the
+`FileSystem` interface of the declarations; `createMemoryFiles()` and
+`openFiles(path)` return the built-in ones. `open` rejects with `TypeError`
+a file system that lacks one of its methods. Besides reading, writing,
+removing and listing text files, a file system moves them:
+`move(fromFolder, toFolder, [[from, to], ...])` moves each entry on its own,
+atomically where the platform has a native move (a rename on Node.js,
+`FileSystemFileHandle.move` in OPFS). It replaces an existing target, rejects
+a missing source with `ENOTFOUND`, settles every entry it started before it
+rejects, and on a durable root flushes both folders before it resolves. A
+browser without a native move writes each target and then removes its
+source, so a crash can leave a file at both names, or its source beside an
+empty target, never at neither; a write that fails removes a target it
+created.
+Revision imports publish their staged nodes through `move`.
+
 ## Browser and server ownership
 
 Each browser root has one owner at a time. Register the root in the
@@ -390,6 +406,8 @@ Call `await storage.usage()` for the consumption of this storage by area:
 `records`, `revisions`, `binaries` (bodies and their sealed, manifest and pin
 files), `drafts` (pending bodies and receipts), `audit`, `checkpoints`,
 `indexes`, `keys`, `journals`, `metadata` (state and synchronization files),
+`temporary` (unpublished writes, revision import staging and checkpoint scan
+pages) and `unrecognized`,
 which lists any location no area claims in `paths`. It is computed on request,
 keeps no counters, holds no lock beyond one directory read and never blocks
 writers, so figures under concurrent writes are approximate. Every area
@@ -413,6 +431,12 @@ summarize elapsed periods. Audited record reads check the persisted checksum
 and block hash against the latest commitment for that record id. The audit
 chain routes lookups by the bits of the record's hash slot (see Record ids). Pruning keeps the authenticated routing
 headers so reads can still detect missing or stale records.
+`validate({ from, last, signal })` checks the audit chain. Without `from`
+and `last` it also reads every stored revision node of every versioned
+record, heads and history alike: a node that does not match its hash, or a
+missing head, makes the result `valid: false` with a `reason` naming the
+record. Encrypted nodes are read with their key, so on a locked store this
+waits for unlock, cancelled by `signal`.
 Trusted JavaScript contracts use registered local
 implementations and a bounded reader with commit-time read-set validation.
 Contracts run trusted JavaScript inside the storage process, without a
@@ -606,6 +630,33 @@ Versioned inventory entries of a `history` collection advertise their heads.
 The receiver requests missing ancestors in bounded batches, using an opaque
 continuation for each subsequent batch. It stops at revisions already in its
 published history.
+Received bodies are staged in `staging/` for the import alone: no other
+reader, export or retention plan sees them. A history of any length imports;
+only the storage quota bounds a whole history, while each batch (64 nodes,
+1 MiB) and the set of requested parents stay bounded. Every rebuilt state is
+validated outside the storage's exclusive lock. One commit then moves the
+validated bodies into `revisions/`, 256 per file system call, and the
+collection's retention runs afterwards in a write of its own; a crash before
+it leaves the full history to the next write of the record or the next
+`retain()`. A write of the same record during the transfer does not restart
+it: within one `importPage` call, or one pushed import, the import goes on
+where it was, or asks again from the top after a compaction or a new cut, and
+validates from scratch. After 8 such changes the record fails with
+`ECONFLICT`, and its page with it. The staging goes when the call ends,
+whatever the outcome, and the next open removes staging that a crash left. A
+failed transfer, a quota error while staging included, thus leaves nothing
+behind and starts over in a later call.
+An offer whose record changed after its export is stale: `revisionNodes`
+answers `ECONFLICT` 'Revision offer is stale', not `EACCESS`, and an uplink
+pushing it leaves the record to its next cycle, which runs in the same
+`sync()`. A cycle that fails while further changes wait is reported as an
+`'error'` event and the next cycle runs, up to 8 failures in a row: `sync()`
+resolves once a cycle succeeds and rejects after the eighth failure.
+Limits that remain: a storage service holds at most 8 pending pushed imports,
+one per grant, each until it publishes, fails, is replaced by a new offer of
+its grant or the grant ends; staging has no budget of its own beyond the
+storage quota; and on Node.js a crash inside a staging write can leave a
+`.partial-` temporary file in `staging/`, which no sweep removes.
 A network session performs this exchange automatically. When copying a page
 directly between stores, use the exporting grant for the revision resolver.
 

@@ -546,6 +546,9 @@ test('an import restarts when retention removes its node', async (t) => {
   // cuts as they are, and only the removal count tells the import
   await y.update(id, { side: 'y' });
   await move(y, x);
+  // `z` branches from that base by one page of nodes. Retention removes the
+  // base after the first page, before the page answering the second request
+  // arrives
   for (let n = 0; n < 64; n++) await z.update(id, { side: n });
   let calls = 0;
   const records = await exportAll(z);

@@ -117,21 +117,28 @@ const takeOver = async (t, browser, path, options) => {
   return openOwner(t, browser.context('tab'), path, options);
 };
 
-// Text writes of matching files wait until the test releases them
+// Text writes of matching files wait until the test releases them: a file
+// that exists before its new text, a new one before it gets its name
 const blockWrites = (matches) => {
   const { prototype } = MockFileHandle;
-  const original = prototype.createWritable;
+  const { createWritable, move } = prototype;
   const release = Promise.withResolvers();
   const state = { started: 0, release: release.resolve };
+  const hold = async (name) => {
+    if (!matches(name)) return;
+    state.started++;
+    await release.promise;
+  };
   prototype.createWritable = async function (...args) {
-    if (matches(this.name)) {
-      state.started++;
-      await release.promise;
-    }
-    return original.apply(this, args);
+    await hold(this.name);
+    return createWritable.apply(this, args);
+  };
+  prototype.move = async function (directory, name = this.name) {
+    await hold(name);
+    return move.call(this, directory, name);
   };
   state.restore = () => {
-    prototype.createWritable = original;
+    Object.assign(prototype, { createWritable, move });
   };
   return state;
 };

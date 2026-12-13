@@ -11,6 +11,7 @@ const {
   openChain,
   verifyProof,
 } = require('..');
+const { recordFolder, recordName, nodeFolder } = require('./utils/layout.js');
 
 const hour = 3600000;
 const crashed = new Error('crashed');
@@ -320,3 +321,82 @@ test('receipt, rollup and pruning resume at every cutoff', async () => {
     seed = expected.disk;
   }
 });
+
+test('validation reports a damaged revision node, head or not', async () => {
+  const damages = ['inner', 'swapped', 'head', 'missing head'];
+  for (const audit of [true, false]) {
+    for (const damage of damages) {
+      const context = `${damage}, audit ${audit}`;
+      const files = createMemoryFiles();
+      const schema = { entities: { Doc: { strategy: 'versioned', audit } } };
+      const db = await open({ files, schema });
+      try {
+        const id = await db.insert({ n: 0 }, { entity: 'Doc' });
+        for (let n = 1; n < 4; n++) await db.update(id, { n });
+        assert.equal((await db.validate()).valid, true, context);
+        const { order, heads } = await db.describeHistory(id);
+        const [head] = heads;
+        const inner = order.find((hash) => !heads.includes(hash));
+        const folder = nodeFolder(id);
+        const headText = await files.read(folder, `${head}.json`);
+        if (damage === 'inner') {
+          await files.write(folder, `${inner}.json`, '{"node":');
+        } else if (damage === 'swapped') {
+          await files.write(folder, `${inner}.json`, headText);
+        } else if (damage === 'head') {
+          await files.write(folder, `${head}.json`, '{"node":');
+        } else {
+          await files.remove(folder, `${head}.json`);
+        }
+        const result = await db.validate();
+        assert.equal(result.valid, false, context);
+        assert.ok(result.reason.includes(id), context);
+        const partial = await db.validate({ last: 1 });
+        assert.equal(partial.valid, true, context);
+      } finally {
+        await db.close();
+      }
+    }
+  }
+});
+
+test(
+  'a node scan lets writers go on while it reads a record',
+  { timeout: 10000 },
+  async () => {
+    const files = createMemoryFiles();
+    const schema = { entities: { Doc: { strategy: 'versioned' } } };
+    const db = await open({ files, schema });
+    try {
+      const id = await db.insert({ n: 0 }, { entity: 'Doc' });
+      for (let n = 1; n < 4; n++) await db.update(id, { n });
+      const other = await db.insert({ n: 0 }, { entity: 'Doc' });
+      const folder = nodeFolder(id);
+      const { read } = files;
+      const entered = Promise.withResolvers();
+      const gate = Promise.withResolvers();
+      const { heads } = await db.describeHistory(id);
+      let armed = true;
+      files.read = async (at, name) => {
+        const text = await read(at, name);
+        const isInner = at === folder && !heads.includes(name.slice(0, -5));
+        if (armed && isInner) {
+          armed = false;
+          entered.resolve();
+          await gate.promise;
+        }
+        return text;
+      };
+      const validation = db.validate();
+      await entered.promise;
+      // The scan holds an inner node of `id`: a write of another record and
+      // a write of `id` itself both complete before it goes on
+      await db.update(other, { n: 1 });
+      await db.update(id, { n: 4 });
+      gate.resolve();
+      assert.equal((await validation).valid, true);
+    } finally {
+      await db.close();
+    }
+  },
+);

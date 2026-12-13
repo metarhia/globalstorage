@@ -8,7 +8,7 @@ const { revisionId } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
 const { nodeFolder } = require('./utils/layout.js');
 
-const rules = [{ read: true, write: true, delete: true, sync: true }];
+const rules = [{ read: true, write: true, delete: true }];
 const schema = { entities: { Document: { strategy: 'versioned' } } };
 const setup = async () => {
   const raw = createMemoryFiles();
@@ -371,4 +371,73 @@ test('long linear imports validate parent-first across pages', async (t) => {
     Array.from({ length: history }, (_, i) => i),
   );
   assert.deepEqual(await b.get(id), { count: history - 1 });
+});
+
+// A pushing uplink whose remote runs `hook` once, as it receives the first
+// revision offer of `id`, before it answers
+const hookedUplink = async (t, hook) => {
+  const a = (await setup()).storage;
+  const target = await setup();
+  const b = target.storage;
+  const id = await a.insert({ count: 0 }, { entity: 'Document' });
+  for (let count = 1; count < 40; count++) await a.update(id, { count });
+  let armed = false;
+  const files = target.raw;
+  const read = files.read;
+  files.read = async (folder, name) => {
+    if (armed && folder.startsWith('records')) {
+      armed = false;
+      await hook({ a, b, id });
+    }
+    return read(folder, name);
+  };
+  const units = {};
+  const permissions = new Permissions();
+  const server = registerStorage(createHost(units), b, {
+    permissions,
+    methods: ROUTES,
+  });
+  const socket = new Connection(units);
+  socket.open();
+  t.after(async () => {
+    await a.close();
+    server.close();
+    socket.close();
+    await b.close();
+  });
+  const access = Permissions.local(rules);
+  const token = permissions.grant(rules);
+  await a.sync.attach(socket, { access, token, mode: 'manual' });
+  const arm = () => {
+    armed = true;
+  };
+  return { a, b, id, arm };
+};
+
+test('a record written after its offer goes with the next cycle', async (t) => {
+  let written = false;
+  const { a, b, id, arm } = await hookedUplink(t, async ({ a: source, id }) => {
+    await source.update(id, { count: 100 });
+    written = true;
+  });
+  arm();
+  await a.sync.sync();
+  assert.equal(written, true);
+  assert.deepEqual(await b.get(id), { count: 100 });
+  const [head] = (await a.metadata(id)).heads;
+  assert.deepEqual((await b.metadata(id)).heads, [head]);
+});
+
+test('a cycle that fails after a new request runs again', async (t) => {
+  const { a, b, id, arm } = await hookedUplink(t, async ({ a: source }) => {
+    // Another sync() joins the running drain and marks it dirty
+    source.sync.sync().catch(() => {});
+    throw new Error('Injected remote failure');
+  });
+  const errors = [];
+  a.on('error', (error) => errors.push(error));
+  arm();
+  await a.sync.sync();
+  assert.equal(errors.length, 1);
+  assert.deepEqual(await b.get(id), { count: 39 });
 });

@@ -5,12 +5,58 @@ const { createChannelClass } = require('./mock-browser.js');
 
 const encoder = new TextEncoder();
 
+// The entries of each directory handle, for moves into it
+const directories = new WeakMap();
+
+// Open writers of each file entry, and the names moves are landing on
+const writers = new WeakMap();
+const landing = new WeakMap();
+
+const countWriter = (entry, step) =>
+  void writers.set(entry, (writers.get(entry) ?? 0) + step);
+
+const lockedError = () =>
+  new DOMException('File is locked', 'NoModificationAllowedError');
+
 class MockFileHandle {
   #entry = null;
+  #parent = null;
 
-  constructor(entry, name) {
+  constructor(entry, name, parent) {
     this.#entry = entry;
+    this.#parent = parent;
     this.kind = 'file';
+    this.name = name;
+  }
+
+  // A rename within the origin: the entry leaves its directory at once. As
+  // in browsers, a name that a writer or another move holds refuses it
+  async move(directory, name = this.name) {
+    const target = directories.get(directory);
+    const names = landing.get(target) ?? new Set();
+    landing.set(target, names);
+    const current = target.get(name);
+    const isHeld = current !== undefined && writers.get(current) > 0;
+    if (isHeld || names.has(name)) throw lockedError();
+    names.add(name);
+    try {
+      await null;
+      this.#rename(target, name);
+    } finally {
+      names.delete(name);
+    }
+  }
+
+  #rename(target, name) {
+    if (this.#parent.get(this.name) !== this.#entry) {
+      throw new DOMException(`File ${this.name} not found`, 'NotFoundError');
+    }
+    if (target.get(name)?.type === 'dir') {
+      throw new DOMException('Not a file', 'TypeMismatchError');
+    }
+    this.#parent.delete(this.name);
+    target.set(name, this.#entry);
+    this.#parent = target;
     this.name = name;
   }
 
@@ -20,11 +66,15 @@ class MockFileHandle {
 
   async createWritable({ keepExistingData } = {}) {
     const entry = this.#entry;
-    if (entry.isLocked) {
-      throw new DOMException('File is locked', 'NoModificationAllowedError');
-    }
+    if (entry.isLocked) throw lockedError();
     let content = keepExistingData ? entry.content.slice() : new Uint8Array();
     let position = 0;
+    let isOpen = true;
+    countWriter(entry, 1);
+    const end = () => {
+      if (isOpen) countWriter(entry, -1);
+      isOpen = false;
+    };
     return {
       write: async (data) => {
         const positional = data?.type === 'write';
@@ -42,8 +92,9 @@ class MockFileHandle {
       },
       close: async () => {
         entry.content = content;
+        end();
       },
-      abort: async () => {},
+      abort: async () => end(),
       truncate: async (size) => {
         const next = new Uint8Array(size);
         next.set(content.subarray(0, size));
@@ -57,16 +108,14 @@ class MockFileHandle {
 class MockSyncFileHandle extends MockFileHandle {
   #entry = null;
 
-  constructor(entry, name) {
-    super(entry, name);
+  constructor(entry, name, parent) {
+    super(entry, name, parent);
     this.#entry = entry;
   }
 
   async createSyncAccessHandle() {
     const entry = this.#entry;
-    if (entry.isLocked) {
-      throw new DOMException('File is locked', 'NoModificationAllowedError');
-    }
+    if (entry.isLocked) throw lockedError();
     entry.isLocked = true;
     return {
       write: (data, { at = 0 } = {}) => {
@@ -99,6 +148,7 @@ class MockDirectoryHandle {
   constructor(entries, name, File = MockFileHandle) {
     this.#entries = entries;
     this.#File = File;
+    directories.set(this, entries);
     this.kind = 'directory';
     this.name = name;
   }
@@ -128,13 +178,13 @@ class MockDirectoryHandle {
     if (entry.type !== 'file') {
       throw new DOMException('Not a file', 'TypeMismatchError');
     }
-    return new this.#File(entry, name);
+    return new this.#File(entry, name, this.#entries);
   }
 
   async *values() {
     for (const [name, entry] of this.#entries) {
       yield entry.type === 'file'
-        ? new this.#File(entry, name)
+        ? new this.#File(entry, name, this.#entries)
         : new MockDirectoryHandle(entry.map, name, this.#File);
     }
   }

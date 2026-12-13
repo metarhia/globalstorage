@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, Permissions, createMemoryFiles, generateKeys } = require('..');
+const { nodeFolder } = require('./utils/layout.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -71,6 +72,7 @@ const checkEdits = async (db, id, context) => {
 };
 
 // Cuts `operation` on a database opened on `seed` after each of its writes,
+// then hands a reopened database and its disk to `check`
 const checkCuts = async (options, seed, operation, check) => {
   const complete = await crashable(seed);
   const reference = await open({ ...options, files: complete.files });
@@ -86,8 +88,10 @@ const checkCuts = async (options, seed, operation, check) => {
     run.crashAfter(count);
     await assert.rejects(operation(crashing), crashed, context);
     await crashing.close().catch(() => {});
+    const { files, disk } = await crashable(run.disk);
     const db = await open({ ...options, files });
     try {
+      await check(db, context, disk);
     } finally {
       await db.close();
     }
@@ -228,4 +232,62 @@ test('a cut eviction burns no dot', async (t) => {
       await checkEdits(reopened, id, context);
     },
   );
+});
+
+// Revision node files of a record on a disk image
+const storedNodes = (disk, id) => {
+  const folder = `${nodeFolder(id)}/`;
+  const hashes = [];
+  for (const entry of disk.keys()) {
+    const name = entry.startsWith(folder) ? entry.slice(folder.length) : '';
+    if (/^[0-9a-f]{64}\.json$/.test(name)) hashes.push(name.slice(0, 64));
+  }
+  return hashes.sort();
+};
+
+const log = { strategy: 'versioned' };
+const logs = { entities: { log } };
+
+test('a cut commit leaves no node it added', async () => {
+  const initial = await crashable();
+  const db = await open({ schema: logs, files: initial.files });
+  const id = await db.insert({ n: 1 }, { entity: 'log' });
+  await db.close();
+  const edit = (target) => target.update(id, { n: 2 });
+  await checkCuts(
+    { schema: logs },
+    initial.disk,
+    edit,
+    async (db, at, disk) => {
+      const { order } = await db.describeHistory(id);
+      assert.deepEqual(storedNodes(disk, id), order.toSorted(), at);
+      await edit(db);
+      const { order: after } = await db.describeHistory(id);
+      assert.deepEqual(storedNodes(disk, id), after.toSorted(), at);
+    },
+  );
+});
+
+test('a cut commit keeps a node that was stored before it', async () => {
+  const initial = await crashable();
+  const db = await open({ schema: logs, files: initial.files });
+  const id = await db.insert({ n: 1 }, { entity: 'log' });
+  await db.close();
+  const edit = (target) => target.update(id, { n: 2 });
+  // The node the edit writes, stored beforehand as history that only other
+  // nodes reach would be: recovery must not take it for the cut commit's
+  const complete = await crashable(initial.disk);
+  const reference = await open({ schema: logs, files: complete.files });
+  await edit(reference);
+  const [head] = await reference.heads(id);
+  await reference.close();
+  const entry = `${nodeFolder(id)}/${head}.json`;
+  const seed = new Map(initial.disk).set(entry, complete.disk.get(entry));
+  await checkCuts({ schema: logs }, seed, edit, async (db, at, disk) => {
+    assert.equal(disk.has(entry), true, at);
+    await edit(db);
+    assert.deepEqual(await db.heads(id), [head], at);
+    assert.deepEqual(await db.get(id), { n: 2 }, at);
+    assert.equal((await db.validate()).valid, true, at);
+  });
 });

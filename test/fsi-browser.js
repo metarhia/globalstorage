@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 
 const { installMockOpfs } = require('./utils/mock-opfs.js');
-const { runFsiTests } = require('./utils/fsi.js');
+const { runFsiTests, checkMoves } = require('./utils/fsi.js');
 const { startExecutor, connectExecutor } = require('./utils/owner.js');
 const { countSyncWrites, isPending } = require('./utils/owner.js');
 
@@ -33,12 +33,122 @@ test('browser filesystem adapter with an OPFS mock', async (t) => {
 });
 
 test('a browser without a native move writes and removes', async (t) => {
+  const opfs = installMockOpfs();
   t.after(() => opfs.uninstall());
+  const { MockFileHandle } = require('./utils/mock-opfs.js');
+  const native = Object.getOwnPropertyDescriptor(
+    MockFileHandle.prototype,
+    'move',
+  );
+  delete MockFileHandle.prototype.move;
+  t.after(() =>
+    Object.defineProperty(MockFileHandle.prototype, 'move', native),
+  );
+  const { openFiles } = require('../lib/fsi-browser.js');
+  const files = await openFiles(`fsi-${crypto.randomUUID()}`);
+  t.after(() => files.close());
+  await checkMoves(files);
 });
+
 test('a failed fallback move leaves no empty target', async (t) => {
+  const opfs = installMockOpfs();
+  t.after(() => opfs.uninstall());
+  const { MockFileHandle } = require('./utils/mock-opfs.js');
+  const { prototype } = MockFileHandle;
+  const native = Object.getOwnPropertyDescriptor(prototype, 'move');
+  const writable = prototype.createWritable;
+  delete prototype.move;
+  t.after(() => {
+    Object.defineProperty(prototype, 'move', native);
+    prototype.createWritable = writable;
+  });
+  const { openFiles } = require('../lib/fsi-browser.js');
+  const files = await openFiles(`fsi-${crypto.randomUUID()}`);
+  t.after(() => files.close());
+  await files.write('staging', 'a.json', 'A');
+  await files.write('target', 'b.json', 'old');
+  // Every write into the target fails before it is committed
   prototype.createWritable = async function (...args) {
+    const stream = await writable.apply(this, args);
+    const failed = () => Promise.reject(new Error('Injected write failure'));
+    return { ...stream, close: failed };
   };
+  const moves = [
+    ['a.json', 'a.json'],
+    ['a.json', 'b.json'],
+  ];
+  for (const entry of moves) {
+    await assert.rejects(files.move('staging', 'target', [entry]), {
+      message: 'Injected write failure',
+    });
+  }
+  // A target the move created goes; one that was there keeps its text
+  assert.deepEqual(await files.list('target'), ['b.json']);
+  assert.equal(await files.read('target', 'b.json'), 'old');
+  assert.equal(await files.read('staging', 'a.json'), 'A');
 });
+
+test('a first write cut short leaves no file behind', async (t) => {
+  const opfs = installMockOpfs();
+  t.after(() => opfs.uninstall());
+  const { MockFileHandle } = require('./utils/mock-opfs.js');
+  const { prototype } = MockFileHandle;
+  const writable = prototype.createWritable;
+  t.after(() => {
+    prototype.createWritable = writable;
+  });
+  const { openFiles } = require('../lib/fsi-browser.js');
+  const files = await openFiles(`fsi-${crypto.randomUUID()}`);
+  t.after(() => files.close());
+  const look = async () => ({
+    names: await files.list('state'),
+    text: await files.read('state', 'meta.json'),
+  });
+  // What a next start finds when the context ends before the text is written
+  const seen = [];
+  prototype.createWritable = async function (...args) {
+    seen.push(await look());
+    return writable.apply(this, args);
+  };
+  await files.write('state', 'meta.json', 'first');
+  await files.write('state', 'meta.json', 'second');
+  assert.deepEqual(seen, [
+    { names: [], text: undefined },
+    { names: ['meta.json'], text: 'first' },
+  ]);
+  assert.deepEqual(await look(), { names: ['meta.json'], text: 'second' });
+  prototype.createWritable = async () => {
+    throw new Error('Injected write failure');
+  };
+  await assert.rejects(files.write('state', 'other.json', 'text'), {
+    message: 'Injected write failure',
+  });
+  const entries = await files.measure('state');
+  assert.deepEqual(
+    entries.map(({ name }) => name),
+    ['meta.json'],
+  );
+});
+
+test('overlapping first writes of one file all succeed', async (t) => {
+  const opfs = installMockOpfs();
+  t.after(() => opfs.uninstall());
+  const { openFiles } = require('../lib/fsi-browser.js');
+  const files = await openFiles(`fsi-${crypto.randomUUID()}`);
+  t.after(() => files.close());
+  const texts = ['a', 'b', 'c', 'd'];
+  await Promise.all(texts.map((text) => files.write('keys', 'one', text)));
+  assert.equal(await files.read('keys', 'one'), 'd', 'the last one stays');
+  const entries = await files.measure('keys');
+  assert.equal(entries.length, 1);
+  const { KeyStore } = require('../lib/keys.js');
+  const keys = new KeyStore(files);
+  const ids = ['first', 'second', 'third', 'fourth'];
+  await Promise.all(ids.map((id) => keys.loadOrCreate(id, 'data')));
+  const reopened = new KeyStore(files);
+  for (const id of ids) assert.equal((await reopened.load(id)).version, 1);
+});
+
 test('browser executors write parts in place and seal across', async (t) => {
   const { uninstall, browser } = installMockOpfs();
   t.after(() => uninstall());

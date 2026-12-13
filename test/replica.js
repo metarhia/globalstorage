@@ -89,7 +89,8 @@ test('paged revisions publish complete, concurrent heads', async (t) => {
       return batch;
     },
   });
-  assert.equal(bodies, 6);
+  // The interrupted transfer starts over: its staging went with it
+  assert.equal(bodies, 70);
   assert.deepEqual(await b.get(id), { n: 69 });
   await a.update(id, { left: 'one' });
   await b.update(id, { right: 'two' });

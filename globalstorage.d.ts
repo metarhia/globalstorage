@@ -192,6 +192,23 @@ export interface FileSystem {
     options?: { signal?: AbortSignal },
   ): Promise<void>;
   remove(folder: string, name: string): Promise<void>;
+  /**
+   * Moves text files from one folder to another, each `[from, to]` entry on
+   * its own. An entry moves atomically where the platform has a native move
+   * (a rename on Node.js, `FileSystemFileHandle.move` in OPFS); without one
+   * it is written and then removed, so a crash may leave it at both names,
+   * or its source beside an empty target, never at neither. An existing
+   * target is replaced, and a missing source rejects with `ENOTFOUND`. The
+   * call as a whole is not atomic, but every entry it started has settled
+   * when it rejects. On a durable root both folders are flushed before it
+   * resolves.
+   */
+  move(
+    fromFolder: string,
+    toFolder: string,
+    names: ReadonlyArray<readonly [from: string, to: string]>,
+    options?: { signal?: AbortSignal },
+  ): Promise<void>;
   list(folder: string): Promise<string[]>;
   /**
    * Direct children of a folder (the root when omitted), one directory read
@@ -605,7 +622,6 @@ export class Storage {
       transform(data: RecordFields): RecordFields;
     },
   ): Promise<number>;
-  validate(options?: ValidationOptions): Promise<boolean | ChainValidation>;
   audit(data: unknown, options?: { signal?: AbortSignal }): Promise<string>;
   /**
    * Waits for unlock when the checkpoint key is locked, cancelled by
@@ -616,6 +632,14 @@ export class Storage {
     options?: { signal?: AbortSignal; wait?: boolean },
   ): ReturnType<Checkpoints['seal']>;
   usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
+  /**
+   * Validates the audit chain; without `from` and `last` it also reads
+   * every stored revision node and reports the first that is damaged or a
+   * missing head. Encrypted nodes wait for unlock, cancelled by `signal`.
+   */
+  validate(
+    options?: ValidationOptions & { signal?: AbortSignal },
+  ): Promise<boolean | ChainValidation>;
   /**
    * Also runs when `files.owner` ends: operations then reject with `ESTALE`
    * after replacement and `ECLOSED` after close.
@@ -708,7 +732,6 @@ export interface RevisionBatch {
 export interface RevisionRequest {
   readonly known: readonly string[];
   readonly floor: number;
-  readonly have: readonly string[];
 }
 export type FetchRevisionNodes = (
   offer: RevisionOffer,
@@ -884,9 +907,17 @@ export interface Synchronization {
       access: Access;
       known?: readonly string[];
       floor?: number;
-      have?: readonly string[];
     },
   ): Promise<RevisionBatch>;
+  /**
+   * Imports a page in order. A revision history of any length imports: its
+   * bodies are staged in `staging/` (the `temporary` usage area) until one
+   * commit moves the validated ones into `revisions/`. A record that changes
+   * during its transfer is followed, up to 8 times before `ECONFLICT`. Any
+   * failure, a quota error while staging included, rejects the page with
+   * nothing of the failed record stored and its staging removed; the
+   * transfer starts over in a later call.
+   */
   importPage(
     records: unknown[],
     options: {
