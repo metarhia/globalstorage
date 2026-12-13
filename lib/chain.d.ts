@@ -1,10 +1,18 @@
 import type { FileSystem } from '../globalstorage';
 import type { Checkpoints, Period } from './checkpoints';
+import type { KeyStore } from './keys';
 
 export interface Signer {
   keyId: string;
   publicKey: CryptoKey;
   privateKey: CryptoKey;
+}
+// Loaded from the key store for each signature; fails with ELOCKED while
+export interface KeySigner {
+  keyId: string;
+  version?: number;
+  publicKey?: CryptoKey;
+  privateKey?: undefined;
 }
 export type ResolvePublicKey = (
   id: string,
@@ -13,8 +21,9 @@ export interface ChainOptions {
   files: FileSystem;
   chain?: string;
   folder?: string;
-  signer?: Signer | null;
+  signer?: Signer | KeySigner | null;
   keys?: ResolvePublicKey;
+  keyStore?: KeyStore;
   now?: () => number;
 }
 export interface ChainHead {

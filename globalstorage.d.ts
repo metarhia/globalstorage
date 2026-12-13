@@ -15,6 +15,7 @@ import type { Query, QueryResult } from './lib/query';
 import type {
   Blockchain,
   Signer,
+  KeySigner,
   ValidationOptions,
   ChainValidation,
 } from './lib/chain';
@@ -270,14 +271,26 @@ export interface StorageOptions {
   /** Initialize the audit chain at open. Entity policies select audited writes. */
   audit?: boolean;
   unlockKey?: CryptoKey;
-  signer?: Signer & { epoch?: number; version?: number };
+  /**
+   * Runs before every protected key use; anything but `true` locks the key
+   * store and the use fails with `ELOCKED`.
+   */
+  validateUnlock?: () => boolean;
+  /**
+   * A signer with its own private key signs outside password protection.
+   * A key store signer names a `sign` key of `keys`; its version is
+   * resolved once per storage, and a locked store fails its signature with
+   * `ELOCKED`.
+   */
+  signer?: (Signer | KeySigner) & { epoch?: number; version?: number };
   resolveSigner?: (
     id: string,
     version: number,
     meta: RecordMeta,
     epoch: number,
   ) => Awaitable<CryptoKey | null>;
-  checkpointSigner?: Signer;
+  /** Default: the storage signer, else the store key `audit-checkpoint`. */
+  checkpointSigner?: Signer | KeySigner;
   checkpoints?: ConstructorParameters<typeof Checkpoints>[2];
   retention?: unknown;
   binary?: BinaryOptions;
@@ -347,6 +360,10 @@ export interface StorageEvent {
   deleted: boolean;
   sync: SyncPolicy;
   origin: string;
+  /**
+   * `null` for a deletion, a conflict, or a change of an encrypted entity
+   * that ended after its key session: such a change carries meta only.
+   */
   delta: RecordFields | null;
 }
 export interface Mutation {
@@ -383,15 +400,18 @@ export class Storage {
    */
   readRecord<T extends RecordFields = RecordFields>(
     id: string,
-    options?: { revision?: string },
+    options?: { revision?: string; signal?: AbortSignal },
   ): Promise<Snapshot<T> | null>;
   get<T extends RecordFields = RecordFields>(
     id: string,
-    options?: { revision?: string },
+    options?: { revision?: string; signal?: AbortSignal },
   ): Promise<T | null>;
-  has(id: string): Promise<boolean>;
-  metadata(id: string): Promise<RecordMeta | null>;
-  heads(id: string): Promise<string[]>;
+  has(id: string, options?: { signal?: AbortSignal }): Promise<boolean>;
+  metadata(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<RecordMeta | null>;
+  heads(id: string, options?: { signal?: AbortSignal }): Promise<string[]>;
   insert(data: RecordFields, options?: MutationOptions): Promise<string>;
   set(
     id: string,
@@ -416,6 +436,10 @@ export class Storage {
     expected?: RecordFields,
     options?: MutationOptions,
   ): Promise<string | false>;
+  /**
+   * Runs the commands in order, not as a transaction. A failure carries
+   * `completed`: the commands committed before it.
+   */
   mutate(
     commands: readonly Mutation[],
     options?: { signal?: AbortSignal },
@@ -468,6 +492,7 @@ export class Storage {
         >,
         data: T,
       ) => Awaitable<boolean>;
+      signal?: AbortSignal;
     },
   ): Promise<QueryResult<T>>;
   /**
@@ -482,12 +507,20 @@ export class Storage {
     right: string,
     options?: MutationOptions,
   ): Promise<{ hash?: string | null; conflicts?: unknown[]; reason?: string }>;
-  compact(id: string, retain?: string[]): Promise<{ removed: number }>;
+  compact(
+    id: string,
+    retain?: string[],
+    options?: { signal?: AbortSignal },
+  ): Promise<{ removed: number }>;
+  /** Does not wait for unlock: fails with ELOCKED while locked. */
   collectBinary(
     namespace: string,
     options?: BinaryCollectionOptions,
   ): Promise<BinaryCollectionResult>;
-  describeHistory(id: string): Promise<{
+  describeHistory(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<{
     heads: string[];
     order: string[];
     missing: string[];
@@ -501,9 +534,16 @@ export class Storage {
       transform(data: RecordFields): RecordFields;
     },
   ): Promise<number>;
-  audit(data: unknown): Promise<string>;
-  seal(now?: number): ReturnType<Checkpoints['seal']>;
   validate(options?: ValidationOptions): Promise<boolean | ChainValidation>;
+  audit(data: unknown, options?: { signal?: AbortSignal }): Promise<string>;
+  /**
+   * Waits for unlock when the checkpoint key is locked, cancelled by
+   * `signal`; with `wait: false` it fails at once with `ELOCKED`.
+   */
+  seal(
+    now?: number,
+    options?: { signal?: AbortSignal; wait?: boolean },
+  ): ReturnType<Checkpoints['seal']>;
   usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
   /**
    * Also runs when `files.owner` ends: operations then reject with `ESTALE`

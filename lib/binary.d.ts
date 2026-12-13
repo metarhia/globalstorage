@@ -72,7 +72,17 @@ export interface BinaryStorageEstimate {
   readonly available: number;
 }
 
-export interface BinaryOpenOptions {
+/**
+ * An entry to an encrypted namespace waits for the key store to unlock,
+ * holding nothing; `signal` cancels the wait and store close rejects it
+ * with ECLOSED. With `wait: false` it fails at once with ELOCKED.
+ */
+export interface BinaryEntryOptions {
+  signal?: AbortSignal;
+  wait?: boolean;
+}
+
+export interface BinaryOpenOptions extends BinaryEntryOptions {
   namespace: string;
   id?: string;
   size?: number;
@@ -80,7 +90,6 @@ export interface BinaryOpenOptions {
   hash?: BinaryHash;
   existing?: boolean;
   recover?: boolean;
-  signal?: AbortSignal;
 }
 
 export interface BinaryStreamOptions {
@@ -197,10 +206,19 @@ export class BinaryStore {
     manifest: BinaryManifest,
   ): Promise<BinaryManifest>;
   open(options: BinaryOpenOptions): Promise<BinaryDraft>;
-  openSealed(reference: BinaryReference): Promise<BinaryReader>;
-  openPreview(reference: BinaryPreviewReference): Promise<BinaryPreview>;
+  openSealed(
+    reference: BinaryReference,
+    options?: BinaryEntryOptions,
+  ): Promise<BinaryReader>;
+  openPreview(
+    reference: BinaryPreviewReference,
+    options?: BinaryEntryOptions,
+  ): Promise<BinaryPreview>;
   manifest(reference: BinaryReference): Promise<BinaryManifest>;
-  has(reference: BinaryReference): Promise<boolean>;
+  has(
+    reference: BinaryReference,
+    options?: BinaryEntryOptions,
+  ): Promise<boolean>;
   pin(reference: BinaryReference, pinned?: boolean): Promise<boolean>;
   pins(namespace: string): Promise<BinaryReference[]>;
   evict(reference: BinaryReference, options: BinaryEviction): Promise<boolean>;

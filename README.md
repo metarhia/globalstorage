@@ -417,6 +417,71 @@ Without `unlockKey`, the KeyStore keeps key material unsealed beside the data
 it encrypts. That does not protect against extraction of the whole root. This
 is the accepted default; pass `unlockKey` to seal key material at rest.
 
+Each version of a `sign` key after the first carries an `endorsement` and a
+`proof`: signatures of the link from the version before it, by the version
+before and by the new version itself. `keys.rotate` and `keys.import` make
+both in the same write that adds the version. Every proof in the key file
+must verify, so a replaced version, the first one included, makes the whole
+key untrusted. `loadPublic`, `load` and `export`, public or private, return
+a version of a `sign` key only when, besides, every endorsement from the
+first version up to it verifies. Otherwise they fail with `EUNTRUSTED`, and
+`rotate` and `import` add nothing on top of such a version; a version
+appended by someone without the previous private key leaves the earlier ones
+trusted. Endorsements and proofs verify with public keys, so a locked store
+checks them too. The store does not detect a replaced key file as a whole,
+or a replaced first version with no later version, nor anything written to
+a store without `unlockKey`, whose private keys can be read. Keys of the
+other purposes (`ed25519`, `x25519`, `agree`, `wrap` and `data`) carry no
+endorsement and are trusted as stored. A key file without endorsements and
+proofs, written before them, or with either where none belongs, is refused
+with `ECORRUPT` (`Invalid or incomplete key record`). There is no migration.
+
+`keys.lock()` drops keys at once and resolves after key uses in flight
+settle, including binary seals of encrypted namespaces. A seal's
+`authorize` callback must therefore not await `keys.lock()`: the lock would
+wait for the seal that waits for it. Call `lock()` there without awaiting it.
+
+A storage opens without its private keys. It settles an interrupted change
+of the unlock key first, before reading records, then reads the frontier
+record as meta only and checks the audit chain and checkpoints with public
+keys. Pass `validateUnlock` to check the session before every protected key
+use: anything but `true` locks the store.
+
+While the store is locked, reads, queries, record views and writes of
+encrypted entities, writes signed by a key store signer and checkpoint
+seals wait for unlock. They wait holding no lock, follow their `signal`,
+reject on close, and start again after unlock. Reads and writes of other
+entities continue. A storage service answers such calls at once with 423
+and the message `Storage is locked`. A sync session keeps the cursor of the
+page that met the lock and continues after unlock; transfers of an
+encrypted binary namespace stop at the lock and start again after it.
+
+`collectBinary` does not wait: while the store is locked it fails with
+`ELOCKED`, so call it again after unlock. `mutate` runs its commands in
+order, not as a transaction. When a command fails, the error carries
+`completed`, the `{ id, revision }` of each command committed before it.
+Without a `validate` callback a batch that meets the lock starts again after
+unlock only when nothing committed yet; otherwise it fails with `ELOCKED`
+and its `completed` list.
+
+A lock drops private indexes, which are built again on their next use. A
+record view of an encrypted entity drops its data and unsaved changes, emits
+`locked` once with `{ id }` and is disposed: its fields, `data()`, `save()`
+and `refresh()` then throw `ELOCKED`, and the application reads a new view
+after unlock. A change of an encrypted
+entity that completes after the lock reaches listeners as meta only, with
+`delta` set to `null`. Closing the storage, or the end of its owner, drops
+its keys. Plaintext and keys that the application copied out stay readable:
+a lock cannot revoke them.
+
+A `signer` or `checkpointSigner` may be `{ keyId }` without a private key: it
+only authority keys of the `sign` purpose. Without `resolveSigner` they verify
+with that version from the key store, so only a version the store endorses
+signs a record: a version it refuses, or does not hold, is `EACCESS`. An
+authority key in the key store is trusted as its key file is; pin authority
+keys through `resolveSigner` against local file writers. A storage without
+`unlockKey` reports `keys.state` as `unprotected`, also when its signers hold
+their own private keys.
 
 Keys from `generateKeys` and `importKey` are native Web Crypto keys in
 Node.js and browsers. The `sign` and `agree` profiles use ECDSA and ECDH on

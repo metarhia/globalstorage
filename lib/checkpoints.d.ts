@@ -3,9 +3,11 @@ import type {
   Blockchain,
   ChainHead,
   PrunedBlock,
+  KeySigner,
   ResolvePublicKey,
   Signer,
 } from './chain';
+import type { KeyStore } from './keys';
 
 export type PeriodLevel = 'epoch' | 'hour' | 'day' | 'month' | 'year';
 export type RetainedLevel = Exclude<PeriodLevel, 'epoch'>;
@@ -41,7 +43,8 @@ export interface CheckpointProof {
 }
 export type CheckpointKey = CryptoKey | ResolvePublicKey;
 export interface CheckpointOptions {
-  signer?: Signer;
+  signer?: Signer | KeySigner;
+  keyStore?: KeyStore;
   publicKey?: CheckpointKey;
   keys?: CheckpointKey;
   folder?: string;
