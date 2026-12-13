@@ -305,6 +305,12 @@ export interface StorageOptions {
    */
   absence?: number;
   /**
+   * Local conflict resolvers that an entity names with
+   * `conflicts: { custom: name }`, or `resolve()` with `resolver`. Never
+   * code from a message; they should be deterministic.
+   */
+  resolvers?: Record<string, import('./lib/conflicts').ConflictResolver>;
+  /**
    * A function of its arguments: it may run more than once for one write,
    * and reads of other records inside it are not fenced.
    */
@@ -352,6 +358,12 @@ export interface MutationOptions {
   scope?: string;
   revision?: string | null;
   parents?: string[];
+  /**
+   * This replica's edit session of the record (`session.session`): a
+   * versioned write takes the session's base as its parents, and a new
+   * record the session's entity and scope. Not with `parents`.
+   */
+  edit?: string;
   /** `local`, or the collection's policy; anything else is `ESCHEMA`. */
   sync?: SyncPolicy;
   sign?: boolean;
@@ -473,11 +485,15 @@ export class Storage {
   on(name: 'change', listener: (event: StorageEvent) => void): this;
   on(name: 'stale', listener: (event: StaleEvent) => void): this;
   on(name: 'recovered', listener: (event: RecoveredEvent) => void): this;
+  on(name: 'editing', listener: (event: EditingEvent) => void): this;
+  on(name: 'conflict', listener: (event: ConflictEvent) => void): this;
+  on(name: 'error', listener: (error: Error | MergeRefusal) => void): this;
   on(name: string, listener: (event: any) => void): this;
   off(name: string, listener: (event: any) => void): this;
   subscribe(id: string, listener: (event: StorageEvent) => void): () => void;
   record<T extends RecordFields = RecordFields>(
     id: string,
+    options?: { signal?: AbortSignal },
   ): Promise<RecordView<T> | null>;
   /**
    * Without `sort` the order is unspecified: page with `cursor`. An unknown
@@ -520,6 +536,48 @@ export class Storage {
    * call again with the returned cursor until it is null.
    */
   retain(options?: RetainOptions): Promise<RetainResult>;
+  /**
+   * Opens an edit session (D11.5): a durable local registration whose base
+   * retention keeps, sent to the uplink unless the record stays local. It
+   * never refuses or delays any write. A non-UI edit that reads, then
+   * writes later uses a session too.
+   */
+  edit(
+    id: string,
+    options?: import('./lib/editing').EditOptions & {
+      /** For a new record. */
+      entity?: string;
+      scope?: string;
+    },
+  ): Promise<import('./lib/editing').EditSession>;
+  /**
+   * The competing heads of a versioned record, null without a conflict.
+   * Waits for unlock to read protected values.
+   */
+  conflict(
+    id: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<import('./lib/conflicts').ConflictDescriptor | null>;
+  /** Annotated conflicts; reads headers only, so no key is needed. */
+  conflicts(
+    query?: import('./lib/conflicts').ConflictQuery,
+  ): Promise<import('./lib/conflicts').ConflictPage>;
+  /**
+   * Writes a resolution on the competing heads through every write check;
+   * `key` must name the current conflict (else `ECONFLICT`). Resolves with
+   * the new head, or null when the heads stay (`keep-both`, or a resolver
+   * that keeps them). Mutable records have no conflicts: `EVERSIONED`.
+   */
+  resolve(
+    id: string,
+    options: import('./lib/conflicts').ResolveOptions,
+  ): Promise<string | null>;
+  /** Known unexpired registrations of the record, sorted by expiry. */
+  editing(id: string): import('./lib/editing').EditRegistration[];
+  /**
+   * Ignores the retention policy and the settled gate; keeps merge bases
+   * and the bases of unexpired edit sessions.
+   */
   compact(
     id: string,
     retain?: string[],
@@ -738,6 +796,31 @@ export interface RecoveredEvent {
   replica: string;
   conflicts: string[];
 }
+export interface ConflictEvent {
+  id: string;
+  entity: string;
+  scope: string;
+  key: string;
+  stale: boolean;
+}
+/**
+ * An `error` for an automatic merge that a resolver, the schema, a
+ * validator or a grant refused: the record keeps both heads.
+ */
+export interface MergeRefusal extends Error {
+  /** The refusal's code, such as `ESCHEMA` or `EACCESS`; none for a throw */
+  code: string | undefined;
+  id: string;
+  entity: string;
+  /** What the resolver threw or the check refused with */
+  cause: unknown;
+}
+export interface EditingEvent {
+  id: string;
+  entity: string;
+  scope: string;
+  registrations: import('./lib/editing').EditRegistration[];
+}
 export interface RetainOptions {
   signal?: AbortSignal;
   /** A cursor returned by the previous page, or null to start. */
@@ -849,6 +932,7 @@ export type StorageRoute =
   | 'revisionNodes'
   | 'importPage'
   | 'anchor'
+  | 'editing'
   | 'invokeContract'
   | 'contractEvidence';
 export interface StorageHost {

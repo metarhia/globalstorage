@@ -28,7 +28,23 @@ export class Record<T extends RecordFields = RecordFields> {
    */
   data(): T;
   delta(): Partial<T>;
+  /**
+   * A versioned view writes through an edit session on the heads it showed
+   * when a change started its pending edits: a concurrent compatible change
+   * merges, an incompatible one leaves the view conflicted. An expired or
+   * released session is opened again on that base; when it is gone, the
+   * save rejects with ECONFLICT and keeps `delta()`. A mutable view writes
+   * on its revision.
+   */
   save(): Promise<string>;
+  /** An advisory reservation, never a write lock; `dispose` releases it. */
+  reserve(options?: {
+    duration?: number;
+    signal?: AbortSignal;
+  }): Promise<import('./editing').EditSession>;
+  conflict(options?: {
+    signal?: AbortSignal;
+  }): Promise<import('./conflicts').ConflictDescriptor | null>;
   delete(): Promise<string | false>;
   refresh(options?: { signal?: AbortSignal }): Promise<void>;
   on(event: 'change' | 'delete', listener: (event: StorageEvent) => void): this;
@@ -41,6 +57,7 @@ export class Record<T extends RecordFields = RecordFields> {
     event: 'change' | 'delete' | 'locked',
     listener?: (event: StorageEvent | { id: string }) => void,
   ): this;
+  /** Also releases the view's edit session and reservation. */
   dispose(): void;
 }
 

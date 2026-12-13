@@ -28,6 +28,8 @@
     "checkpoints.js",
     "contract.js",
     "permissions.js",
+    "editing.js",
+    "conflicts.js",
     "record-auth.js",
     "replicas.js",
     "sync-common.js",

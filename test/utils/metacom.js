@@ -58,12 +58,14 @@ const createHost = (units = {}) => ({
   },
 });
 
-const until = async (check, attempts = 200) => {
-  for (let i = 0; i < attempts; i++) {
-    if (check()) return;
+const until = async (check, limit = 5000) => {
+  const deadline = performance.now() + limit;
+  while (!check()) {
+    if (performance.now() > deadline) {
+      throw new Error('Condition is not reached');
+    }
     await tick();
   }
-  throw new Error('Condition is not reached');
 };
 
 // One in-memory byte stream shared by both ends of a connection

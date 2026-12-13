@@ -760,6 +760,38 @@ test('a locked view drops its data and emits locked once', async () => {
   await storage.close();
 });
 
+test('a save on a locked view rejects at once', async () => {
+  const unlockKey = await createUnlockKey();
+  const entities = {
+    Secret: {
+      strategy: 'mutable',
+      encrypt: 'data',
+      fields: { text: 'string' },
+    },
+  };
+  const options = { memory: true, schema: { entities }, unlockKey };
+  const storage = await open(options);
+  await storage.keys.loadOrCreate('data', 'data');
+  const id = await storage.insert({ text: 'a' }, { entity: 'Secret' });
+  const view = await storage.record(id);
+  view.text = 'b';
+  // The lock comes while the save is in flight
+  const first = view.save();
+  first.catch(() => {});
+  await storage.keys.lock();
+  const later = view.save();
+  const timeout = sleep(1000, 'pending');
+  const outcome = await Promise.race([
+    later.then(
+      () => 'saved',
+      (error) => error.code,
+    ),
+    timeout,
+  ]);
+  assert.equal(outcome, 'ELOCKED');
+  await storage.close();
+});
+
 test('a commit that ends after a lock reports meta only', async () => {
   const unlockKey = await createUnlockKey();
   const memory = createMemoryFiles();

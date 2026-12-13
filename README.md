@@ -568,6 +568,8 @@ the previous anchor.
 routes that `methods` lists, each with the access value that the host receives
 as `options.access`. The routes are `release`, `manifest`, `prepare`,
 `readRanges`, `writeRanges` and `finish` for binaries; `boundary`, `confirmed`,
+`exportPage`, `revisionNodes`, `importPage`, `anchor` and `editing` for
+records; and
 `invokeContract` and `contractEvidence` with `authorizeContract`. A route that
 is not listed is never registered, and an unknown name throws `TypeError`. The
 host's `register` must return a function that removes the registration. Each
@@ -656,6 +658,10 @@ receiver drops versions that its heads have seen, adopts successors and keeps
 concurrent versions as competing heads; `get` then answers `ECONFLICT`. Two
 competing heads reconcile automatically only when their states are equal,
 or when this replica holds every common version both clocks witnessed and
+those agree, and the three-way merge has no field conflict (the collection's
+`conflicts` policy, below, can keep them instead). Nothing is decided by
+time or replica. Otherwise resolve them with `resolve`, a write that names
+the heads as `parents`, or `merge`, whose `reason` says what was missing.
 A deletion is a version without a state: versions it has seen cannot bring
 the record back, while a concurrent edit stays as a second head.
 A clock lists, by replica, the edit counters it has seen as closed intervals
@@ -706,6 +712,9 @@ versioned records keep:
 Mutable and immutable collections accept only `state`, since they have no
 editing history. `bounded` requires `bounds: { count, age }` with at least
 one positive integer; `bounds` with another policy is `ESCHEMA`. Every policy
+keeps heads, deletion heads, the merge bases of competing heads and the base
+of every unexpired edit session, local or registered here by another
+replica, and `age` keeps a revision whose store time is unknown.
 
 | Data                                          | Kept by                                              |
 | --------------------------------------------- | ---------------------------------------------------- |
@@ -725,6 +734,8 @@ scans up to `limit` records (default 256) and returns
 null. Records not settled yet and encrypted records while keys are locked
 are `deferred` to a later sweep, so `retain` never waits for unlock. An
 explicit `compact(id, retain)` ignores the policy and the settled rule but
+keeps merge bases and edit session bases. `retain` also drops expired
+registrations.
 
 A grant can attest the replica that holds it:
 `permissions.grant(rules, { replica: 'phone-1' })`, at most 256 bytes. When
@@ -754,9 +765,150 @@ cycle, or whose pull position the remote journal no longer holds, emits
 recovers by its normal cycle, pull before push, and emits `recovered` with
 `{ replica, conflicts }`: the versioned records it changed that were left
 with competing heads. When the remote compacted the common base, `merge`
+answers `missing` and both heads stay until resolved. Conflicts that a
+stale recovery leaves are marked `stale: true`.
+
+### Edit sessions
+
+An edit that reads a versioned record and writes later names its base with
+an edit session, so a concurrent change is merged, not overwritten:
+
+```js
+const session = await storage.edit(id, { duration: 600000 });
+await storage.update(id, { title: 'Draft' }, { edit: session.session });
+await session.renew();
+await session.release();
+```
+
+A session is durable at once in `edits/`. Its `base` is the record's heads
+(`[]` for a new versioned record, with `entity` and `scope` given to
+`edit`), or null for a mutable record. A write with `{ edit }` takes the
+base as its parents: when the heads moved meanwhile it branches, and the
+collection's policy reconciles the two heads in the same write. The base
+then moves to the new head and the session renews. It moves with the commit
+even when its file cannot be written (reported as `error`), and an open
+after a crash between the commit and that file finds the move; a move naming
+nodes the record does not hold, or malformed, is ignored and reported as
+`error`. Retention keeps the base until release or expiry; a write whose
+base is gone rejects with `ECONFLICT` ('Edit base is no longer available')
+and writes nothing, so the draft stays with the caller. `duration` defaults
+to 10 minutes and is at most one hour (`RangeError`); `renew()` extends it.
+Expiry ends a session, local or remote, whichever process opened it: the
+next `retain()` sweep drops it, as does `edit()` when the storage holds
+1,024 local sessions, before it refuses with `ELIMIT`. A write through a
+dropped session is a `TypeError` ('Unknown edit session').
+
+`set`, `update`, `delete`, `merge` and `resolve` without `edit` are atomic:
+they read and write their base under one lock, so they need no session.
+Every non-UI path that reads a record and writes it later, such as a job or
+an import, uses `edit()` as an editor does.
+
+Unless the record stays `local`, the session is registered with the uplink
+when the remote lists the `editing` route. This happens in the background:
+`edit`, `renew`, `release` and a view's `save` never wait on the network. A
+session's sends go out one after another, so a release never overtakes its
+registration; changes made while a send is in flight share one send that
+follows it with the session as it is then. `remote` is `acknowledged` once the uplink answered, else
+`pending` until it does or the next session start sends it again. A
+session's `others`, `storage.editing(id)` and the `editing` event `{ id,
+entity, scope, registrations }` show the known registrations of other
+replicas. `edit(id, { reserve: true })` makes the session a reservation of
+the whole record, which the application shows as "reserved by X until T".
+
+Sessions and reservations are advisory, never locks: no write of this or
+any other replica waits for them or is refused because of them, their
+expiry revokes nothing, and a reservation made offline only informs the
+local application. Writes reach only their own session.
+
+The `editing` route needs a grant with an attested `replica`. Registering
+needs `write` on the record; renewing or releasing another replica's session
+is `EACCESS`. A registration is shown, in replies, in `list` and in the
+`${unit}/editing` notification, only for a record that `exportPage` gives
+the grant, at the record's current policy: never in a local collection or a
+record made local, a versioned record only to grants that receive its
+history, and only to grants that may `read` it. Field rules and read filters
+are checked against its current value, and a check that fails denies. While
+keys are locked, a check that needs a protected value answers 423. A replica
+registers with its uplink only, one hop; a server holds at most 64
+registrations per replica and 4,096 in all.
+
+A versioned record view edits through a session on the heads it shows when a
+change starts its pending edits, and `save()` writes with it: a compatible
+concurrent change merges, an incompatible one leaves the view conflicted.
+Edits in the second half of the session renew it; a save on an expired or
+released session opens one again on the base of the pending edits, so a
+concurrent change to the same field still conflicts. When that base is gone,
+the save rejects with `ECONFLICT` ('Edit base is no longer available') and
+keeps the edits: read them with `delta()` and apply them to a new view. An
+edit made while a save is in flight builds on what that save wrote, unless a
+concurrent change that landed after it changed one of its paths: then it
+keeps the heads the view showed then as its base, so that change still
+conflicts with it. Paths compare as conflict paths do, objects per field.
+A view's saves run one after another: each takes the pending edits, base and
+session when the saves before it settled, failed ones included, and those
+still queued when the view is disposed reject with `ECLOSED` unwritten. A
+save on a locked or disposed view queues behind none: it rejects at once.
+`view.reserve()` reserves the record and `view.conflict()` describes its
+conflict; `dispose()` releases both. Mutable views keep their revision
+check.
+
+### Conflicts
+
+A conflict is a versioned record's competing heads. `conflict(id)` describes
+it, waiting for unlock: `{ key, reason, stale, kept, since, heads, base,
+merged, paths }`, where each head has its `origin` (`local`, `remote` or
+`unknown`), `merged` is the strict base with every compatible change and
+`paths` are the fields changed on both sides. `conflicts({ entity, scope,
+cursor, limit })` pages through conflicted records from headers only, and
+the `conflict` event `{ id, entity, scope, key, stale }` follows every
+commit that leaves competing heads. Mutable records converge and have no
+conflicts. A damaged annotation reads as none: it is reported as `error`,
+`conflicts()` skips it and the next write that leaves competing heads writes
+it again. A damaged session file never fails `open()`: it is removed and
+reported as `error` once `open()` resolved.
+
+`resolve(id, { key, strategy, prefer, value, resolver })` writes the result
+on the heads through every write check: validators, rights, signature and
+audit. `key` must name the current conflict, else `ECONFLICT` ('Conflict
+changed') and nothing is written. It resolves with the new head, or null
+when the heads stay.
+
+| Strategy                        | `resolve`                                                                                |
+| ------------------------------- | ---------------------------------------------------------------------------------------- |
+| `automatic`                     | the three-way merge; `ECONFLICT` when fields conflict                                    |
+| `manual`                        | the `value` the user built                                                               |
+| `prefer-local`, `prefer-remote` | compatible changes, then the preferred head at each conflicting path; `prefer` names one |
+| `prefer-authority`              | the authority's own heads, on the authority replica only                                 |
+| `keep-both`                     | keeps the heads and marks the conflict `kept`                                            |
+| `custom`                        | the registered `resolver`                                                                |
+
+A preference that matches no single head is `EINVALID`; without a base, or
+for an edit against a deletion, the preferred head is taken whole. With
+more than two heads only `manual`, `prefer-*` and `keep-both` apply.
+`prefer-authority` applies only where this storage signs as the
+collection's `authority`, and prefers its heads from before the import;
+anywhere else it is `EINVALID`.
+
+The entity option `conflicts` sets the unattended policy for imports and
+edit writes: `automatic` (the default) merges equal states and strict
+three-way merges, `keep-both` merges only equal states, and `{ custom: name
+}` runs `open({ resolvers: { name } })` on what the merge leaves, over a
+strict base only. An `authority` implies `prefer-authority`; strategies that
+need a user are `ESCHEMA`. Resolvers are local code and get a frozen `{ id,
+entity, scope, base, heads, paths }` without time or replica: they should be
+deterministic, so replicas that resolve the same pair write the same
+revision. They return `{ value }`, `{ deleted: true }` or null; null, a
+throw, or a state that the schema, a validator or an importing grant
+refuses keeps both heads. A throw or a refusal is reported as `error`: an
+`Error` with the record's `id` and `entity`, the refusal as `cause` and its
+`code` (none for a throw). Resolvers run outside every storage
 lock; an edit write whose resolver or validator ran while another write of
 the same record committed starts again from the current state, up to 8
 times, before it rejects with `ECONFLICT`.
+
+Concurrent signed versions are still refused: `ECONFLICT` under `snapshot`
+and `EACCESS` under `history`. Keeping them would need per-version proofs
+or signatures by every receiver, which would change the trust model.
 
 ## Development
 

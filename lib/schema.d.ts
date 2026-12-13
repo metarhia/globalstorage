@@ -77,6 +77,8 @@ export interface EntityOptions {
   retention?: RetentionPolicy;
   /** Required with `bounded`, refused with any other policy. */
   bounds?: RetentionBounds;
+  /** Unattended reconciliation of competing versioned heads. */
+  conflicts?: import('./conflicts').ConflictPolicy;
   scope?: string;
   strict?: boolean;
 }
@@ -115,6 +117,8 @@ export interface Entity {
   readonly sync: SyncPolicy;
   readonly retention: RetentionPolicy;
   readonly bounds: Readonly<RetentionBounds> | null;
+  /** As configured; null means the default of the strategy. */
+  readonly conflicts: import('./conflicts').ConflictPolicy | null;
   readonly scope: string;
   readonly isStrict: boolean;
 }

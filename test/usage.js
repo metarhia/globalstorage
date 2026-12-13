@@ -29,6 +29,8 @@ const populate = async (files) => {
   await files.write('keys', 'k.json', text(7));
   await files.write('state', 'meta.json', text(8));
   await files.write('sync', 'peer.json', text(9));
+  await files.write('edits', 'session.json', text(18));
+  await files.write('conflicts', 'slot.json', text(19));
   const ns = 'binaries/media';
   await files.write(`${ns}/pending`, 'draft.json', text(11));
   await files.binary.write(`${ns}/bodies`, 'draft', 0, new Uint8Array(100));
@@ -48,6 +50,7 @@ const expected = {
   checkpoints: 7,
   journals: 6,
   keys: 7,
+  metadata: 8 + 9 + 18 + 19,
   binaries: 200 + 12 + 13 + 14,
   drafts: 11 + 100,
   temporary: 5,
@@ -157,6 +160,8 @@ test('storage.usage reports areas and in-memory indexes', async (t) => {
 test('storage.usage on disk leaves nothing unrecognized', async (t) => {
   const root = await useTemp(t);
   const storage = await open({ path: root });
+  const id = await storage.insert({ ok: true });
+  await storage.edit(id, { reserve: true });
   await storage.audit({ event: 'x' });
   await storage.seal(Date.now() + 3600000).catch(() => {});
   const usage = await storage.usage();
