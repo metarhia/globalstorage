@@ -86,12 +86,58 @@ export function connectStorageOwner(
 }>;
 export type JSONSafe =
   null | boolean | number | string | JSONSafe[] | { [key: string]: JSONSafe };
+export type FileMeasure =
+  | { name: string; kind: 'folder' }
+  | { name: string; kind: 'file'; size: number; allocated: number | null };
+export type StorageUsageArea =
+  | 'records'
+  | 'revisions'
+  | 'binaries'
+  | 'drafts'
+  | 'audit'
+  | 'checkpoints'
+  | 'indexes'
+  | 'keys'
+  | 'journals'
+  | 'metadata'
+  | 'temporary'
+  | 'unrecognized';
+export interface StorageUsageFigures {
+  /** Where the bytes live: files of the backend, process memory or IndexedDB. */
+  medium: 'files' | 'memory' | 'indexeddb';
+  /** Files counted, or 0 for indexes. */
+  files: number;
+  /** Index rows, only for the `indexes` area. */
+  entries?: number;
+  /** Stored content bytes, `null` when unavailable. */
+  logical: number | null;
+  /** File sizes as the backend reports them, `null` when unavailable. */
+  observable: number | null;
+  /** Disk space allocated, `null` when the backend cannot tell. */
+  allocated: number | null;
+  /** True when any figure of the area is an estimate. */
+  estimated: boolean;
+}
+export interface StorageUsage {
+  root: string;
+  areas: Record<StorageUsageArea, StorageUsageFigures> & {
+    /** Top-level locations (up to three segments) that no area claims. */
+    unrecognized: StorageUsageFigures & { paths: string[] };
+  };
+  /** Sums of the known figures; `partial` when an area lacks some. */
+  total: {
+    files: number;
+    logical: number | null;
+    observable: number | null;
+    allocated: number | null;
+    estimated: boolean;
+    partial: boolean;
+  };
+}
 export interface FileSystem {
   readonly root: string;
-  estimate?(): Promise<import('./lib/binary').BinaryStorageEstimate | null>;
-  readonly partSize: number;
-  /** Every binary write reaches the disk before it resolves. */
-  readonly durable?: boolean;
+  /** Capacity of the backend, or `null` when it has no capacity information. */
+  estimate(): Promise<import('./lib/binary').BinaryStorageEstimate | null>;
   readonly indexedDB?: boolean;
   read(folder: string, name: string): Promise<string | undefined>;
   write(
@@ -102,7 +148,13 @@ export interface FileSystem {
   ): Promise<void>;
   remove(folder: string, name: string): Promise<void>;
   list(folder: string): Promise<string[]>;
-  readFolder?(folder: string): Promise<{
+  /**
+   * Direct children of a folder (the root when omitted), one directory read
+   * and no lock. A file reports the size seen by the file system and the disk
+   * space allocated to it, or `null` where the backend cannot tell.
+   */
+  measure(folder?: string): Promise<FileMeasure[]>;
+  readFolder(folder: string): Promise<{
     names: string[];
     read(name: string): Promise<string | undefined>;
   }>;
@@ -128,7 +180,7 @@ export interface FileSystem {
       options?: { signal?: AbortSignal; transfer?: boolean },
     ): Promise<void>;
     /** Reads a body that does not change until the source is closed. */
-    open?(
+    open(
       folder: string,
       id: string,
     ): {
@@ -149,8 +201,8 @@ export function openFiles(
   options?: StorageOptions,
 ): Promise<FileSystem>;
 export interface StorageOptions {
+  /** A directory in Node.js, an OPFS root name in the browser. */
   path?: string;
-  name?: string;
   memory?: boolean;
   durable?: boolean;
   files?: FileSystem;
@@ -234,9 +286,6 @@ export interface Mutation {
 }
 export function open(options?: StorageOptions): Promise<Storage>;
 export class Storage {
-  static readonly Record: typeof import('./lib/views').Record;
-  static readonly Reference: typeof import('./lib/views').Reference;
-  static readonly Collection: typeof Collection;
   referenceFields(name: string): string[];
   constructor(files: FileSystem, options: StorageOptions);
   open(): Promise<this>;
@@ -363,6 +412,7 @@ export class Storage {
   audit(data: unknown): Promise<string>;
   seal(now?: number): ReturnType<Checkpoints['seal']>;
   validate(options?: ValidationOptions): Promise<boolean | ChainValidation>;
+  usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
   close(): Promise<void>;
 }
 
@@ -511,8 +561,7 @@ type BinaryTransferConnection =
       unit?: string;
       key?: CryptoKey;
     };
-export class Synchronization {
-  constructor(storage: Storage);
+export interface Synchronization {
   anchor(): Promise<import('./lib/checkpoints').AnchorReceipt | null>;
   invokeContract(
     request: import('./lib/contract').InvokeContract,
@@ -608,7 +657,7 @@ export interface CrdtStamp {
 export const KINDS: CrdtKind[];
 export function diff(source: CrdtState, target: CrdtState): CrdtState;
 export function merge(source: CrdtState, delta: CrdtState): CrdtState;
-type RemovableSetKind = 'or-set' | 'aw-set' | 'rw-set';
+type RemovableSetKind = 'or-set' | 'rw-set';
 export function setAdd(
   state: CrdtState,
   path: readonly string[],

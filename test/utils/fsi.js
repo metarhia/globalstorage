@@ -2,7 +2,9 @@
 
 const assert = require('node:assert/strict');
 
-const runFsiTests = async (t, open) => {
+// A backend that splits bodies into parts passes the part size, so the
+// positional test crosses a part boundary
+const runFsiTests = async (t, open, partSize = Infinity) => {
   await t.test('writes, replaces and removes files', async (subtest) => {
     const files = await open(subtest);
     subtest.after(() => files.close());
@@ -54,7 +56,7 @@ const runFsiTests = async (t, open) => {
     async (subtest) => {
       const files = await open(subtest);
       subtest.after(() => files.close());
-      const { binary, partSize } = files;
+      const { binary } = files;
       const position = Number.isFinite(partSize) ? partSize - 2 : 4;
       const folder = 'binaries/media';
       const body = 'recording';

@@ -106,6 +106,20 @@ test('recovery rejects an inconsistent frontier', async () => {
   await assert.rejects(open({ files }), { code: 'ECORRUPT' });
 });
 
+test('the publication frontier always carries its eviction', async () => {
+  const initial = await crashable();
+  const db = await open({ files: initial.files });
+  await db.insert({ n: 1 });
+  await db.close();
+  const seed = new Map(initial.disk);
+  const frontier = JSON.parse(seed.get('state/frontier.json'));
+  assert.equal(frontier.eviction, 0);
+  delete frontier.eviction;
+  seed.set('state/frontier.json', JSON.stringify(frontier));
+  const { files } = await crashable(seed);
+  await assert.rejects(open({ files }), { code: 'ECORRUPT' });
+});
+
 test('cold reads reject stale records across pruning', async (t) => {
   let time = Date.now();
   t.mock.method(Date, 'now', () => time);

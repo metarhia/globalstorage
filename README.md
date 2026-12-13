@@ -13,8 +13,8 @@ selected Metacom connection.
 
 The Node CommonJS entry is `globalstorage.js`. The browser ES module is
 `globalstorage.mjs`. Both export `open`. Pass `{ memory: true }` for a
-disposable database, `{ path }` for a Node directory, or `{ name }` for a
-browser OPFS root. The default is persistent. Use a browser Service Worker to
+disposable database, or `{ path }` for a persistent root: a Node directory, or
+the name of a browser OPFS root (never a host path). The default is persistent. Use a browser Service Worker to
 own the database and its connections. Await `close()` to release resources.
 
 ```js
@@ -189,6 +189,22 @@ In a window, the browser adapter writes fragments in place through
 `FileSystemSyncAccessHandle` in its own dedicated I/O worker, and it uses
 the handles directly when it runs inside a dedicated worker. Service workers
 cannot start workers, so they keep writing through `createWritable`.
+Call `await storage.usage()` for the consumption of this storage by area:
+`records`, `revisions`, `binaries` (bodies and their sealed, manifest and pin
+files), `drafts` (pending bodies and receipts), `audit`, `checkpoints`,
+`indexes`, `keys`, `journals`, `metadata` (state and synchronization files),
+which lists any location no area claims in `paths`. It is computed on request,
+keeps no counters, holds no lock beyond one directory read and never blocks
+writers, so figures under concurrent writes are approximate. Every area
+reports `logical` (stored content bytes), `observable` (file sizes) and
+`allocated` (disk blocks, Node only) and a `medium`. A figure is `null` when
+the backend cannot report it: the memory and browser file systems have no
+allocated size, and IndexedDB indexes have no physical size at all, only an
+estimated `logical` and `entries`. In-memory indexes report `0` disk bytes.
+`estimated` marks areas with estimated figures. `total` sums the known figures
+and sets `partial` when an area lacks some. It is separate from
+`binary.estimate()`, which reports native capacity.
+
 
 Use a collection's audit, encryption, signing and authority options to
 establish its publication policy. The KeyStore manages named key versions.
@@ -199,6 +215,15 @@ routes lookups by UUID prefix. Pruning keeps the authenticated routing
 headers so reads can still detect missing or stale records.
 Trusted JavaScript contracts use registered local
 implementations and a bounded reader with commit-time read-set validation.
+Contracts run trusted JavaScript inside the storage process, without a
+sandbox. The contract hash binds the declared definition and the source text
+of its functions. It does not bind captured closure state, external
+dependencies or the execution environment.
+
+Without `unlockKey`, the KeyStore keeps key material unsealed beside the data
+it encrypts. That does not protect against extraction of the whole root. This
+is the accepted default; pass `unlockKey` to seal key material at rest.
+
 
 Keys from `generateKeys` and `importKey` are native Web Crypto keys in
 Node.js and browsers. The `sign` and `agree` profiles use ECDSA and ECDH on

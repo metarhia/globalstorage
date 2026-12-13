@@ -473,6 +473,7 @@ test('seal drains an outstanding read and releases its budget', async (t) => {
   const started = Promise.withResolvers();
   const finish = Promise.withResolvers();
   let isClosed = false;
+  const { open } = files.binary;
   files.binary.open = (folder, body) => ({
     read(offset, length) {
       if (offset === 0) return files.binary.read(folder, body, offset, length);
@@ -512,7 +513,7 @@ test('seal drains an outstanding read and releases its budget', async (t) => {
     throw new Error('prefetch failed');
   };
   await assert.rejects(pending.seal(), /prefetch failed/);
-  delete files.binary.open;
+  files.binary.open = open;
   assert.equal((await pending.seal()).size, size);
 });
 
@@ -568,18 +569,22 @@ test('resealing repairs a body and preserves its manifest', async (t) => {
   const stillDamaged = await original.openSealed(ref);
   assert.deepEqual(await stillDamaged.read(0, 1), damaged);
   await stillDamaged.close();
-  const read = files.binary.read;
+  const { open } = files.binary;
   const reads = [];
-  files.binary.read = (...args) => {
-    reads.push(args.slice(1));
-    return read(...args);
+  files.binary.open = (folder, body) => {
+    const source = open(folder, body);
+    const read = (offset, length) => {
+      reads.push([body, offset, length]);
+      return source.read(offset, length);
+    };
+    return { ...source, read };
   };
   assert.deepEqual(await next.seal(), ref);
   assert.deepEqual(reads, [
     [next.id, 0, bytes.length],
     [next.id, 0, bytes.length],
   ]);
-  files.binary.read = read;
+  files.binary.open = open;
   assert.deepEqual(await replacement.manifest(ref), manifest);
   assert.deepEqual(await next.read(0, bytes.length), bytes);
   await next.close();

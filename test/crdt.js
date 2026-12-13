@@ -25,7 +25,6 @@ const samples = {
   'g-counter': [3, 0],
   'g-set': [['before'], []],
   'or-set': [['before'], []],
-  'aw-set': [['before'], []],
   'rw-set': [['before'], []],
   mv: [['before'], []],
   rga: [['before'], []],
@@ -59,7 +58,6 @@ for (const kind of KINDS) {
 test('set conventions resolve concurrent adds and removes', () => {
   for (const [kind, expected] of [
     ['or-set', ['x']],
-    ['aw-set', ['x']],
     ['rw-set', []],
   ]) {
     const initial = change({}, path, kind, ['x'], stamp(1));
@@ -117,11 +115,11 @@ test('Node and browser expose explicit CRDT edits beside merge', async () => {
     [node, browser],
     [browser, node],
   ]) {
-    const initial = writer.setAdd({}, ['set'], 'aw-set', ['x'], stamp(1));
+    const initial = writer.setAdd({}, ['set'], 'or-set', ['x'], stamp(1));
     const remove = reader.setRemove(
       initial,
       ['set'],
-      'aw-set',
+      'or-set',
       ['x'],
       stamp(2),
     );
@@ -157,4 +155,16 @@ test('invalid or unsafe CRDT wire content is rejected before joining', () => {
     { field: { $epoch: { time: -1, replica: 'device', node: null } } },
   ];
   for (const value of invalid) assert.equal(isDelta(value), false);
+});
+
+
+test('or-set is the only add-wins set kind', async () => {
+  assert.equal(KINDS.includes('aw-set'), false);
+  assert.throws(() => change({}, path, 'aw-set', ['x'], stamp(1)), TypeError);
+  assert.throws(() => setAdd({}, path, 'aw-set', ['x'], stamp(1)), TypeError);
+  const { open } = require('..');
+  const fields = { tags: { type: 'array', crdt: 'aw-set' } };
+  const schema = { entities: { Note: { fields } } };
+  const message = /Unknown CRDT of Note.tags/;
+  await assert.rejects(open({ memory: true, schema }), message);
 });

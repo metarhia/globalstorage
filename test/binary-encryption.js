@@ -7,6 +7,8 @@ const path = require('node:path');
 const { open, openFiles } = require('..');
 const { useTemp } = require('./utils/temp.js');
 
+const PART_SIZE = 4 * 1024 * 1024;
+
 test('encrypted file replays a torn overwrite after rotation', async (t) => {
   const root = await useTemp(t);
   const namespace = 'vault';
@@ -97,7 +99,7 @@ test('encrypted OPFS truncation preserves holes and ranges', async (t) => {
   });
   const folder = 'binaries/protected-private/bodies';
   const id = createUuid();
-  const start = files.partSize - 64;
+  const start = PART_SIZE - 64;
   const data = new Uint8Array(256).fill(77);
   await binary.write(folder, id, start, data);
   assert.deepEqual(await binary.read(folder, id, 0, 90), new Uint8Array(90));

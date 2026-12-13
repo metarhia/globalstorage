@@ -215,7 +215,7 @@ test('schema upgrades publish equal values and retain history', async (t) => {
   }
   const [head] = await store.heads(draft);
   assert.notEqual(head, oldHead);
-  const access = Permissions.local([{ read: true, write: true, sync: true }]);
+  const access = Permissions.local([{ read: true, write: true }]);
   let cursor = null;
   for (;;) {
     const page = await store.sync.exportPage(cursor, { access });
@@ -257,9 +257,9 @@ test('writes reuse unique keys when IndexedDB cannot open', async (t) => {
   const files = {
     ...memory,
     indexedDB: true,
-    list(folder) {
+    readFolder(folder) {
       if (folder.startsWith('records/')) lists++;
-      return memory.list(folder);
+      return memory.readFolder(folder);
     },
   };
   const schema = {
@@ -290,14 +290,13 @@ test('storage owns a supplied filesystem until it closes', async () => {
   };
   const owner = await open({ files });
   const other = new Storage(files, {});
-  const controller = new Synchronization(owner);
+  const controller = owner.sync;
   assert.equal(controller, owner.sync);
-  assert.throws(() => new Synchronization(other), /closed/);
   assert.throws(() => other.sync, /closed/);
   assert.equal(await owner.open(), owner);
   await assert.rejects(open({ files }), { code: 'EBUSY' });
   await assert.rejects(other.open(), { code: 'EBUSY' });
-  assert.throws(() => new Synchronization(other), /closed/);
+  assert.throws(() => other.sync, /closed/);
   await other.close();
   assert.equal(closed, 0);
   const id = await owner.insert({ owned: true });
@@ -510,7 +509,7 @@ test('delayed refresh preserves newer view changes', async (t) => {
 test('a re-created mutable record starts without deleted fields', async (t) => {
   const storage = await memoryStorage(t);
   const peer = await memoryStorage(t);
-  const access = Permissions.local([{ read: true, write: true, sync: true }]);
+  const access = Permissions.local([{ read: true, write: true }]);
   const id = await storage.insert({ a: 1, b: 2 });
   await storage.increment(id, 'n', 5);
   await storage.delete(id);
@@ -574,4 +573,15 @@ test('argument errors reject the returned promise', async (t) => {
   const id = await storage.insert({ a: 1 });
   await assert.rejects(storage.setPolicy(id, 'bogus'), TypeError);
   await assert.rejects(storage.joinDelta(id, {}, {}), { code: 'ESCHEMA' });
+});
+
+test('a persistent root is located only by path', async (t) => {
+  await assert.rejects(open({ path: '' }), /needs a path/);
+  const root = await useTemp(t);
+  const previous = process.cwd();
+  process.chdir(root);
+  t.after(() => process.chdir(previous));
+  const storage = await open({ name: 'library' });
+  await storage.close();
+  assert.deepEqual(await fs.readdir(root), ['gs']);
 });

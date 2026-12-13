@@ -16,7 +16,7 @@ const { KeyStore } = require('./lib/keys.js');
 const { BinaryStore } = require('./lib/binary.js');
 const { serveMedia } = require('./lib/media.js');
 const { Permissions } = require('./lib/permissions.js');
-const { registerStorage, Synchronization } = require('./lib/sync.js');
+const { registerStorage } = require('./lib/sync.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { createMemoryFiles } = require('./lib/fsi-memory.js');
 const { openFiles } = require('./lib/fsi-node.js');
@@ -52,7 +52,6 @@ module.exports = {
   serveMedia,
   Permissions,
   registerStorage,
-  Synchronization,
   canonical,
   digest,
   createUuid,

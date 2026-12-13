@@ -6,6 +6,8 @@ const { mkdir, symlink, readFile } = require('node:fs/promises');
 const path = require('node:path');
 
 const { openFiles } = require('../lib/fsi-node.js');
+const { createMemoryFiles } = require('../lib/fsi-memory.js');
+const { readJsonState, writeJsonState } = require('../lib/fsi-common.js');
 const { useTemp } = require('./utils/temp.js');
 const { runFsiTests } = require('./utils/fsi.js');
 
@@ -30,5 +32,17 @@ test('Node adapter rejects symlink traversal below its root', async (t) => {
   );
   await assert.rejects(readFile(path.join(outside, 'item.json')), {
     code: 'ENOENT',
+  });
+});
+
+test('JSON state files are missing or corrupt', async () => {
+  const files = createMemoryFiles();
+  assert.equal(await readJsonState(files, 'state', 'a.json'), undefined);
+  await writeJsonState(files, 'state', 'a.json', { epoch: 1 });
+  assert.equal(await files.read('state', 'a.json'), '{"epoch":1}');
+  assert.deepEqual(await readJsonState(files, 'state', 'a.json'), { epoch: 1 });
+  await files.write('state', 'a.json', '{"epoch":');
+  await assert.rejects(readJsonState(files, 'state', 'a.json'), {
+    code: 'ECORRUPT',
   });
 });

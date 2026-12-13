@@ -12,7 +12,6 @@ export type CrdtKind =
   | 'g-counter'
   | 'g-set'
   | 'or-set'
-  | 'aw-set'
   | 'rw-set'
   | 'mv'
   | 'rga';

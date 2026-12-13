@@ -1,6 +1,7 @@
 {
   "order": [
     "format.js",
+    "fsi-common.js",
     "fsi-memory.js",
     "fsi-browser.js",
     "sha256-wasm.js",
@@ -13,6 +14,7 @@
     "views.js",
     "indexes.js",
     "index-idb.js",
+    "usage.js",
     "query.js",
     "crypto.js",
     "keys.js",
@@ -25,6 +27,11 @@
     "contract.js",
     "permissions.js",
     "record-auth.js",
+    "sync-common.js",
+    "sync-transfer.js",
+    "sync-export.js",
+    "sync-import.js",
+    "sync-routes.js",
     "sync.js",
     "storage.js",
     "owner.js"
