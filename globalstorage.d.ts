@@ -627,13 +627,50 @@ export interface Synchronization {
     },
   ): Promise<SealedBinaryReference>;
 }
+/**
+ * Binary routes serve byte ranges, record routes serve synchronization and
+ * contract routes serve contract requests.
+ */
+export type StorageRoute =
+  | 'release'
+  | 'manifest'
+  | 'prepare'
+  | 'readRanges'
+  | 'writeRanges'
+  | 'finish'
+  | 'boundary'
+  | 'confirmed'
+  | 'exportPage'
+  | 'revisionNodes'
+  | 'importPage'
+  | 'anchor'
+  | 'invokeContract'
+  | 'contractEvidence';
+export interface StorageHost {
+  /** Returns a function that removes what this call registered. */
+  register(
+    unit: string,
+    methods: object,
+    options?: { access?: string },
+  ): () => void;
+}
 export function registerStorage(
-  host: { register(unit: string, api: object): unknown },
+  host: StorageHost,
   storage: Storage,
   options: {
-    /** Register only grants and the shared binary manifest/range methods. */
+    /**
+     * Allow only the binary routes in `methods` and skip the change
+     * subscription: the unit serves grants and shared byte ranges.
+     */
     binaryOnly?: boolean;
     permissions: Permissions;
+    /**
+     * Routes to expose, each with the host access value passed to
+     * `host.register` as `options.access`. A route that is not listed is
+     * never registered. `contractEvidence` and `invokeContract` need
+     * `authorizeContract`; with `binaryOnly` only binary routes are allowed.
+     */
+    methods: { [route in StorageRoute]?: string };
     unit?: string;
     authorizeContract?(
       request: import('./lib/contract').ContractAuthorization,
@@ -650,7 +687,17 @@ export function registerStorage(
       read: (offset: number, length: number) => Promise<Uint8Array>,
     ): Awaitable<boolean>;
   },
-): { unit: string; close(): Promise<void> };
+): {
+  unit: string;
+  /**
+   * Refuses new calls (`EDETACHED`, status 503), waits up to `grace`
+   * milliseconds (default 0) for active calls, cancels the rest, waits for
+   * every call to settle, then removes the registered routes. `release` is
+   * still served during the grace. An invalid `grace` rejects with
+   * `TypeError`. Closing twice returns the same promise.
+   */
+  close(options?: { grace?: number }): Promise<void>;
+};
 export type CrdtState = Record<string, unknown>;
 export interface CrdtStamp {
   time: number;

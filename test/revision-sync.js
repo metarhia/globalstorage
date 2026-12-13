@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
-const { Connection } = require('./utils/metacom.js');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { revisionId } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
 
@@ -38,15 +38,10 @@ test('uplink exchanges missing nodes in both directions', async (t) => {
   const b = target.storage;
   const units = {};
   const permissions = new Permissions();
-  const server = registerStorage(
-    {
-      register(name, routes) {
-        units[name] = routes;
-      },
-    },
-    b,
-    { permissions },
-  );
+  const server = registerStorage(createHost(units), b, {
+    permissions,
+    methods: ROUTES,
+  });
   const socket = new Connection(units);
   socket.open();
   const token = permissions.grant(rules);

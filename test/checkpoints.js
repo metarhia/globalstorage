@@ -157,7 +157,7 @@ test('receipts bind the submitted leaf and pinned issuer', async (t) => {
     verifyReceipt,
     verifyCheckpoint,
   } = require('..');
-  const { Connection } = require('./utils/metacom.js');
+  const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
   const parentSigner = Object.assign(
     { keyId: 'host' },
     await generateKeys('sign'),
@@ -190,27 +190,18 @@ test('receipts bind the submitted leaf and pinned issuer', async (t) => {
   const units = {};
   const permissions = new Permissions();
   let who = localIdentity;
-  const server = registerStorage(
-    {
-      register(name, routes) {
-        units[name] = routes;
-      },
-    },
-    parent,
-    {
-      permissions,
-      resolveCheckpointKey: async () => who,
-    },
-  );
+  const server = registerStorage(createHost(units), parent, {
+    permissions,
+    methods: ROUTES,
+    resolveCheckpointKey: async () => who,
+  });
   const socket = new Connection(units);
   socket.open();
   const localRights = Permissions.local([
-    { sync: true, read: true, entity: 'anchor', scope: 'audit' },
+    { read: true, entity: 'anchor', scope: 'audit' },
   ]);
   const grant = () =>
-    permissions.grant([
-      { sync: true, write: true, entity: 'anchor', scope: 'audit' },
-    ]);
+    permissions.grant([{ write: true, entity: 'anchor', scope: 'audit' }]);
   const options = {
     access: localRights,
     mode: 'manual',
@@ -303,7 +294,7 @@ test('dense epochs seal in scan pages and prune their trees', async () => {
 
 test('reconnect verifies missed periods', async (t) => {
   const { Permissions, registerStorage, verifyCheckpoint } = require('..');
-  const { Connection } = require('./utils/metacom.js');
+  const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
   t.mock.timers.enable({ apis: ['Date'], now: 0 });
   const epoch = 300000;
   const signer = Object.assign({ keyId: 'host' }, await generateKeys('sign'));
@@ -314,18 +305,13 @@ test('reconnect verifies missed periods', async (t) => {
     signer: signer.keyId,
     publicKey: signer.publicKey,
   };
-  const rules = [{ read: true, sync: true }];
+  const rules = [{ read: true }];
   const permissions = new Permissions();
   const units = {};
-  const server = registerStorage(
-    {
-      register(name, methods) {
-        units[name] = { ...methods };
-      },
-    },
-    parent,
-    { permissions },
-  );
+  const server = registerStorage(createHost(units), parent, {
+    permissions,
+    methods: ROUTES,
+  });
   const channel = new Connection(units);
   channel.open();
   const unanchored = {

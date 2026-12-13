@@ -11,6 +11,53 @@ const copy = (data) => {
 
 const tick = () => timers.setImmediate();
 
+const listed = (names) => Object.fromEntries(names.map((n) => [n, 'public']));
+
+// Routes of a storage service that an application may list
+const BINARY_ROUTES = listed([
+  'release',
+  'manifest',
+  'prepare',
+  'readRanges',
+  'writeRanges',
+  'finish',
+]);
+const ROUTES = {
+  ...BINARY_ROUTES,
+  ...listed([
+    'boundary',
+    'confirmed',
+    'exportPage',
+    'revisionNodes',
+    'importPage',
+    'anchor',
+  ]),
+};
+
+// A host like Metacom's: register returns a remover that deletes only what
+// it installed, while the stored handler is still its own
+const createHost = (units = {}) => ({
+  units,
+  registrations: [],
+  removals: 0,
+  register(unit, methods, options = {}) {
+    const own = { ...methods };
+    units[unit] = { ...units[unit], ...own };
+    this.registrations.push({ unit, names: Object.keys(own), options });
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      this.removals++;
+      for (const name of Object.keys(own)) {
+        if (units[unit]?.[name] !== own[name]) continue;
+        delete units[unit][name];
+      }
+      if (Object.keys(units[unit]).length === 0) delete units[unit];
+    };
+  },
+});
+
 const until = async (check, attempts = 200) => {
   for (let i = 0; i < attempts; i++) {
     if (check()) return;
@@ -93,6 +140,7 @@ class Connection extends Emitter {
   active = false;
   calls = [];
   streams = new Map();
+  #inflight = new Set();
 
   constructor(units) {
     super();
@@ -109,6 +157,13 @@ class Connection extends Emitter {
     const client = this.#client;
     this.active = false;
     this.#client = null;
+    const reason = Object.assign(new Error('Connection reset'), {
+      code: 'ECONNRESET',
+    });
+    for (const call of this.#inflight) {
+      call.controller.abort(reason);
+      call.reject(reason);
+    }
     if (client) client.emit('close');
     this.emit('close');
   }
@@ -138,22 +193,56 @@ class Connection extends Emitter {
       if (!handlers) continue;
       const methods = this.api[unit] ?? new Emitter();
       for (const name in handlers) {
-        methods[name] = (args = {}) => this.#call(unit, name, args);
+        methods[name] = (args = {}, options = {}) =>
+          this.#call(unit, name, args, options);
       }
       this.api[unit] = methods;
     }
   }
 
-  async #call(unit, name, args) {
+  // Like Metacom: a call aborted by its caller is rejected with the reason
+  // and its handler gets the cancellation through context.signal
+  async #call(unit, name, args, options) {
+    const { signal } = options;
+    signal?.throwIfAborted();
     if (!this.active) throw new Error('Not connected');
-    this.calls.push({ method: `${unit}/${name}`, args: copy(args) });
-    const handler = this.#units[unit][name];
-    const context = { client: this.#client };
-    await tick();
-    const result = await handler(copy(args), context);
-    if (result instanceof Error) throw result;
-    if (!this.active) throw new Error('Connection closed');
-    return copy(result);
+    this.calls.push({ method: `${unit}/${name}`, args: copy(args), options });
+    const controller = new AbortController();
+    const call = { controller, reject: null };
+    const reset = new Promise((resolve, reject) => void (call.reject = reject));
+    reset.catch(() => {});
+    this.#inflight.add(call);
+    const cancel = () => {
+      const reason = Object.assign(new Error('Canceled'), {
+        code: 'ECANCELED',
+      });
+      controller.abort(reason);
+    };
+    const context = { client: this.#client, signal: controller.signal };
+    const aborted = new Promise((resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
+      });
+    });
+    aborted.catch(() => {});
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      await tick();
+      const handler = this.#units[unit]?.[name];
+      if (!handler) throw Object.assign(new Error('Not found'), { code: 404 });
+      const run = async () => {
+        const result = await handler(copy(args), context);
+        if (result instanceof Error) throw result;
+        if (!this.active) throw new Error('Connection closed');
+        return copy(result);
+      };
+      const done = run();
+      done.catch(() => {});
+      return await Promise.race([done, aborted, reset]);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      this.#inflight.delete(call);
+    }
   }
 
   deliver(name, data) {
@@ -169,4 +258,11 @@ class Connection extends Emitter {
   }
 }
 
-module.exports = { Connection, tick, until };
+module.exports = {
+  Connection,
+  tick,
+  until,
+  createHost,
+  ROUTES,
+  BINARY_ROUTES,
+};

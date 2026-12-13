@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 
 const schema = {
   entities: {
@@ -79,6 +80,11 @@ const disguisedRecords = async (t) => {
 const serve = (storage) => {
   const units = {};
   const permissions = new Permissions();
+  const host = createHost(units);
+  const service = registerStorage(host, storage, {
+    permissions,
+    methods: ROUTES,
+  });
   const socket = new Connection(units);
   socket.open();
   const api = async (rules) => {

@@ -3,23 +3,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, Permissions, registerStorage, generateKeys } = require('..');
-const { Connection, until } = require('./utils/metacom.js');
-const rules = [
-  { scope: 'room', read: true, write: true, delete: true, sync: true },
-];
+const {
+  Connection,
+  until,
+  createHost,
+  ROUTES,
+  BINARY_ROUTES,
+} = require('./utils/metacom.js');
+const rules = [{ scope: 'room', read: true, write: true, delete: true }];
 
 const serve = (db) => {
   const units = {};
   const permissions = new Permissions();
-  const service = registerStorage(
-    {
-      register: (name, methods) => {
-        units[name] = methods;
-      },
-    },
-    db,
-    { permissions },
-  );
+  const service = registerStorage(createHost(units), db, {
+    permissions,
+    methods: ROUTES,
+  });
   const connect = () => {
     const socket = new Connection(units);
     const token = permissions.grant(rules);
@@ -145,12 +144,14 @@ test('a binary peer exposes only the shared transfer methods', async (t) => {
     register(unit, api) {
       assert.equal(unit, 'peerbinary');
       methods = api;
+      return () => {};
     },
   };
   const service = registerStorage(host, storage, {
     unit: 'peerbinary',
     binaryOnly: true,
     permissions,
+    methods: BINARY_ROUTES,
   });
   t.after(() => service.close());
   assert.deepEqual(Object.keys(methods).sort(), [
@@ -173,7 +174,7 @@ test('sealed ranges cross chunks on one encrypted stream', async (t) => {
     await server.service.close();
     await Promise.all([source, remote, target].map((db) => db.close()));
   });
-  const rules = [{ namespace: 'media', read: true, write: true, sync: true }];
+  const rules = [{ namespace: 'media', read: true, write: true }];
   const { secretKey: key } = await generateKeys('data');
   const bytes = Uint8Array.from({ length: 10 }, (_, i) => i + 1);
   const draft = await source.binary.open({ namespace: 'media' });

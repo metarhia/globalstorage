@@ -280,6 +280,27 @@ the previous anchor.
 Versioned inventory entries advertise their heads. The receiver requests
 missing ancestors in bounded batches, using an opaque continuation for each
 subsequent batch. It stops at revisions already in its published history.
+`registerStorage(host, storage, { permissions, methods })` exposes only the
+routes that `methods` lists, each with the access value that the host receives
+as `options.access`. The routes are `release`, `manifest`, `prepare`,
+`readRanges`, `writeRanges` and `finish` for binaries; `boundary`, `confirmed`,
+`invokeContract` and `contractEvidence` with `authorizeContract`. A route that
+is not listed is never registered, and an unknown name throws `TypeError`. The
+host's `register` must return a function that removes the registration. Each
+call carries the caller's `context.signal`, so a cancelled range transfer stops.
+A remote that `sync.attach` calls must honor `options.signal` and
+`options.timeout`.
+`service.close({ grace })` refuses new calls with status 503, waits up to `grace`
+milliseconds (default 0) for active work and still serves `release` meanwhile,
+then cancels the rest, waits until every call has settled and removes the
+routes. The same storage can register again at once. Close the storage after
+`close()` resolves.
+One server thread owns a database root. The deployment must run exactly one
+server worker that opens a given root and registers its storage service; other
+workers do not open it. Duplicate-open protection covers one isolate only, not
+other processes or programs on the same directory, and there is no lock file
+or cross-process coordination.
+
 A network session performs this exchange automatically. When copying a page
 directly between stores, use the exporting grant for the revision resolver.
 
@@ -299,9 +320,11 @@ See [public declarations](./globalstorage.d.ts) for operation arguments,
 grants, key management, checkpoint proofs and binary streams.
 
 A peer that serves only byte ranges can register the unit with
-`registerStorage(host, storage, { permissions, unit, binaryOnly: true })`.
+`registerStorage(host, storage, { permissions, unit, binaryOnly: true, methods })`,
+where `methods` lists only binary routes, for example `manifest`, `readRanges`
+and `release`.
 The application grants access to each permitted binary reference and manages
-its connection lifetime. Await the registration’s `close()` to drain inbound work.
+its connection lifetime. Await `close({ grace })` to drain inbound work.
 The worker uses the same manifest and range methods as the selected uplink.
 Each transfer carries its authorized byte ranges on one Metacom stream.
 An upload can send disjoint ranges that cross hash-chunk boundaries. The

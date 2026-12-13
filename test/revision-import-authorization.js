@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 
 const schema = { entities: { Doc: { strategy: 'versioned' } } };
 const rights = { read: true, write: true };
@@ -73,6 +74,11 @@ test('the service route stages no deleted head without delete', async (t) => {
   const { storage, changes, watch } = await recordedDatabase(t);
   const units = {};
   const permissions = new Permissions();
+  const host = createHost(units);
+  const service = registerStorage(host, storage, {
+    permissions,
+    methods: ROUTES,
+  });
   const socket = new Connection(units);
   socket.open();
   t.after(async () => {

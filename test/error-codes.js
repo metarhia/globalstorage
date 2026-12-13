@@ -7,6 +7,7 @@ const { open, Permissions, registerStorage } = require('..');
 const { codedError } = require('../lib/format.js');
 const { generateKeys, sealBytes, openBytes } = require('..');
 const { openFiles } = require('../lib/fsi-node.js');
+const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
 const general = [{ read: true, write: true, delete: true }];
@@ -14,6 +15,11 @@ const general = [{ read: true, write: true, delete: true }];
 const serve = (storage) => {
   const units = {};
   const permissions = new Permissions();
+  const host = createHost(units);
+  const service = registerStorage(host, storage, {
+    permissions,
+    methods: ROUTES,
+  });
   const socket = new Connection(units);
   socket.open();
   const call = async (method, args) => {
