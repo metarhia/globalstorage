@@ -7,6 +7,11 @@ const path = require('node:path');
 const { open, createMemoryFiles } = require('..');
 const { Journal } = require('../lib/journal.js');
 const { useTemp } = require('./utils/temp.js');
+const { recordFolder, recordName } = require('./utils/layout.js');
+const { recordSlot } = require('../lib/records.js');
+const { nodeFolder } = require('./utils/layout.js');
+
+const cmp = (a, b) => Number(a > b) - Number(a < b);
 
 test('record and revision encryption survives key rotation', async (t) => {
   const root = await useTemp(t);
@@ -27,9 +32,8 @@ test('record and revision encryption survives key rotation', async (t) => {
   await storage.update(id, { text: 'classified new text' });
   await storage.close();
 
-  const shard = id.slice(-2);
-  const envelopePath = path.join(root, 'records', shard, `${id}.json`);
-  const nodePath = path.join(root, 'revisions', shard, id, `${initial}.json`);
+  const envelopePath = path.join(root, recordFolder(id), recordName(id));
+  const nodePath = path.join(root, nodeFolder(id), `${initial}.json`);
   const envelope = await readFile(envelopePath, 'utf8');
   const node = await readFile(nodePath, 'utf8');
   assert.doesNotMatch(envelope, /classified/);
@@ -93,7 +97,7 @@ test('assignments made during publication stay pending', async (t) => {
   const release = Promise.withResolvers();
   const write = files.write;
   files.write = async (folder, name, value, options) => {
-    if (name === `${id}.json`) {
+    if (name === recordName(id)) {
       entered.resolve();
       await release.promise;
     }
@@ -183,34 +187,58 @@ test('compound prefix lookup and scoped uniqueness', async (t) => {
   );
 });
 
-test('queries can continue after a UUID in default order', async (t) => {
+test('queries continue after an opaque cursor in default order', async (t) => {
   const fields = { kind: 'string' };
   const schema = { entities: { Story: { fields, indexes: ['kind'] } } };
   const storage = await open({ memory: true, schema });
   t.after(() => storage.close());
   const entity = 'Story';
-  const idOf = (n) => `0000000${n}-0000-7000-8000-00000000000${5 - n}`;
-  for (const n of [4, 2, 3, 1]) {
-    const kind = n === 3 ? 'other' : 'news';
+  const names = ['d', 'b', 'c', 'a'];
+  const idOf = (n) => `story ${n}`;
+  for (const n of names) {
+    const kind = n === 'c' ? 'other' : 'news';
     await storage.insert({ kind }, { entity, id: idOf(n) });
   }
-  const ids = async (options) => {
-    const { items } = await storage.query({ entity, ...options });
-    return items.map(({ id }) => id);
-  };
-  const after = idOf(2);
-  assert.deepEqual(await ids({ after, limit: 1 }), [idOf(3)]);
+  const physical = names
+    .map(idOf)
+    .sort((a, b) => cmp(recordSlot(a), recordSlot(b)));
+  const page = (options) => storage.query({ entity, ...options });
+  const ids = async (options) =>
+    (await page(options)).items.map(({ id }) => id);
+  const first = await page({ limit: 1 });
+  assert.deepEqual(
+    first.items.map(({ id }) => id),
+    [physical[0]],
+  );
+  assert.equal(first.cursor, recordSlot(physical[0]));
+  const { cursor } = first;
+  assert.deepEqual(await ids({ cursor, limit: 1 }), [physical[1]]);
   const where = { kind: 'news' };
-  assert.deepEqual(await ids({ after, where }), [idOf(4)]);
-  await assert.rejects(ids({ after: 'bad-id' }), /continuation/);
-  await assert.rejects(ids({ after, sort: 'kind' }), /continuation/);
+  const news = physical.filter((id) => id !== idOf('c'));
+  assert.deepEqual(
+    await ids({ cursor, where }),
+    news.slice(news.indexOf(physical[0]) + 1),
+  );
+  await assert.rejects(ids({ cursor: 'bad-cursor' }), {
+    name: 'TypeError',
+    message: 'Invalid query cursor',
+  });
+  await assert.rejects(ids({ cursor: physical[0] }), {
+    message: 'Invalid query cursor',
+  });
+  await assert.rejects(ids({ cursor: null }), {
+    message: 'Invalid query cursor',
+  });
+  await assert.rejects(ids({ cursor, sort: 'kind' }), {
+    name: 'TypeError',
+    message: 'Query cursor requires the default order',
+  });
 });
 
-test('indexed overflow preserves selective UUID pages', async () => {
+test('indexed overflow preserves selective slot pages', async () => {
   const { runQuery, normalizeQuery } = require('../lib/query.js');
   const entity = 'Story';
-  const idOf = (n) =>
-    `00000000-0000-7000-8000-${n.toString(16).padStart(12, '0')}`;
+  const idOf = (n) => `story ${n}`;
   const rows = [];
   for (let n = 10002; n > 0; n--) {
     const meta = { id: idOf(n), entity, deleted: false };
@@ -232,23 +260,30 @@ test('indexed overflow preserves selective UUID pages', async () => {
     getMany: (ids) => ids.map((id) => byId.get(id)),
   };
   const indexSet = new IndexSet([definition], new MemoryIndex(), source);
-  const page = (after, limit = 1) =>
+  const page = (cursor, limit = 1) =>
     runQuery(
       source,
       indexSet,
       normalizeQuery({
         entity,
-        after,
+        cursor,
         limit,
         where: { kind: 'news', visible: true },
       }),
     );
+  const [low, high] = [idOf(1), idOf(2)].sort((a, b) =>
+    cmp(recordSlot(a), recordSlot(b)),
+  );
   const first = await page();
-  assert.equal(first.items[0].id, idOf(1));
+  assert.equal(first.items[0].id, low);
+  assert.equal(first.cursor, recordSlot(low));
   assert.equal(first.total, null);
   assert.equal((await page(undefined, 3)).total, 2);
-  const second = await page(first.items[0].id);
-  assert.equal(second.items[0].id, idOf(2));
+  const second = await page(first.cursor);
+  assert.equal(second.items[0].id, high);
+  const last = await page(second.cursor);
+  assert.deepEqual(last.items, []);
+  assert.equal(last.cursor, null);
 });
 
 test('concurrent view requests use one instance', async (t) => {

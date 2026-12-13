@@ -127,8 +127,8 @@ test('cold reads reject stale records across pruning', async (t) => {
   const initial = await crashable();
   const source = await open({ files: initial.files, schema });
   const id = await source.insert({ n: 1 }, { entity: 'Note' });
-  const folder = `records/${id.slice(-2)}`;
-  const name = `${id}.json`;
+  const folder = recordFolder(id);
+  const name = recordName(id);
   const old = await initial.files.read(folder, name);
   const audit = (await source.metadata(id)).audit;
   const auditFile = (hash) => `audit/blocks/${hash.slice(0, 2)}/${hash}.json`;
@@ -206,7 +206,7 @@ test('binary collection rejects a missing audited owner', async (t) => {
   await storage.seal(end);
   await storage.checkpoints.prune({ level: 'hour', before: end });
   await storage.insert({ unrelated: true });
-  await files.remove(`records/${id.slice(-2)}`, `${id}.json`);
+  await files.remove(recordFolder(id), recordName(id));
   await assert.rejects(storage.collectBinary(namespace), { code: 'ECORRUPT' });
   assert.equal(await storage.binary.has(ref), true);
 });
@@ -225,8 +225,8 @@ test('a detached audit block with matching data is rejected', async () => {
   const chain = await openChain({ files });
   const detached = await chain.prepare(block.data);
   await chain.writeBlock(detached.block);
-  const folder = `records/${id.slice(-2)}`;
-  const filename = `${id}.json`;
+  const folder = recordFolder(id);
+  const filename = recordName(id);
   const { meta, state } = JSON.parse(await files.read(folder, filename));
   const rebound = { ...meta, audit: detached.hash };
   await files.write(

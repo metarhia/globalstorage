@@ -19,6 +19,7 @@ const { serveMedia } = require('./lib/media.js');
 const { Permissions } = require('./lib/permissions.js');
 const { registerStorage } = require('./lib/sync.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
+const { compoundId } = require('./lib/format.js');
 const { createMemoryFiles } = require('./lib/fsi-memory.js');
 const { openFiles } = require('./lib/fsi-node.js');
 const { KINDS, diff, merge, materialize } = require('./lib/crdt.js');
@@ -56,6 +57,7 @@ module.exports = {
   Permissions,
   registerStorage,
   canonical,
+  compoundId,
   digest,
   createUuid,
   createMemoryFiles,

@@ -6,6 +6,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { open, Storage, createMemoryFiles, Permissions } = require('..');
 const { useTemp } = require('./utils/temp.js');
+const { recordFolder, recordName } = require('./utils/layout.js');
 
 const mockSchema = {
   entities: {
@@ -27,7 +28,7 @@ test('Storage rejects a tampered authoritative body read', async (t) => {
   const id = await storage.insert({ ok: true });
   await storage.insert({ other: true });
   await storage.close();
-  const target = path.join(root, 'records', id.slice(-2), `${id}.json`);
+  const target = path.join(root, recordFolder(id), recordName(id));
   const envelope = JSON.parse(await fs.readFile(target, 'utf8'));
   envelope.state = {};
   await fs.writeFile(target, JSON.stringify(envelope));

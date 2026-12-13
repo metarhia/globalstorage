@@ -181,7 +181,7 @@ Use a fresh root for this pre-release storage format.
 
 ## Data and concurrency
 
-Records have UUID identities, scopes, schema versions and content revisions.
+Records have string identities, scopes, schema versions and content revisions.
 The default schema includes a general-purpose `record` collection. A mutable
 collection can declare LWW registers, maps, grow-only or PN counters,
 grow-only, observed-remove, add-wins and remove-wins sets, multi-value
@@ -233,6 +233,107 @@ demand. Queries can use compound indexes, external keys, references and
 tokenized text fields. Inspect the returned `truncated` flag when a selection
 must be complete. Encrypted collections keep record values out of persistent
 derived indexes.
+
+## Record ids
+
+A record id is any non-empty, well-formed string of at most 1,024 bytes in
+UTF-8. Ids are compared exactly: GlobalStorage never normalizes, folds the
+case of, trims or truncates them, so `"\u00e9"` and `"e\u0301"` are two
+records. A string with a lone surrogate is rejected, never repaired. Without
+`options.id`, `insert` generates a UUID, and UUIDs remain valid ids. An id is
+unique within a root, whatever its entity and scope.
+
+An invalid id makes a mutation throw `TypeError('Invalid record id')`. Reads
+(`get`, `has`, `metadata`, `heads`, `record`) return `null`, `false` or `[]`.
+References, permission rules (`ids`, `prefix`), indexes, signatures, revision
+identities, contracts and synchronization all use the id you chose.
+
+An id never reaches a path. A record is stored as `records/<xx>/<slot>.json`,
+where `slot` is the SHA-256 of a fixed domain line and the id, in 64 hex
+digits, and `xx` is its first two digits. Revisions live under
+`revisions/<xx>/<slot>/`. The record keeps its id, and every read and scan
+checks that the file holds the id its name is the slot of. A mismatch (a
+misplaced file, tampering or a hash collision) fails with `ECORRUPT` and never
+overwrites or merges records. The audit chain routes by the 256 bits of the
+slot, so ids with long common prefixes do not build deep routing paths.
+
+This is a pre-release storage format: a root created before string ids is
+refused with `ECORRUPT` "Unsupported storage metadata". There is no migration.
+
+### Compound ids
+
+`compoundId(...parts)` builds one id from several strings, for example an
+entity, a scope and an external key:
+
+```js
+const { compoundId } = require('globalstorage');
+
+const id = compoundId('message', 'hosted:chat:general', 'AbC');
+// '["message","hosted:chat:general","AbC"]'
+JSON.parse(id); // ['message', 'hosted:chat:general', 'AbC']
+```
+
+The result is the JSON array text of the parts. Component boundaries are
+kept, so `compoundId('a,b', 'c')` and `compoundId('a', 'b,c')` differ, and
+`JSON.parse` returns the parts. Empty parts are allowed. The helper throws
+`TypeError` when there are no parts or a part is not a well-formed string, and
+`RangeError` when the result is over 1,024 bytes (each `"` and `\` costs two
+bytes and each control character six).
+
+The id of `compoundId(a, b)` without its last `]`, plus a comma, is a prefix
+of every `compoundId(a, b, ...)`, so a permission `prefix` rule can grant all
+records below `a` and `b`. GlobalStorage reserves no namespace, but a compound
+id always starts with `["`: an application that mixes compound ids with bare
+ids must not use bare ids that begin with `[`, or a bare id can fall under a
+compound prefix rule.
+
+`prefix` rules match the id text that the writer chooses. They are not bound
+to an entity or a scope, so a writer can create ids under a prefix that it
+could not reach through the entity or scope rules. Do not rely on a
+prefix-only grant for confidentiality. For writes that arrive from a remote
+peer, check in `validate` that `id === compoundId(entity, scope, ...)` for the
+expected parts.
+
+### Paging
+
+Without `sort`, the order of query results is unspecified: it is the physical
+order of the record slots and has no logical meaning. Page it with an opaque
+cursor:
+
+```js
+let cursor;
+do {
+  const page = await storage.query({ entity: 'Book', limit: 100, cursor });
+  for (const item of page.items) process(item);
+  cursor = page.cursor;
+} while (cursor !== null);
+```
+
+`QueryResult.cursor` is `null` unless the page is full, and a full last page
+is followed by one empty page. Pass the cursor back unchanged and never build
+or parse it. It survives commits, restarts and later inserts and deletes: each
+record that exists for the whole walk is returned exactly once, and records
+added or removed meanwhile appear at most once. A cursor requires the default
+order. With `sort`, results come from the indexes (at most 10,000 candidates)
+and are paged with `offset`; ties are broken by the id in code-unit order. A
+default-order query stops reading once its page is full, and a full page
+never reports a `total`: the count would reveal whether any record, even one
+the caller cannot read, follows it.
+
+A query with a `permit` callback that sees the storage change during both
+of its two attempts rejects with `EBUSY` ("Storage changed during the
+query") instead of returning a partial page: retry it, with a backoff, since
+sustained writes can keep it failing. With a positive `limit`, a page whose
+cursor is `null` means the listing is finished; `limit: 0` reads nothing and
+always returns a `null` cursor. `truncated` only reports that a sorted query
+capped its candidates at 10,000: index candidates, or the records it scanned
+when the sort field is not indexed.
+
+The `cursor` option replaces the earlier `after`. A malformed cursor throws
+`TypeError('Invalid query cursor')`, a cursor together with `sort` throws
+`TypeError('Query cursor requires the default order')`, and any option the
+query does not know, including `after`, throws
+`TypeError('Unknown query option: <name>')`.
 
 ## Binaries, integrity and synchronization
 
@@ -291,8 +392,8 @@ Use a collection's audit, encryption, signing and authority options to
 establish its publication policy. The KeyStore manages named key versions.
 Audited mutations link content to a blockchain, and signed checkpoints
 summarize elapsed periods. Audited record reads check the persisted checksum
-and block hash against the latest commitment for that UUID. The audit chain
-routes lookups by UUID prefix. Pruning keeps the authenticated routing
+and block hash against the latest commitment for that record id. The audit
+chain routes lookups by the bits of the record's hash slot (see Record ids). Pruning keeps the authenticated routing
 headers so reads can still detect missing or stale records.
 Trusted JavaScript contracts use registered local
 implementations and a bounded reader with commit-time read-set validation.
@@ -358,7 +459,6 @@ from `Permissions` after authenticating the connection. Clients use
 grant and record formats. Local-only records remain on their installation.
 A private versioned record keeps its private history. To publish its current
 value, read it with `get` and `insert` that value under the public entity and
-scope. The new record has its own UUID and an independent initial revision.
 Each acknowledged import saves the remote journal position with the local
 outbound cursor. An authenticated restore that moves backward reconciles the
 eligible inventory in both directions. A changed identity or conflicting

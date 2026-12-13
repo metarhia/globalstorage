@@ -6,6 +6,7 @@ const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { revisionId } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
+const { nodeFolder } = require('./utils/layout.js');
 
 const rules = [{ read: true, write: true, delete: true, sync: true }];
 const schema = { entities: { Document: { strategy: 'versioned' } } };
@@ -105,8 +106,7 @@ test('exports omit orphans and imports reject unrelated cuts', async (t) => {
     data: { present: true, value: { count: 999 } },
   };
   const detached = await revisionId(meta, node);
-  const dir = `revisions/${id.slice(-2)}/${id}`;
-  await raw.write(dir, `${detached}.json`, JSON.stringify(node));
+  const dir = nodeFolder(id);
   const [head] = meta.heads;
   assert.equal(await a.readRecord(id, { revision: detached }), null);
   await assert.rejects(a.update(id, { count: 0 }, { parents: [detached] }), {
@@ -163,7 +163,7 @@ test('a cut keyframe does not make an orphan parent readable', async (t) => {
   t.after(() => storage.close());
   const id = await storage.insert({ count: 1 }, { entity: 'Document' });
   const [parent] = await storage.heads(id);
-  const folder = `revisions/${id.slice(-2)}/${id}`;
+  const folder = nodeFolder(id);
   const filename = `${parent}.json`;
   const stale = await raw.read(folder, filename);
   await storage.set(id, { tag: 'different' });
@@ -227,7 +227,7 @@ test('missing revision dependencies prevent publication', async (t) => {
   const id = await a.insert({ count: 1 }, { entity: 'Document' });
   const first = (await a.heads(id))[0];
   await a.update(id, { count: 2 });
-  await raw.remove(`revisions/${id.slice(-2)}/${id}`, `${first}.json`);
+  await raw.remove(nodeFolder(id), `${first}.json`);
   const access = Permissions.local(rules);
   const {
     records: [record],
@@ -312,7 +312,7 @@ test('compaction invalidates a continuation at the same heads', async (t) => {
     await storage.update(id, { count });
   }
   const [parent] = await storage.heads(id);
-  const folder = `revisions/${id.slice(-2)}/${id}`;
+  const folder = nodeFolder(id);
   const file = `${parent}.json`;
   const stale = await raw.read(folder, file);
   await storage.set(id, { current: true });

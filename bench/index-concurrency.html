@@ -188,7 +188,7 @@
         expect(
           rows.length > 0 &&
             rows.every(
-              (row) => Object.keys(row).sort().join() === 'id,index,key',
+              (row) => Object.keys(row).sort().join() === 'id,index,key,slot',
             ),
           'unexpected index data',
         );

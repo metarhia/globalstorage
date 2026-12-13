@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createMemoryFiles, openChain, generateKeys } = require('..');
+const { compoundId } = require('..');
 const { hashBlock } = require('../lib/chain.js');
 
 test('serialized record and standalone chain recovery', async () => {
@@ -123,4 +124,56 @@ test('record routes survive pruning and reject a forged root', async () => {
   await files.write(folder, name, JSON.stringify(marker));
   const tampered = await openChain({ files });
   await assert.rejects(tampered.latestRecord(id('9')), { code: 'EINVALID' });
+});
+
+test('record routes follow slots of prefixed string ids', async () => {
+  const files = createMemoryFiles();
+  const chain = await openChain({ files });
+  const checksum = 'b'.repeat(64);
+  const ids = [
+    ...Array.from({ length: 24 }, (_, i) =>
+      compoundId('message', 'hosted:chat:general', `id-${i}`),
+    ),
+    'plain id',
+    'ünïcode \u{1F600}',
+    'é',
+    'é',
+    'a'.repeat(1024),
+    crypto.randomUUID(),
+  ];
+  const hashes = new Map();
+  for (const id of ids) {
+    const data = { type: 'record', operation: 'insert', id, checksum };
+    hashes.set(id, await chain.publishRecord(data, ({ hash }) => hash));
+  }
+  assert.equal(await chain.recordCount(), ids.length);
+  const reopened = await openChain({ files });
+  for (const id of ids) {
+    assert.deepEqual(await reopened.latestRecord(id), {
+      hash: hashes.get(id),
+      checksum,
+    });
+  }
+  assert.equal(await reopened.latestRecord('missing id'), null);
+  assert.equal(await reopened.latestRecord(''), null);
+  assert.equal(await reopened.latestRecord('a'.repeat(1025)), null);
+  assert.equal(await reopened.latestRecord('\uD83D'), null);
+  assert.equal((await reopened.validate()).valid, true);
+  const update = { type: 'record', operation: 'update', id: ids[0], checksum };
+  const next = await chain.publishRecord(update, ({ hash }) => hash);
+  assert.equal(await chain.recordCount(), ids.length);
+  assert.deepEqual(await chain.latestRecord(ids[0]), { hash: next, checksum });
+});
+
+test('audit data refuses a malformed record id', async () => {
+  const chain = await openChain({ files: createMemoryFiles() });
+  const checksum = 'c'.repeat(64);
+  for (const id of ['', 'a'.repeat(1025), '\uDE00', 7, null, undefined]) {
+    const data = { type: 'record', operation: 'insert', id, checksum };
+    await assert.rejects(
+      chain.publishRecord(data, () => {}),
+      { name: 'TypeError' },
+    );
+  }
+  assert.equal(await chain.recordCount(), 0);
 });

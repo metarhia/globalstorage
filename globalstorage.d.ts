@@ -322,6 +322,11 @@ export interface RecordMeta extends Omit<Snapshot, 'data'> {
   };
 }
 export interface MutationOptions {
+  /**
+   * Record id for an insert: any well-formed string of 1 to 1,024 UTF-8
+   * bytes, compared exactly. A UUID is generated when absent. Invalid ids
+   * throw `TypeError('Invalid record id')`.
+   */
   id?: string;
   entity?: string;
   scope?: string;
@@ -343,6 +348,7 @@ export interface StorageEvent {
 }
 export interface Mutation {
   op: 'insert' | 'set' | 'update' | 'delete' | 'increment' | 'swap';
+  /** A record id: a well-formed string of 1 to 1,024 UTF-8 bytes. */
   id?: string;
   data?: unknown;
   options?: MutationOptions;
@@ -367,6 +373,11 @@ export class Storage {
     name: string,
   ): Collection<T>;
   entity(name: string): Entity;
+  /**
+   * Record ids are well-formed strings of 1 to 1,024 UTF-8 bytes, compared
+   * exactly. Reads of an invalid id return `null`, `false` or `[]`;
+   * mutations throw `TypeError('Invalid record id')`.
+   */
   readRecord<T extends RecordFields = RecordFields>(
     id: string,
     options?: { revision?: string },
@@ -429,6 +440,10 @@ export class Storage {
   record<T extends RecordFields = RecordFields>(
     id: string,
   ): Promise<RecordView<T> | null>;
+  /**
+   * Without `sort` the order is unspecified: page with `cursor`. An unknown
+   * query option throws `TypeError('Unknown query option: <name>')`.
+   */
   query<T extends RecordFields = RecordFields>(
     query: Query,
     options?: {
@@ -800,6 +815,14 @@ export function isDelta(value: unknown): value is CrdtState;
 export function assign(fields: RecordFields, stamp: CrdtStamp): CrdtState;
 export function latestTime(state: CrdtState): number;
 export function createUuid(): string;
+/**
+ * Builds a record id from strings: the JSON array text of the parts, so
+ * component boundaries are kept and `JSON.parse(compoundId(...parts))`
+ * returns the parts. Throws `TypeError` for no parts or a part that is not a
+ * well-formed string, and `RangeError` when the result exceeds 1,024 UTF-8
+ * bytes.
+ */
+export function compoundId(...parts: string[]): string;
 export function canonical(value: unknown): string;
 export function digest(domain: string, value: unknown): Promise<string>;
 export interface Hash {

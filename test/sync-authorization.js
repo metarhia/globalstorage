@@ -5,8 +5,9 @@ const assert = require('node:assert/strict');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { Emitter } = require('metautil');
 const { open, createMemoryFiles, Permissions } = require('..');
+const { recordSlot } = require('../lib/records.js');
 
-const rules = [{ read: true, write: true, delete: true, sync: true }];
+const rules = [{ read: true, write: true, delete: true }];
 const staticGrant = Permissions.local(rules);
 
 test('active grants share one Metacom client close observer', async () => {
@@ -197,15 +198,16 @@ test('import validation fences stale writes', async (t) => {
 
 test('inventory positions keep denied UUIDs private', async (t) => {
   const { storage } = await database(t);
-  const ids = [1, 2, 3].map((i) => `00000000-0000-4000-8000-00000000000${i}`);
+  // The inventory runs in slot order, so the middle record is the hidden one
+  const ids = [1, 2, 3]
+    .map((i) => `00000000-0000-4000-8000-00000000000${i}`)
+    .sort((a, b) => (recordSlot(a) < recordSlot(b) ? -1 : 1));
   const text = 'a'.repeat(270000);
   for (const [i, id] of ids.entries()) {
     const scope = i === 1 ? 'hidden' : 'visible';
     await storage.insert({ text }, { id, entity: 'Note', scope });
   }
-  const grant = Permissions.local([
-    { scope: 'visible', read: true, sync: true },
-  ]);
+  const grant = Permissions.local([{ scope: 'visible', read: true }]);
   const options = { access: grant, snapshots: true };
   const page = await storage.sync.exportPage(null, options);
   assert.deepEqual(
