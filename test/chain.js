@@ -48,8 +48,14 @@ test('signed chain checks contents, identity and membership', async () => {
   const signer = Object.assign({ keyId: 'audit' }, await generateKeys('sign'));
   const chain = await openChain({ files, signer });
   const bound = await chain.prepare({ name: 'approved' });
-  const { signer: ignored, signature, ...unsigned } = bound.block;
+  const {
+    signer: ignored,
+    signerVersion,
+    signature,
+    ...unsigned
+  } = bound.block;
   assert.equal(ignored, signer.keyId);
+  assert.equal(signerVersion, 1);
   assert.ok(signature);
   await assert.rejects(chain.writeBlock(unsigned), /Missing block signature/);
   await assert.rejects(

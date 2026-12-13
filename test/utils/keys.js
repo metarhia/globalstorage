@@ -25,6 +25,7 @@ const linkOf = (record, from, to) => {
 // endorsement of the version it displaces, as it cannot sign one
 const plantVersion = async (files, id, planted, fields = {}) => {
   const record = await readKeyRecord(files, id);
+  const { version, created, sealed, publicKey, privateKey } = record;
   const { endorsement, proof } = record;
   const material = { publicKey, privateKey, secret: null };
   const displaced = { version, created, ...material, sealed };

@@ -1,27 +1,40 @@
 import type { FileSystem } from '../globalstorage';
-import type { Checkpoints, Period } from './checkpoints';
+import type { Checkpoint, Checkpoints, Period } from './checkpoints';
 import type { KeyStore } from './keys';
 
+// A raw private key signs outside password protection; its blocks and
+// checkpoints name `version`, 1 by default
 export interface Signer {
   keyId: string;
+  version?: number;
   publicKey: CryptoKey;
   privateKey: CryptoKey;
 }
 // Loaded from the key store for each signature; fails with ELOCKED while
+// the store is locked. The version is resolved once: the current one
+// unless given
 export interface KeySigner {
   keyId: string;
   version?: number;
   publicKey?: CryptoKey;
   privateKey?: undefined;
 }
+// The public key of exactly this version of the key, or null. A chain asks
+// it only for its root version: the genesis signer. A checkpoint lookup
+// also receives the checkpoint it verifies.
 export type ResolvePublicKey = (
   id: string,
+  version: number,
+  checkpoint?: Checkpoint,
 ) => CryptoKey | null | Promise<CryptoKey | null>;
 export interface ChainOptions {
   files: FileSystem;
   chain?: string;
   folder?: string;
   signer?: Signer | KeySigner | null;
+  // The raw key the chain trusts until now: it endorses the announcement
+  // of a raw `signer` with another key id or version
+  previousSigner?: Signer | null;
   keys?: ResolvePublicKey;
   keyStore?: KeyStore;
   now?: () => number;
@@ -41,7 +54,11 @@ export interface BlockHeader {
   sequence: number;
   previous: string | null;
   timestamp: number;
+  // The newest anchor before this block: the genesis or a rotation. Its
+  // announced key signs this block. Null only for the genesis.
+  rotation: string | null;
   signer?: string;
+  signerVersion?: number;
   signature?: string;
 }
 export type RecordBlockHeader = BlockHeader & {
@@ -85,8 +102,42 @@ export interface ValidationOptions {
   last?: number;
   checkpoints?: Checkpoints;
 }
+// A chain walks its tail back to the genesis before it appends. Once
+// checkpoints pruned it, it appends only after `Checkpoints#requireTail`
+// (or `verifyTail` with the latest sealed range) verified its tail.
 export function openChain(options: ChainOptions): Promise<Blockchain>;
 export function hashBlock(block: Block): Promise<string>;
+// The genesis and rotation blocks: kept from pruning
+export function isAnchorBlock(block: Block | BlockHeader): boolean;
+// A rotation block's data. A series root has no `from`, `trust` or
+// `endorsement`. Both signatures cover `gs:key-rotation:1` over
+// `{ chain, previous, series, from, to, trust, until }`.
+export interface KeyRotation {
+  type: 'rotation';
+  series: string;
+  from: { key: string; version: number } | null;
+  to: { key: string; version: number; publicKey: string };
+  trust: string | null;
+  endorsement: string | null;
+  proof: string;
+  // For a checkpoint series rotation: the end of the last period the
+  // retired version sealed; it signs no period that ends later
+  until: number | null;
+}
+export interface Announcement {
+  hash: string;
+  sequence: number;
+  key: string;
+  version: number;
+  publicKey: CryptoKey;
+  until: number | null;
+}
+export interface AnnounceOptions {
+  previousSigner?: Signer | null;
+  keyStore?: KeyStore | null;
+  // Asked inside the chain lock when the announcement retires a version
+  until?: number | null | (() => Promise<number | null>);
+}
 export function chainExists(
   files: FileSystem,
   folder?: string,
@@ -127,10 +178,21 @@ export class Blockchain {
   recordRoot(): Promise<string | null>;
   recordCount(): Promise<number>;
   verifyTail(
-    sealed: (ChainHead & { recordRoot: string | null }) | null,
+    sealed:
+      (ChainHead & { recordRoot: string | null; rotation: string }) | null,
   ): Promise<void>;
+  announcements(series: string): Promise<Announcement[]>;
+  announce(
+    series: string,
+    signer: Signer | KeySigner,
+    options?: AnnounceOptions,
+  ): Promise<Announcement>;
   readBlock(hash: string): Promise<Block | PrunedBlock>;
   writeBlock(block: Block): Promise<string>;
+  /**
+   * @internal Used by `Checkpoints#prune` only. A chain pruned by any other
+   * caller has no checkpoints to cover its markers: it can no longer append.
+   */
   markPruned(
     hash: string,
     marker: { period: Period; checkpoint: string } | null,

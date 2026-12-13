@@ -372,6 +372,145 @@ test('record proofs of every endorsed version verify locked', async (t) => {
   assert.deepEqual(await locked.get(second), { owner: 'b' });
 });
 
+// Blocks and checkpoints name their key version: a reopened store checks
+// the blocks and checkpoints of the older version with that version
+test('a rotated audit signer reopens with its earlier audit', async (t) => {
+  const hour = 60 * 60 * 1000;
+  const entities = { Log: { fields: { text: 'string' }, audit: true } };
+  const configs = [
+    { keyId: 'chain', signer: { keyId: 'chain' } },
+    { keyId: 'audit-checkpoint', signer: undefined },
+  ];
+  for (const { keyId, signer } of configs) {
+    const root = await useTemp(t);
+    const unlockKey = await createUnlockKey();
+    const schema = { entities };
+    const options = { path: root, schema, signer, unlockKey };
+    const storage = await open(options);
+    await storage.keys.loadOrCreate(keyId, 'sign');
+    const first = await storage.insert({ text: 'a' }, { entity: 'Log' });
+    const time = Date.now();
+    assert.ok((await storage.seal(time + 2 * hour)).length > 0);
+    await storage.keys.rotate(keyId);
+    await storage.insert({ text: 'b' }, { entity: 'Log' });
+    assert.equal((await storage.validate()).valid, true);
+    await storage.close();
+    const reopened = await open(options);
+    assert.equal((await reopened.validate()).valid, true);
+    assert.deepEqual(await reopened.get(first), { text: 'a' });
+    await reopened.insert({ text: 'c' }, { entity: 'Log' });
+    assert.ok((await reopened.seal(time + 4 * hour)).length > 0);
+    const latest = await reopened.checkpoints.latest();
+    assert.equal(latest.signerVersion, 2);
+    const head = await reopened.chain.head();
+    const block = await reopened.chain.readBlock(head.hash);
+    assert.equal(block.signerVersion, signer ? 2 : undefined);
+    assert.equal((await reopened.validate()).valid, true);
+    await reopened.close();
+  }
+});
+
+// Every block is checked with the key and version it names, also those of
+// a signer the storage no longer uses
+test('a storage hands its audit over to a new signer key', async (t) => {
+  const root = await useTemp(t);
+  const unlockKey = await createUnlockKey();
+  const entities = { Log: { fields: { text: 'string' }, audit: true } };
+  const options = { path: root, schema: { entities }, unlockKey };
+  const storage = await open({ ...options, signer: { keyId: 'old' } });
+  await storage.keys.loadOrCreate('old', 'sign');
+  await storage.keys.loadOrCreate('new', 'sign');
+  await storage.keys.rotate('old');
+  await storage.insert({ text: 'a' }, { entity: 'Log' });
+  await storage.close();
+  const reopened = await open({ ...options, signer: { keyId: 'new' } });
+  await reopened.insert({ text: 'b' }, { entity: 'Log' });
+  const head = await reopened.chain.head();
+  const block = await reopened.chain.readBlock(head.hash);
+  const handover = await reopened.chain.readBlock(block.previous);
+  const previous = await reopened.chain.readBlock(handover.previous);
+  assert.deepEqual([block.signer, block.signerVersion], ['new', 1]);
+  assert.deepEqual([handover.signer, handover.signerVersion], ['old', 2]);
+  assert.deepEqual(handover.data.from, { key: 'old', version: 2 });
+  assert.deepEqual(
+    [handover.data.to.key, handover.data.to.version],
+    ['new', 1],
+  );
+  assert.deepEqual([previous.signer, previous.signerVersion], ['old', 2]);
+  assert.equal((await reopened.validate()).valid, true);
+  await reopened.close();
+});
+
+test('a storage without its retired audit key needs a new root', async (t) => {
+  const root = await useTemp(t);
+  const unlockKey = await createUnlockKey();
+  const entities = { Log: { fields: { text: 'string' }, audit: true } };
+  const options = { path: root, schema: { entities }, unlockKey };
+  const storage = await open({ ...options, signer: { keyId: 'old' } });
+  await storage.keys.loadOrCreate('old', 'sign');
+  await storage.insert({ text: 'a' }, { entity: 'Log' });
+  await storage.close();
+  // A raw key is handed over only with the key it retires
+  const rawKeys = await generateKeys('sign');
+  const raw = { keyId: 'raw', ...rawKeys };
+  const handed = await open({ ...options, signer: raw });
+  const head = await handed.chain.head();
+  const untrusted = { code: 'EUNTRUSTED', message: /new audit root/ };
+  await assert.rejects(
+    handed.insert({ text: 'b' }, { entity: 'Log' }),
+    untrusted,
+  );
+  assert.deepEqual(await handed.chain.head(), head);
+  assert.equal((await handed.validate()).valid, true);
+  await handed.close();
+  // Without the root key the earlier audit cannot be verified at all
+  const owner = await open({ ...options, signer: raw });
+  await owner.keys.remove('old');
+  await owner.close();
+  const removed = { code: 'EINVALID', message: /Signer key unavailable/ };
+  await assert.rejects(open({ ...options, signer: raw }), removed);
+});
+
+test('a raw audit key is rotated only by a new audit root', async (t) => {
+  const root = await useTemp(t);
+  const entities = { Log: { fields: { text: 'string' }, audit: true } };
+  const options = { path: root, schema: { entities } };
+  const firstKeys = await generateKeys('sign');
+  const first = { keyId: 'raw', ...firstKeys };
+  const storage = await open({ ...options, signer: first });
+  await storage.insert({ text: 'a' }, { entity: 'Log' });
+  await storage.close();
+  // `open` takes no previous signer: the root version cannot be verified
+  const next = await generateKeys('sign');
+  const signers = [
+    { keyId: 'raw', version: 2, ...next },
+    { keyId: 'other', ...next },
+  ];
+  const message = /Signer key unavailable: raw v1; .* new audit root/;
+  for (const signer of signers) {
+    await assert.rejects(open({ ...options, signer }), {
+      code: 'EINVALID',
+      message,
+    });
+  }
+  const reopened = await open({ ...options, signer: first });
+  assert.equal((await reopened.validate()).valid, true);
+  await reopened.close();
+});
+
+test('a root of an earlier record format is refused', async () => {
+  for (const format of [2, 3]) {
+    const files = createMemoryFiles();
+    const replica = crypto.randomUUID();
+    const meta = JSON.stringify({ format, replica, created: 1 });
+    await files.write('state', 'meta.json', meta);
+    const refused = {
+      code: 'ECORRUPT',
+      message: 'Unsupported storage metadata',
+    };
+    await assert.rejects(open({ files }), refused);
+  }
+});
 
 test('a locked store opens its signed chain and checkpoints', async (t) => {
   const root = await useTemp(t);

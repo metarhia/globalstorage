@@ -475,6 +475,38 @@ its keys. Plaintext and keys that the application copied out stay readable:
 a lock cannot revoke them.
 
 A `signer` or `checkpointSigner` may be `{ keyId }` without a private key: it
+names a `sign` key of the storage key store and loads it for each signature. Its
+version is resolved once per storage. Such a storage opens before the key
+exists, and its audited writes fail with `EKEY` until the key is created. The
+default checkpoint signer is the key `audit-checkpoint`, created at the first
+seal. A new chain of a key store signer starts with the first audited write. A
+signer that holds its own private key names version 1 unless it passes
+`version`: a raw copy of a key store key at version 2 or later must pass that
+version, or what it signs does not verify. Audit blocks and checkpoints name
+their signer and, under the signature, its key version (`signerVersion`). Only
+the root version is read from the key store: the genesis signer of the chain and
+the first key of the checkpoint series. Every later version is announced in the
+chain by a rotation block, endorsed by the version it retires and signed by the
+new one, and blocks and checkpoints verify only with the announced key: a
+version added to the key store files signs nothing. After `keys.rotate` the
+older version keeps signing until the storage is reopened, and the next audited
+write or seal after that announces the new version first. A `signer` or
+`checkpointSigner` with another key id is announced the same way, endorsed by
+the retired key from the key store. A storage whose retired key is gone, or that
+switches to a raw key, fails with `EUNTRUSTED` and has to start a new audit
+root. A raw signer is not rotated in a storage: `open` takes no previous signer,
+so a raw signer at another version, or another raw key, fails at `open` with
+`EINVALID` (`Signer key unavailable`) when the root of the chain is a raw key. A
+new audit root is a new storage: open one with the new signer, copy or sync the
+records into it, and keep the old one, opened with its retired key, to verify
+the earlier audit. `openChain` and `Checkpoints` take a `previousSigner` that
+endorses a raw rotation. The genesis and rotation blocks are never pruned. A
+chain opened on its own with `openChain` after checkpoints pruned it appends
+only once `Checkpoints#requireTail` has verified its tail, as a storage does
+when it opens. A missing, invalid or unannounced version is refused, never
+replaced by the current one. A remote verifier keeps the `checkpointKey` it
+pinned: it does not follow a rotation, and the application distributes the new
+key. Record proofs name their version and verify across rotation, and accept
 only authority keys of the `sign` purpose. Without `resolveSigner` they verify
 with that version from the key store, so only a version the store endorses
 signs a record: a version it refuses, or does not hold, is `EACCESS`. An

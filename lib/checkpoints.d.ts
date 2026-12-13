@@ -19,7 +19,8 @@ export interface Period {
 export interface Checkpoint extends Period {
   protocol: 1;
   chain: string;
-  sealed: (ChainHead & { recordRoot: string | null }) | null;
+  // The last sealed block, its record root and the anchor after it
+  sealed: (ChainHead & { recordRoot: string | null; rotation: string }) | null;
   first: number | null;
   last: number | null;
   count: number;
@@ -28,6 +29,9 @@ export interface Checkpoint extends Period {
   prior?: { hash: string; level: PeriodLevel; start: number };
   children?: string[];
   signer: string;
+  signerVersion: number;
+  // The chain block that announced this key version for the series
+  signerTrust: string;
   signature: string;
 }
 export type LeafKind = 'block' | 'commitment' | 'checkpoint';
@@ -41,9 +45,16 @@ export interface CheckpointProof {
   leaf: { kind: LeafKind; hash: string };
   steps: ProofStep[];
 }
+// A fixed key is pinned: it verifies whatever version a checkpoint names.
+// A lookup is asked for the exact signer version. Without either, a
+// `Checkpoints` instance verifies each checkpoint with the key its chain
+// announced for it, under a series root the signer or key store trusts.
 export type CheckpointKey = CryptoKey | ResolvePublicKey;
 export interface CheckpointOptions {
   signer?: Signer | KeySigner;
+  // The raw key the series trusts until now: it endorses the announcement
+  // of a raw `signer` with another key id or version
+  previousSigner?: Signer | null;
   keyStore?: KeyStore;
   publicKey?: CheckpointKey;
   keys?: CheckpointKey;
