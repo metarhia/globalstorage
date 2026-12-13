@@ -188,6 +188,21 @@ grow-only, observed-remove, add-wins and remove-wins sets, multi-value
 registers and RGA sequences. Immutable records accept identical retries.
 `setAdd`, `setRemove` and `rgaInsert` build deltas for `merge` or local
 `joinDelta`. `rgaInsert` inserts at an index, even among equal values.
+A mutable record keeps its creations apart. A deletion and a concurrent
+creation go to the later stamp, whole. An edit belongs to the creations its
+writer saw and is retired with them, so an edit concurrent with a deletion
+never shows in a later re-creation. Concurrent creations with no deletion
+between them still join field by field: registers by stamp, counters and sets
+merged. Deleting and re-creating a field follows the same rule per field. A
+field deletion lives in the creation it was made in: when a record deletion
+retires that creation, the field's value in a concurrent creation that
+survives shows again. An RGA insertion anchored to an item of a retired
+creation is hidden with that item. A record keeps at most its 256 latest
+concurrent creations: a join that would hold more retires the older ones, as
+a deletion stamped at the newest one retired would. Maps in a state nest at
+most 40 JSON levels, field generations and leaf values included; a received
+state that is too deep is refused with `EPROTOCOL`, and a local write of one
+fails with a `TypeError` before anything is stored.
 Versioned collections retain independently addressed snapshots and deltas.
 `heads()`, `describeHistory()`, `merge()` and `compact()` expose the history.
 Competing heads raise `ECONFLICT` on record reads and saves. Pending edits on

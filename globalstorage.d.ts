@@ -667,6 +667,8 @@ export interface Access {
   readonly needsData: boolean;
   readonly cipher: CryptoKey | null;
   permit(right: Right, resource: RecordResource, data?: unknown): boolean;
+  /** Whether some rule could grant the right on the record, for any data */
+  mayPermit(right: Right, resource: RecordResource): boolean;
   assert(right: Right, resource: RecordResource, data?: unknown): void;
   canRead(meta: RecordResource, data?: unknown): Promise<boolean>;
   validate(
