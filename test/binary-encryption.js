@@ -93,6 +93,7 @@ test('encrypted OPFS truncation preserves holes and ranges', async (t) => {
   const opfs = installMockOpfs();
   t.after(() => opfs.uninstall());
   const files = await browser.openFiles('encrypted-parts');
+  t.after(() => files.close());
   const { binary } = binaryCipherFiles(files, {
     keys: new KeyStore(files),
     encryption: (name) => (name.startsWith('protected-') ? 'media' : null),

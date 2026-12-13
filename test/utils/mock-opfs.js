@@ -1,6 +1,7 @@
 'use strict';
 
-const { createLocks } = require('../../lib/fsi-memory.js');
+const { MockLockManager, MockIndexedDB } = require('./mock-browser.js');
+const { createChannelClass } = require('./mock-browser.js');
 
 const encoder = new TextEncoder();
 
@@ -146,54 +147,86 @@ class MockDirectoryHandle {
   }
 }
 
-const installMockOpfs = ({ sync = false } = {}) => {
-  const rootMap = new Map();
-  const locks = createLocks();
-  const File = sync ? MockSyncFileHandle : MockFileHandle;
-  const prevNavigator = Object.getOwnPropertyDescriptor(
-    globalThis,
-    'navigator',
-  );
-  const prevFile = Object.getOwnPropertyDescriptor(
-    globalThis,
-    'FileSystemFileHandle',
-  );
-  if (sync) globalThis.FileSystemFileHandle = MockSyncFileHandle;
-
-  Object.defineProperty(globalThis, 'navigator', {
+const defineGlobal = (name, value) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis, name, {
     configurable: true,
     writable: true,
     enumerable: true,
-    value: {
-      storage: {
-        getDirectory: async () => new MockDirectoryHandle(rootMap, '', File),
-      },
-      locks: {
-        request(key, { mode, ifAvailable, signal }, run) {
-          if (!ifAvailable) {
-            const acquire = () => run({ name: key });
-            return locks.lock(key, mode, acquire, { signal });
-          }
-          return locks.tryLock(key, (held) => run(held ? { name: key } : null));
-        },
-      },
-    },
+    value,
   });
-
-  const uninstall = () => {
-    if (prevFile) {
-      Object.defineProperty(globalThis, 'FileSystemFileHandle', prevFile);
-    } else {
-      delete globalThis.FileSystemFileHandle;
-    }
-    if (prevNavigator) {
-      Object.defineProperty(globalThis, 'navigator', prevNavigator);
-    } else {
-      delete globalThis.navigator;
-    }
+  return () => {
+    if (previous) Object.defineProperty(globalThis, name, previous);
+    else delete globalThis[name];
   };
-
-  return { uninstall };
 };
 
-module.exports = { installMockOpfs };
+// One origin: shared OPFS, lock manager and IndexedDB. Each context gets its
+// own lock client, message target and platform, as the library reads them
+const createBrowser = () => {
+  const rootMap = new Map();
+  const locks = new MockLockManager();
+  const indexedDB = new MockIndexedDB();
+  const storageOf = (File) => ({
+    getDirectory: async () => new MockDirectoryHandle(rootMap, '', File),
+    estimate: async () => ({ usage: 0, quota: 1024 * 1024 * 1024 }),
+  });
+  let clients = 0;
+  const context = (kind) => {
+    clients++;
+    const clientId = `client-${clients}`;
+    const target = new EventTarget();
+    const isWorker = kind === '';
+    const platform = {
+      kind,
+      locks: locks.client(clientId),
+      storage: storageOf(isWorker ? MockSyncFileHandle : MockFileHandle),
+      indexedDB,
+      serviceWorker: null,
+      listen: target.addEventListener.bind(target),
+      unlisten: target.removeEventListener.bind(target),
+      document: null,
+      isWritable: true,
+      isSync: isWorker,
+    };
+    const post = (data, ports = []) => {
+      const event = new MessageEvent('message', { data, ports });
+      const waits = [];
+      if (kind === 'service-worker') event.waitUntil = (job) => waits.push(job);
+      target.dispatchEvent(event);
+      return Promise.allSettled(waits);
+    };
+    const kill = () => locks.kill(clientId);
+    return { clientId, platform, target, post, kill };
+  };
+  return { locks, indexedDB, context, storageOf };
+};
+
+const installMockOpfs = ({ sync = false } = {}) => {
+  const browser = createBrowser();
+  const File = sync ? MockSyncFileHandle : MockFileHandle;
+  const page = browser.context('tab');
+  const navigator = {
+    storage: browser.storageOf(File),
+    locks: page.platform.locks,
+  };
+  const restores = [
+    defineGlobal('navigator', navigator),
+    defineGlobal('indexedDB', browser.indexedDB),
+    defineGlobal('BroadcastChannel', createChannelClass()),
+    defineGlobal('Window', class Window {}),
+    defineGlobal('FileSystemFileHandle', File),
+  ];
+  const uninstall = () => {
+    for (let i = restores.length - 1; i >= 0; i--) restores[i]();
+  };
+  return { uninstall, browser, page };
+};
+
+module.exports = {
+  MockFileHandle,
+  MockSyncFileHandle,
+  MockDirectoryHandle,
+  createBrowser,
+  installMockOpfs,
+};

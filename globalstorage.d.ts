@@ -58,17 +58,52 @@ export type * from './lib/crypto';
 
 type Awaitable<T> = T | Promise<T>;
 export type StorageOwnerTarget = 'service-worker' | 'tab';
+/** The incarnation that owns a browser root, as `files.owner`. */
+export interface StorageOwnership {
+  readonly id: string;
+  readonly generation: number;
+  readonly target: StorageOwnerTarget;
+  /** Aborts with `ESTALE` on replacement and `ECLOSED` on close. */
+  readonly signal: AbortSignal;
+  /** Throws `ESTALE` or `ECLOSED` once this incarnation ends. */
+  check(): void;
+  /**
+   * Refuses delegated I/O in a folder and below it until `restore`, waits
+   * for started operations and tells executors to drop their state for it.
+   */
+  invalidate(tag: string): Promise<void>;
+  restore(tag: string): void;
+  /**
+   * Reads the lease: false once it names another owner or a newer
+   * generation, which also ends this incarnation with `ESTALE`.
+   */
+  isCurrent(): Promise<boolean>;
+}
+export interface StorageOwnerContext {
+  files: FileSystem;
+  signal: AbortSignal;
+  generation: number;
+}
 export function installStorageOwner<T extends { close(): Awaitable<void> }>(
   name: string,
-  openOwner: () => Awaitable<T>,
+  openOwner: (context: StorageOwnerContext) => Awaitable<T>,
   dispatch: (
     owner: T,
     command: string,
     input: unknown,
     context: { signal: AbortSignal; transfer: Transferable[] },
   ) => Awaitable<unknown>,
-  options?: { target?: StorageOwnerTarget },
-): { close(): Promise<void> };
+  options?: {
+    target?: StorageOwnerTarget;
+    /** A tab owner starts its own I/O workers; each runs `serveStorageIo`. */
+    executors?: { worker: () => Worker; count?: number };
+  },
+): {
+  ready(): Promise<void>;
+  /** Aborts when this ownership incarnation ends. */
+  readonly signal: AbortSignal;
+  close(): Promise<void>;
+};
 export function connectStorageOwner(
   name: string,
   options?: { target?: StorageOwnerTarget; signal?: AbortSignal },
@@ -84,6 +119,14 @@ export function connectStorageOwner(
   ): Promise<unknown>;
   close(): Promise<void>;
 }>;
+/** Gives a page-created Dedicated Worker to the service worker owner. */
+export function attachStorageIo(
+  name: string,
+  worker: { postMessage(message: unknown, transfer: Transferable[]): void },
+  options?: { signal?: AbortSignal },
+): { detach(): void };
+/** Serves delegated binary part writes inside a Dedicated Worker. */
+export function serveStorageIo(): { close(): Promise<void> };
 export type JSONSafe =
   null | boolean | number | string | JSONSafe[] | { [key: string]: JSONSafe };
 export type FileMeasure =
@@ -165,6 +208,17 @@ export interface FileSystem {
     options?: { signal?: AbortSignal },
   ): Promise<T>;
   tryLock<T>(key: string, fn: (held: boolean) => Awaitable<T>): Promise<T>;
+  /**
+   * Runs a protected boundary: in the browser it holds the root lock shared,
+   * checks the owner generation and ends after every native operation
+   * started in it settled. Custom file systems implement it as `task()`.
+   */
+  protect<T>(
+    task: () => Awaitable<T>,
+    options?: { signal?: AbortSignal },
+  ): Promise<T>;
+  /** Present on browser roots. */
+  readonly owner?: StorageOwnership;
   binary: {
     read(
       folder: string,
@@ -198,7 +252,12 @@ export interface FileSystem {
 export function createMemoryFiles(): FileSystem;
 export function openFiles(
   path: string,
-  options?: StorageOptions,
+  options?: StorageOptions & {
+    /** Browser only: the owner kind of this context. */
+    target?: StorageOwnerTarget;
+    /** Browser only: stops waiting for ownership. */
+    signal?: AbortSignal;
+  },
 ): Promise<FileSystem>;
 export interface StorageOptions {
   /** A directory in Node.js, an OPFS root name in the browser. */
@@ -226,6 +285,10 @@ export interface StorageOptions {
   journalEntries?: number;
   journalAgeMs?: number;
   journalBytes?: number;
+  /**
+   * A function of its arguments: it may run more than once for one write,
+   * and reads of other records inside it are not fenced.
+   */
   validate?: (
     entity: string,
     data: RecordFields,
@@ -413,6 +476,10 @@ export class Storage {
   seal(now?: number): ReturnType<Checkpoints['seal']>;
   validate(options?: ValidationOptions): Promise<boolean | ChainValidation>;
   usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
+  /**
+   * Also runs when `files.owner` ends: operations then reject with `ESTALE`
+   * after replacement and `ECLOSED` after close.
+   */
   close(): Promise<void>;
 }
 

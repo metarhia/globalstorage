@@ -4,15 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const {
-  open,
-  Storage,
-  Synchronization,
-  createMemoryFiles,
-  Permissions,
-  installStorageOwner,
-  connectStorageOwner,
-} = require('..');
+const { open, Storage, createMemoryFiles, Permissions } = require('..');
 const { useTemp } = require('./utils/temp.js');
 
 const mockSchema = {
@@ -308,22 +300,6 @@ test('storage owns a supplied filesystem until it closes', async () => {
   assert.deepEqual(await next.get(id), { owned: true });
   await next.close();
   assert.equal(closed, 2);
-});
-
-test('a tab owner answers until it closes', async () => {
-  let closed = 0;
-  const owner = installStorageOwner(
-    'notes',
-    () => ({ close: () => void closed++ }),
-    (storage, command, input) => ({ command, input }),
-    { target: 'tab' },
-  );
-  const client = await connectStorageOwner('notes', { target: 'tab' });
-  const reply = await client.request('echo', [1]);
-  assert.deepEqual(reply, { command: 'echo', input: [1] });
-  await owner.close();
-  assert.equal(closed, 1);
-  await assert.rejects(client.request('echo', 2), { code: 'ESTALE' });
 });
 
 test('concurrent close waits for an active native reader', async () => {

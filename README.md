@@ -65,17 +65,18 @@ map to select the policy, for example `{ fields: {}, authority: 'operator' }`.
 
 ## Browser and server ownership
 
-Register the root in the application's module Service Worker. Keep the schema,
-keys, subscriptions, Metacom connection and application callbacks in the owner.
-Expose the operations that clients need as commands. For example, a note
-application can expose its existing indexed query:
+Each browser root has one owner at a time. Register the root in the
+application's module Service Worker, the preferred owner. Keep the schema,
+keys, subscriptions, Metacom connection and application callbacks in the
+owner. Expose the operations that clients need as commands. For example, a
+note application can expose its existing indexed query:
 
 ```js
 import { installStorageOwner, open } from './globalstorage.mjs';
 
-installStorageOwner(
+const owner = installStorageOwner(
   'library',
-  () => open({ name: 'library', schema }),
+  ({ files }) => open({ path: 'library', files, schema }),
   (storage, command, input) => {
     if (command === 'searchBooks') {
       return storage.query({ entity: 'Book', text: input });
@@ -83,9 +84,14 @@ installStorageOwner(
     throw new Error('Unknown library command');
   },
 );
+owner.signal.addEventListener('abort', () => {
+  // Ownership ended (replaced or closed): install again on the next start
+});
 ```
 
-A controlled page can call the worker with a structured-cloneable payload:
+The owner acquires the root before `openOwner` runs and passes it the
+fenced `files`, its `signal` and `generation`. A controlled page can call the
+worker with a structured-cloneable payload:
 
 ```js
 import { connectStorageOwner } from './globalstorage.mjs';
@@ -99,15 +105,76 @@ try {
 }
 ```
 
-For the tab fallback, run the installation in the designated tab with
-`{ target: 'tab' }`. The owner holds a Web Lock while the root is open.
-An owner that hangs or is frozen keeps the lock: no other context takes over
-until it closes or the browser ends it.
-The client uses the designated tab when there is no controlling Service Worker.
-A restarted worker has a fresh identity. Reconnect after an `ESTALE` response.
-Commands accept `signal` and a timeout in milliseconds (60 seconds by default).
-Service Worker commands can transfer streams and buffers. Tab commands use
-structured cloning over BroadcastChannel.
+Commands accept `signal` and a timeout in milliseconds (60 seconds by
+default). A canceled command aborts the owner's `signal` with `ECANCELED`,
+closing the owner aborts it with `ECLOSED`, and replacement with `ESTALE`.
+Service Worker commands can transfer streams and buffers. A client reconnects
+after an `ESTALE` response: the owner changed.
+
+A storage opened on owner files lives as long as that owner. When the owner
+is replaced, the storage closes itself and its operations reject with
+`ESTALE`; when the owner closes, they reject with `ECLOSED`. On a takeover,
+a write that already started finishes before the next owner takes over. When
+the owner closes or yields, the remaining steps of a write in flight are
+refused. Recovery always leaves the root consistent, but after `ESTALE` or
+`ECLOSED` from a close or yield the outcome of that operation is unknown: read
+before retrying an insert. A replaced owner's synchronization session sends no
+further changes and keeps its server grant, which may already serve the new
+owner.
+
+Binary part writes run fastest in Dedicated Workers with synchronous file
+access. A Service Worker cannot create one, so each page creates a worker
+that runs `serveStorageIo()` and gives it to the owner; the page attaches it
+again whenever a new owner announces itself:
+
+```js
+// storage-io-worker.js
+import { serveStorageIo } from './globalstorage.mjs';
+serveStorageIo();
+
+// page
+import { attachStorageIo } from './globalstorage.mjs';
+const url = new URL('./storage-io-worker.js', import.meta.url);
+const worker = new Worker(url, { type: 'module' });
+attachStorageIo('library', worker);
+```
+
+The owner sends bytes to the worker directly. An I/O worker writes parts
+only for the current owner: it never opens a database, publishes or syncs.
+Without a worker, or when one stops, the owner writes through
+`createWritable`. Text files, removals and reads stay in the owner. A
+window that calls `openFiles` or `open({ path })` directly owns the root
+the same way but has no I/O workers, so it writes binary parts through
+`createWritable`; synchronous part writes need `installStorageOwner`, with
+`attachStorageIo` pages or tab `executors`.
+
+A page serves its I/O worker only while it holds its own page lock
+(`globalstorage:page:<id>`, matched by the page's `clientId`). A page that
+enters the back/forward cache, or is frozen, hands its tasks back to the
+owner and attaches again when it returns. Only the owner creates part files;
+a worker writes parts that already exist. When another writer still holds a
+part, the write retries for about 1.4 seconds (after 5, 20, 80, 320 and
+1,000 ms) and then fails with `EBUSY`; an abort ends the wait at once.
+
+When a Service Worker cannot own (no `createWritable` there, `EUNAVAILABLE`),
+run the installation in the designated tab with `{ target: 'tab' }` and
+optionally `executors: { worker: () => new Worker(url, { type: 'module' }) }`.
+Other tabs connect with `{ target: 'tab' }` over a `BroadcastChannel`, without
+transfer. A tab owner yields to a Service Worker that starts later. Dedicated
+Workers never own a root: browser `openFiles` throws `TypeError` there.
+
+Ownership is a lease in IndexedDB, renewed every 60 seconds and on wake-up,
+and expiring after 120 seconds. Every write runs under a shared Web Lock on
+the root and checks the owner generation inside it; a new owner takes the
+lock exclusively, so it starts only after every older write settled, including
+those in I/O workers. Expiry only permits an attempt: a frozen write delays a
+takeover for as long as it lasts. A closed or terminated owner is replaced at
+once. Browsers suspend timers and freeze pages without notice, so these are
+availability limits, not operating-system guarantees. Application Web Locks
+must not use the `globalstorage:` prefix. Clearing site data deletes the
+lease store: the owner ends as replaced, and waiting contenders reopen the
+store and contend again.
+
 In Node, open the root in the designated Impress worker and route application
 requests to that worker. Node guards against duplicate opens within the process.
 Use a fresh root for this pre-release storage format.
@@ -134,6 +201,21 @@ failure. After a native write error, a fresh read verifies the durable
 publication and audit tail before returning the stored value. Use that
 revision when deciding whether to retry a mutation. Writes already queued
 at interruption reject with `ERECOVER`.
+
+The `validate(entity, data, previous)` option of `open` is a schema
+validator: it must be a function of its arguments and fixed configuration,
+and it may run more than once for one write. It runs outside every storage
+lock. A write publishes only when its own record did not change meanwhile
+(no commit, no removed revision node, no eviction); otherwise it starts
+again from the current state, so `swap` and an observed `revision` are
+compared again, up to 8 times before `ECONFLICT` 'Storage changed during
+application validation'. Writes of other records never restart it, so
+reads of other records inside a schema validator are not fenced: keep
+invariants across records in trusted contracts, whose read set is checked
+at commit, or in unique indexes. Grant callbacks are different: a grant's
+`validate(meta, data, previous)` and `filter(meta, data)` may read storage,
+and a write or read they authorize is fenced against any concurrent change
+of the store.
 
 To move an existing collection to a new declared schema version,
 call `upgrade(entity, { from, to, transform })`. Each transformed record
@@ -185,10 +267,6 @@ estimate or the Node filesystem's capacity. It returns
 `{ usage, quota, available }` in bytes, or `null` when the filesystem has no
 native estimate. Allocation failures surface through the native storage error.
 
-In a window, the browser adapter writes fragments in place through
-`FileSystemSyncAccessHandle` in its own dedicated I/O worker, and it uses
-the handles directly when it runs inside a dedicated worker. Service workers
-cannot start workers, so they keep writing through `createWritable`.
 Call `await storage.usage()` for the consumption of this storage by area:
 `records`, `revisions`, `binaries` (bodies and their sealed, manifest and pin
 files), `drafts` (pending bodies and receipts), `audit`, `checkpoints`,
@@ -205,6 +283,9 @@ estimated `logical` and `entries`. In-memory indexes report `0` disk bytes.
 and sets `partial` when an area lacks some. It is separate from
 `binary.estimate()`, which reports native capacity.
 
+In the browser, attached I/O workers write fragments in place through
+`FileSystemSyncAccessHandle`; the owner itself writes through
+`createWritable`.
 
 Use a collection's audit, encryption, signing and authority options to
 establish its publication policy. The KeyStore manages named key versions.
@@ -219,6 +300,14 @@ Contracts run trusted JavaScript inside the storage process, without a
 sandbox. The contract hash binds the declared definition and the source text
 of its functions. It does not bind captured closure state, external
 dependencies or the execution environment.
+With `expected`, the target revision the caller observed, at most one
+invocation commits a change of the target. A caller that retries after
+`ESTALE`, `ECONNRESET` or a lost reply must pass it, so that a replaced
+owner's late invocation and the new owner's retry cannot both change the
+target. `expected` is a content revision: a contract whose result equals the
+current state keeps it, so a retry with the same `expected` commits a second
+invocation and its evidence without changing the target. Without `expected`,
+a retry is a new invocation on the new state.
 
 Without `unlockKey`, the KeyStore keeps key material unsealed beside the data
 it encrypts. That does not protect against extraction of the whole root. This
@@ -336,6 +425,9 @@ A collection's `sync` option names what leaves the installation. Grants
 decide who may exchange it: each rule names its `read`, `write` and `delete`
 rights, and a network operation needs only its own right. A rule with any
 other key, such as a `sync` right, is refused with `TypeError`.
+lock; an edit write whose resolver or validator ran while another write of
+the same record committed starts again from the current state, up to 8
+times, before it rejects with `ECONFLICT`.
 ## Development
 
 Run `npm ci`, `npm run build` and `npm test` from the checkout. The build

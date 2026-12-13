@@ -6,6 +6,9 @@ const { createHash } = require('node:crypto');
 
 const { installMockOpfs } = require('./utils/mock-opfs.js');
 const { runFsiTests } = require('./utils/fsi.js');
+const { startExecutor, connectExecutor } = require('./utils/owner.js');
+const { countSyncWrites, isPending } = require('./utils/owner.js');
+
 const PART_SIZE = 4 * 1024 * 1024;
 
 const hash = (data) => createHash('sha256').update(data).digest('hex');
@@ -29,23 +32,33 @@ test('browser filesystem adapter with an OPFS mock', async (t) => {
   });
 });
 
-test('browser adapter writes parts in place and seals across', async (t) => {
-  const opfs = installMockOpfs({ sync: true });
+test('a browser without a native move writes and removes', async (t) => {
   t.after(() => opfs.uninstall());
-  const { prototype } = globalThis.FileSystemFileHandle;
-  const createSync = prototype.createSyncAccessHandle;
-  let syncWrites = 0;
-  prototype.createSyncAccessHandle = function () {
-    syncWrites++;
-    return createSync.call(this);
+});
+test('a failed fallback move leaves no empty target', async (t) => {
+  prototype.createWritable = async function (...args) {
   };
+});
+test('browser executors write parts in place and seal across', async (t) => {
+  const { uninstall, browser } = installMockOpfs();
+  t.after(() => uninstall());
+  const executor = startExecutor(browser);
+  t.after(() => executor.server.close());
+  const syncWrites = countSyncWrites();
+  t.after(() => syncWrites.restore());
 
   const { openFiles } = require('../lib/fsi-browser.js');
-  await runFsiTests(t, () => openFiles(`sync-${crypto.randomUUID()}`));
-  assert.ok(syncWrites > 0);
+  const openAttached = async () => {
+    const path = `sync-${crypto.randomUUID()}`;
+    const files = await openFiles(path);
+    await connectExecutor(executor, files, path);
+    return files;
+  };
+  await runFsiTests(t, openAttached, PART_SIZE);
+  assert.ok(syncWrites.count > 0);
   const { BinaryStore } = require('../lib/binary.js');
-  const files = await openFiles(`sync-store-${crypto.randomUUID()}`);
-  const { partSize } = files;
+  const files = await openAttached();
+  const before = syncWrites.count;
   const chunkSize = 3 * 1024 * 1024;
   const store = new BinaryStore(files, { chunkSize });
   t.after(async () => {
@@ -77,6 +90,7 @@ test('browser adapter writes parts in place and seals across', async (t) => {
   assert.deepEqual(await blob.bytes(), bytes);
   const slice = blob.slice(PART_SIZE - 4, PART_SIZE + 4);
   assert.deepEqual(await slice.bytes(), across);
+  assert.ok(syncWrites.count > before);
 });
 
 test('browser part snapshots are reused and stay current', async (t) => {
@@ -87,7 +101,9 @@ test('browser part snapshots are reused and stay current', async (t) => {
   const name = `bodies-${crypto.randomUUID()}`;
   const first = await openFiles(name);
   t.after(() => first.close());
-  await assert.rejects(openFiles(name), { code: 'EBUSY' });
+  assert.equal(first.owner.generation, 1);
+  const contender = openFiles(name);
+  assert.ok(await isPending(contender));
   const folder = 'binaries/media/bodies';
   const body = crypto.randomUUID();
   const length = PART_SIZE + 100;
@@ -110,12 +126,15 @@ test('browser part snapshots are reused and stay current', async (t) => {
   assert.deepEqual(await source.read(0, length), bytes);
   assert.ok(lookups <= 2, `a stable body looked up ${lookups} parts`);
   await first.close();
-  const second = await openFiles(name);
+  const second = await contender;
   t.after(() => second.close());
-  await assert.rejects(first.write(folder, 'stale', 'old'), /Files are closed/);
+  assert.equal(second.owner.generation, 2);
+  assert.equal(first.owner.signal.reason.code, 'ECLOSED');
+  const closed = { code: 'ECLOSED', message: /Files are closed/ };
+  await assert.rejects(first.write(folder, 'stale', 'old'), closed);
   await assert.rejects(
     first.binary.write(folder, body, 0, Uint8Array.of(0)),
-    /Files are closed/,
+    closed,
   );
   await second.binary.remove(folder, body);
   await second.binary.write(folder, body, 0, Uint8Array.of(7, 7, 7));

@@ -3,6 +3,7 @@
     "format.js",
     "fsi-common.js",
     "fsi-memory.js",
+    "ownership.js",
     "fsi-browser.js",
     "sha256-wasm.js",
     "sha256-browser.js",

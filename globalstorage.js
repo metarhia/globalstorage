@@ -2,6 +2,7 @@
 
 const { Storage, open } = require('./lib/storage.js');
 const { installStorageOwner, connectStorageOwner } = require('./lib/owner.js');
+const { attachStorageIo, serveStorageIo } = require('./lib/owner.js');
 const { Reference, Record, Collection } = require('./lib/views.js');
 const { Blockchain, openChain } = require('./lib/chain.js');
 const { Checkpoints, compareAnchor } = require('./lib/checkpoints.js');
@@ -34,6 +35,8 @@ module.exports = {
   open,
   installStorageOwner,
   connectStorageOwner,
+  attachStorageIo,
+  serveStorageIo,
   Reference,
   Record,
   Collection,

@@ -47,12 +47,21 @@ export interface ExecuteOptions<I> extends ReaderOptions {
   target: string;
   entity?: string;
   input?: I;
+  /**
+   * The target revision the caller observed: with it, at most one
+   * invocation commits a change of the target, so a retry after `ESTALE`,
+   * `ECONNRESET` or a lost reply must pass it. A result equal to the
+   * current state keeps the revision, so such a retry commits a second
+   * invocation without changing the target. Without it, a retry is a new
+   * invocation on the new state.
+   */
   expected?: string;
 }
 export interface InvokeContract<I = unknown> {
   target: string;
   contract: string;
   input?: I;
+  /** As in `ExecuteOptions`: a retry must pass it. */
   expected?: string;
 }
 export interface InvocationReference {
