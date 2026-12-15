@@ -21,9 +21,12 @@ because no migration or reader for earlier roots is provided.
   change in both attempts throws `EBUSY` instead of returning an empty page
 - `prefix` permission rules match id text chosen by the writer and are not
   bound to entity or scope
+- Pages sorted by one indexed scalar in ascending order can use the scope
+  and field bounds directly, with an exact count beyond 10,000 candidates.
+  Queries let writers proceed between batches and retry after a commit
 - The sync inventory cursor holds a slot, and a selection by `ids` is also
-  bounded in text size; the IndexedDB index is `gs:index:4` (version 2) and
-  is rebuilt on upgrade
+  bounded in text size. The IndexedDB index is `gs:index:5` (version 3)
+  and is rebuilt on upgrade
 - A partial journal segment uses reusable files until it fills. Existing
   segments remain readable. Single revisions no longer list the full history
   to prepare for crash recovery

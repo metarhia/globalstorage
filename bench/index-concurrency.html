@@ -12,7 +12,7 @@
 
   const schema = {
     entities: {
-      Note: { indexes: [{ fields: ['kind'] }] },
+      Note: { fields: { kind: 'string' }, indexes: ['kind'] },
       Tag: { indexes: [{ fields: ['label'], unique: true }] },
     },
   };
@@ -35,9 +35,13 @@
       namespace: 'media',
       hash: 'tree',
     });
-    await draft.write(bytes);
-    const ref = await draft.seal();
-    await draft.close();
+    let ref;
+    try {
+      await draft.write(bytes);
+      ref = await draft.seal();
+    } finally {
+      await draft.close();
+    }
     const reader = await storage.binary.openSealed(ref);
     try {
       return (await reader.blob()).slice(-3);
@@ -46,11 +50,10 @@
     }
   }
 
-  window.openDatabase = (name) => open({ name, schema });
-  window.serveDatabase = (name, storage) =>
+  window.serveDatabase = (path) =>
     installStorageOwner(
-      name,
-      () => storage,
+      path,
+      ({ files }) => open({ path, files, schema }),
       (owner, cmd, args) => {
         if (cmd === 'get') return owner.get(args);
         if (cmd === 'blobTail') return blobTail(owner, args);
@@ -91,10 +94,52 @@
     }
   }
 
+  async function checkOwner(frame, name, second) {
+    const host = frame.contentWindow.serveDatabase(name);
+    let client;
+    try {
+      await host.ready();
+      client = await connectStorageOwner(name, { target: 'tab' });
+      expect(
+        (await client.request('get', second)).guard === 'body-only',
+        'remote read',
+      );
+      expect(
+        (await client.request('query', listed)).items[0].id === second,
+        'remote query',
+      );
+      const bytes = new Uint8Array(65539).fill(17);
+      const blob = await client.request('blobTail', bytes);
+      expect(
+        new Uint8Array(await blob.arrayBuffer()).join() === '17,17,17',
+        'wrong OPFS blob slice',
+      );
+      // A second tab waits for this owner to release its lease.
+      const signal = AbortSignal.timeout(500);
+      const duplicate = await openFiles(name, { signal }).catch((error) => {
+        if (error !== signal.reason) throw error;
+      });
+      await duplicate?.close();
+      expect(!duplicate, 'concurrent open acquired the same root');
+    } finally {
+      await client?.close();
+      await host.close();
+    }
+  }
+
   async function run() {
     const name = 'probe-' + crypto.randomUUID();
     const frame = await ownerFrame();
-    const acquire = () => frame.contentWindow.openDatabase(name);
+    let reads = 0;
+    const acquire = async () => {
+      const files = await openFiles(name);
+      const { read } = files;
+      files.read = (folder, file) => {
+        if (folder.startsWith('records/')) reads++;
+        return read(folder, file);
+      };
+      return open({ path: name, files, schema, cacheEntries: 0 });
+    };
     let storage = await acquire();
     const first = id(1);
     const second = id(2);
@@ -102,6 +147,20 @@
       const result = await storage.query(listed);
       expect(!result.truncated && result.total === 1, 'wrong indexed count');
       expect(result.items[0].id === second, 'unexpected indexed record');
+      const sorted = {
+        ...note,
+        scope: 'default',
+        where: { kind: { gt: '' } },
+        sort: 'kind',
+        limit: 1,
+      };
+      for (const [offset, wanted] of [second, first].entries()) {
+        reads = 0;
+        const page = await storage.query({ ...sorted, offset });
+        expect(!page.truncated && page.total === 2, 'wrong scoped count');
+        expect(page.items[0].id === wanted, 'wrong scoped order');
+        expect(reads === 1, `read ${reads} records for a one-row page`);
+      }
     };
     try {
       await Promise.all([
@@ -115,6 +174,7 @@
         ),
       ]);
       await storage.update(first, { kind: 'removed' });
+      await storage.insert({ kind: 'earlier' }, { ...note, scope: 'other' });
       await checkRows();
       const writes = await Promise.allSettled([
         storage.insert({ label: 'claimed' }, tag),
@@ -128,43 +188,12 @@
         writes.some((r) => r.reason?.code === 'EUNIQUE'),
         'missing unique conflict',
       );
-      const host = await frame.contentWindow.serveDatabase(name, storage);
-      const client = await connectStorageOwner(name, {
-        target: 'tab',
-        signal: AbortSignal.timeout(8000),
-      });
-      try {
-        expect(
-          (await client.request('get', second)).guard === 'body-only',
-          'remote read',
-        );
-        expect(
-          (await client.request('query', listed)).items[0].id === second,
-          'remote query',
-        );
-        const bytes = new Uint8Array(65539).fill(17);
-        const blob = await client.request('blobTail', bytes);
-        expect(
-          new Uint8Array(await blob.arrayBuffer()).join() === '17,17,17',
-          'wrong OPFS blob slice',
-        );
-        let code;
-        try {
-          const duplicate = await open({ name, schema });
-          await duplicate.close();
-        } catch (e) {
-          code = e.code;
-        }
-        expect(code === 'EBUSY', 'concurrent open acquired the same root');
-      } finally {
-        await client.close();
-        await host.close();
-      }
-      const dbName = 'globalstorage-index-globalstorage-' + name;
       await storage.close();
+      await checkOwner(frame, name, second);
+      const dbName = 'globalstorage-index-globalstorage-' + name;
       for (const corrupt of [
         (state) => ({ ...state, generation: state.generation + 100 }),
-        (state) => ({ ...state, format: -1 }),
+        (state) => ({ ...state, hash: 'invalid' }),
         (state) => ({ ...state, generation: -1 }),
       ]) {
         await updateMetadata(dbName, corrupt);
@@ -185,13 +214,14 @@
         const rows = await request(
           db.transaction('entries').objectStore('entries').getAll(),
         );
-        expect(
-          rows.length > 0 &&
-            rows.every(
-              (row) => Object.keys(row).sort().join() === 'id,index,key,slot',
-            ),
-          'unexpected index data',
-        );
+        expect(rows.length > 0, 'empty index');
+        for (const row of rows) {
+          const columns =
+            row.index === 'Note.kind'
+              ? 'id,index,key,scope,slot'
+              : 'id,index,key,slot';
+          expect(Object.keys(row).sort().join() === columns, 'index columns');
+        }
         expect(
           !JSON.stringify(rows).includes('body-only'),
           'record payload in index',
@@ -199,7 +229,7 @@
       } finally {
         db.close();
       }
-      return { recovery: true, unique: true };
+      return { recovery: true, unique: true, owner: true, sorted: true };
     } finally {
       await storage.close();
       frame.remove();

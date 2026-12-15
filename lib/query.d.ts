@@ -61,8 +61,9 @@ export interface QueryResult<T extends RecordFields = RecordFields> {
    */
   total: number | null;
   /**
-   * True when a sorted query capped its candidates at 10,000: index
-   * candidates, or scanned records when the sort field is not indexed.
+   * True when a sorted query capped its candidates at 10,000. An ascending
+   * page on one indexed scalar can use the index directly without a cap
+   * when no extra predicates or permission callbacks need row data.
    */
   truncated: boolean;
   /**

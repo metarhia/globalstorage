@@ -356,25 +356,33 @@ do {
 } while (cursor !== null);
 ```
 
-`QueryResult.cursor` is `null` unless the page is full, and a full last page
-is followed by one empty page. Pass the cursor back unchanged and never build
-or parse it. It survives commits, restarts and later inserts and deletes: each
-record that exists for the whole walk is returned exactly once, and records
-added or removed meanwhile appear at most once. A cursor requires the default
-order. With `sort`, results come from the indexes (at most 10,000 candidates)
-and are paged with `offset`; ties are broken by the id in code-unit order. A
-default-order query stops reading once its page is full, and a full page
-never reports a `total`: the count would reveal whether any record, even one
-the caller cannot read, follows it.
+In the default order, `QueryResult.cursor` is `null` unless the page is full.
+A full last page is followed by one empty page. Pass the cursor back
+unchanged. Never build or parse it. It survives commits, restarts and
+later inserts and deletes. Each record that exists for the whole walk
+is returned exactly once. Records added or removed meanwhile appear at
+most once. A default-order query stops reading once its page is full and
+returns `total: null`. A count would reveal whether any record, even one
+the caller cannot read, follows the page.
 
+With `sort`, the cursor is always `null`. Use `offset` to page results.
+Ties are broken by id in code-unit order.
+An ascending sort on a single indexed string, number or boolean field can
+read a page directly from the index. An optional scope and equality, range
+or string prefix on that field are applied before paging. A string prefix
+can be combined with a range on the same field. Once the index is
+built, only the page's records are loaded, and `total` counts all matches.
+This requires a declared scalar field and no other predicates or `permit`
+callback. Other sorted queries can examine up to 10,000 candidates. Check
+`truncated` before treating such a page as complete.
+
+Readers release the shared lock between batches. If a writer commits during
+the read, an ordinary query retries once under a single shared lock.
 A query with a `permit` callback that sees the storage change during both
 of its two attempts rejects with `EBUSY` ("Storage changed during the
 query") instead of returning a partial page: retry it, with a backoff, since
-sustained writes can keep it failing. With a positive `limit`, a page whose
-cursor is `null` means the listing is finished; `limit: 0` reads nothing and
-always returns a `null` cursor. `truncated` only reports that a sorted query
-capped its candidates at 10,000: index candidates, or the records it scanned
-when the sort field is not indexed.
+sustained writes can keep it failing. A query with `limit: 0` returns no
+items and a `null` cursor.
 
 The `cursor` option replaces the earlier `after`. A malformed cursor throws
 `TypeError('Invalid query cursor')`, a cursor together with `sort` throws

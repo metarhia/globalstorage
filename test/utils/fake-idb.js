@@ -116,22 +116,33 @@ class Index {
   #rows() {
     const { store } = this.objectStore;
     const path = store.indexes.get(this.name);
-    const rows = store.rows.map((row) => ({
-      key: keyOf(row.value, path),
-      primaryKey: row.key,
-      value: row.value,
-    }));
+    const rows = store.rows
+      .map((row) => ({
+        key: keyOf(row.value, path),
+        primaryKey: row.key,
+        value: row.value,
+      }))
+      .filter(({ key }) => !Array.isArray(key) || !key.includes(undefined));
     return rows.sort(
       (a, b) =>
         compareKeys(a.key, b.key) || compareKeys(a.primaryKey, b.primaryKey),
     );
   }
 
-  getAllKeys(query) {
+  count(query) {
+    const range = toRange(query);
+    return this.objectStore.transaction.request(
+      () =>
+        this.#rows().filter((row) => !range || range.includes(row.key)).length,
+    );
+  }
+
+  getAllKeys(query, count) {
     const range = toRange(query);
     return this.objectStore.transaction.request(() =>
       this.#rows()
         .filter((row) => !range || range.includes(row.key))
+        .slice(0, count)
         .map((row) => row.primaryKey),
     );
   }

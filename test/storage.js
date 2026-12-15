@@ -156,6 +156,30 @@ test('Record save emits one committed change', async (t) => {
   assert.equal((await storage.Post.get(post.id)).title, 'Published');
 });
 
+test('a scan retries after a writer commits between batches', async (t) => {
+  const files = createMemoryFiles();
+  const started = Promise.withResolvers();
+  const readFolder = async (folder) => {
+    const listing = await files.readFolder(folder);
+    if (!folder.startsWith('records/')) return listing;
+    const read = (name) => {
+      started.resolve();
+      return listing.read(name);
+    };
+    return { ...listing, read };
+  };
+  const db = await open({ files: { ...files, readFolder }, cacheEntries: 0 });
+  t.after(() => db.close());
+  for (let i = 0; i < 80; i++) await db.insert({ i });
+  const reading = db.query({ entity: 'record' });
+  await started.promise;
+  const id = await db.insert({ i: 80 });
+  const page = await reading;
+  assert.equal(page.generation, db.generation);
+  assert.equal(page.items.length, 81);
+  assert.equal(page.items.filter((item) => item.id === id).length, 1);
+});
+
 test(
   'query authorizes rows outside the native read lock and rechecks generation',
   { timeout: 3000 },

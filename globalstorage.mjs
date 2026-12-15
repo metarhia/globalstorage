@@ -7462,11 +7462,7 @@ const keyBounds = (prefix, range = null, startsWith = null) => {
   let upper = head + KEY_MAX;
   let isLowerOpen = false;
   let isUpperOpen = false;
-  if (startsWith !== null) {
-    lower = head + TAG_STRING + escapeString(startsWith);
-    upper = afterKeyPrefix(lower);
-    isUpperOpen = true;
-  } else if (range) {
+  if (range) {
     const { gt, gte, lt, lte } = range;
     const from = gte !== undefined ? gte : gt;
     const to = lte !== undefined ? lte : lt;
@@ -7483,6 +7479,19 @@ const keyBounds = (prefix, range = null, startsWith = null) => {
       upper = head + element + (isUpperOpen ? '' : KEY_MAX);
     } else if (from !== undefined) {
       upper = head + CLASS_BOUNDS[classOf(from)][1];
+      isUpperOpen = true;
+    }
+  }
+  // A continuation can narrow a string prefix from either side.
+  if (startsWith !== null) {
+    const start = head + TAG_STRING + escapeString(startsWith);
+    const end = afterKeyPrefix(start);
+    if (start > lower) {
+      lower = start;
+      isLowerOpen = false;
+    }
+    if (end <= upper) {
+      upper = end;
       isUpperOpen = true;
     }
   }
@@ -7659,8 +7668,19 @@ const entityDefinitions = (entity) => {
   const texts = new Map();
   for (const raw of entity.indexes) {
     const definition = declaredDefinition(name, raw);
-    if (definition.kind === 'value') definitions.push(definition);
-    else for (const path of definition.fields) texts.set(path.join('.'), path);
+    if (definition.kind === 'text') {
+      for (const path of definition.fields) texts.set(path.join('.'), path);
+      continue;
+    }
+    // A declared scalar contributes exactly one key, even for null or a
+    // missing optional field. Only these indexes can count and page rows.
+    const [path] = definition.fields;
+    const field = entity.fields.get(path[0]);
+    if (definition.fields.length === 1 && path.length === 1 && field) {
+      definition.ordered =
+        !field.many && ['string', 'number', 'boolean'].includes(field.type);
+    }
+    definitions.push(definition);
   }
   for (const field of entity.fields.values()) {
     if (field.isText) texts.set(field.name, [field.name]);
@@ -7696,13 +7716,38 @@ const normalizeIndexes = (entities) => {
 
 const keyIndex = (sorted, key) => partitionPoint(sorted, (item) => item < key);
 
+// Keep the same order as the browser indexes. Scope precedes the value for
+// a scoped search, and the public id breaks ties in both orders.
+const compareIndexRows = (a, b, scoped) => {
+  if (scoped && a.scope !== b.scope) return a.scope < b.scope ? -1 : 1;
+  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
+};
+
 class MemoryTable {
   constructor() {
     this.entries = new Map();
     this.sorted = null;
+    this.orders = null;
   }
 
-  add(key, id) {
+  // Only an order that has served a page needs maintaining.
+  changeOrder(key, id, scope, insert) {
+    if (!this.orders) return;
+    const row = { key, id, scope };
+    for (const [scoped, rows] of this.orders) {
+      const at = partitionPoint(
+        rows,
+        (item) => compareIndexRows(item, row, scoped) < 0,
+      );
+      if (insert) rows.splice(at, 0, row);
+      else rows.splice(at, 1);
+    }
+  }
+
+  add(key, id, scope) {
+    this.changeOrder(key, id, scope, true);
     const ids = this.entries.get(key);
     if (ids) return void ids.add(id);
     this.entries.set(key, new Set([id]));
@@ -7710,7 +7755,8 @@ class MemoryTable {
     this.sorted.splice(keyIndex(this.sorted, key), 0, key);
   }
 
-  remove(key, id) {
+  remove(key, id, scope) {
+    this.changeOrder(key, id, scope, false);
     const ids = this.entries.get(key);
     if (!ids) return;
     ids.delete(id);
@@ -7723,6 +7769,41 @@ class MemoryTable {
   keys() {
     if (!this.sorted) this.sorted = [...this.entries.keys()].sort();
     return this.sorted;
+  }
+
+  // The two orders can share their row objects.
+  orderedRows(scoped, owned) {
+    this.orders ??= new Map();
+    if (this.orders.has(scoped)) return this.orders.get(scoped);
+    const other = this.orders.get(!scoped);
+    const rows = other ? other.slice() : [];
+    if (!other) {
+      for (const [key, ids] of this.entries) {
+        for (const id of ids) {
+          rows.push({ key, id, scope: owned.get(id).scope });
+        }
+      }
+    }
+    rows.sort((a, b) => compareIndexRows(a, b, scoped));
+    this.orders.set(scoped, rows);
+    return rows;
+  }
+
+  page({ bounds, scope, offset, limit }, owned) {
+    const scoped = scope !== null;
+    const rows = this.orderedRows(scoped, owned);
+    const boundary = (value, inclusive) =>
+      partitionPoint(rows, (item) => {
+        if (scoped && item.scope !== scope) return item.scope < scope;
+        return inclusive ? item.key <= value : item.key < value;
+      });
+    const first = boundary(bounds.lower, bounds.isLowerOpen);
+    const end = boundary(bounds.upper, !bounds.isUpperOpen);
+    const start = first + offset;
+    const ids = rows
+      .slice(start, Math.min(start + limit, end))
+      .map((row) => row.id);
+    return { ids, total: Math.max(0, end - first) };
   }
 }
 
@@ -7788,6 +7869,7 @@ class MemoryIndex {
   tables = new Map();
   owned = new Map();
   slots = new Map();
+  unordered = new Set();
   sortedIds = null;
 
   // Nothing is persisted, so an opened index is always unbuilt
@@ -7800,13 +7882,16 @@ class MemoryIndex {
     this.tables.clear();
     this.owned.clear();
     this.slots.clear();
+    this.unordered.clear();
     this.sortedIds = null;
   }
 
   async build(records) {
     this.clear();
     try {
-      for await (const [id, keys] of records) this.apply(id, keys);
+      for await (const [id, keys, scope] of records) {
+        this.apply(id, keys, undefined, scope);
+      }
     } catch (error) {
       this.clear();
       throw error;
@@ -7814,12 +7899,14 @@ class MemoryIndex {
   }
 
   // Touches only the keys that changed: sorted key lists splice per change
-  apply(id, keys) {
+  apply(id, keys, generation, scope) {
     const old = this.owned.get(id);
-    for (const [name, list] of old ?? []) {
+    for (const [name, list] of old?.keys ?? []) {
       const kept = new Set(keys.get(name));
       const table = this.tables.get(name);
-      for (const key of list) if (!kept.has(key)) table.remove(key, id);
+      for (const key of list) {
+        if (!kept.has(key)) table.remove(key, id, old.scope);
+      }
     }
     for (const [name, list] of keys) {
       let table = this.tables.get(name);
@@ -7827,12 +7914,12 @@ class MemoryIndex {
         table = new MemoryTable();
         this.tables.set(name, table);
       }
-      const had = new Set(old?.get(name));
-      for (const key of list) if (!had.has(key)) table.add(key, id);
+      const had = new Set(old?.keys.get(name));
+      for (const key of list) if (!had.has(key)) table.add(key, id, scope);
     }
     if (!!old !== keys.size > 0) this.sortedIds = null;
     if (keys.size > 0) {
-      this.owned.set(id, keys);
+      this.owned.set(id, { keys, scope });
       if (!old) this.slots.set(id, recordSlot(id));
     } else {
       this.owned.delete(id);
@@ -7842,6 +7929,7 @@ class MemoryIndex {
 
   lookup(name, query) {
     const table = this.tables.get(name) ?? new MemoryTable();
+    if (query.bounds) return table.page(query, this.owned);
     const { limit = Infinity, after } = query;
     const ids = collectIds(matchedSets(table, query), after, limit, this.slots);
     const truncated = ids.length > limit;
@@ -7863,7 +7951,7 @@ class MemoryIndex {
       : 0;
     for (let i = start; i < ids.length; i++) {
       const id = ids[i];
-      if (this.owned.get(id)?.get(name)?.some(matches)) yield id;
+      if (this.owned.get(id)?.keys.get(name)?.some(matches)) yield id;
     }
   }
 
@@ -7912,6 +8000,14 @@ class IndexSet {
     const keys = new Map();
     if (data === null) return keys;
     for (const definition of this.definitionsOf(entity)) {
+      // Before an explicit schema upgrade an older row may still contain
+      // an array or object. Its keys cannot count or order records.
+      if (definition.ordered) {
+        const value = data[definition.fields[0][0]];
+        if (value !== undefined && !isScalar(value)) {
+          this.backend.unordered.add(definition.name);
+        }
+      }
       keys.set(definition.name, indexEntries(definition, data));
     }
     return keys;
@@ -7920,7 +8016,7 @@ class IndexSet {
   async *records() {
     const filter = { entities: this.byEntity };
     for await (const { meta, data } of this.source.scan(filter)) {
-      yield [meta.id, this.keysOf(meta.entity, data)];
+      yield [meta.id, this.keysOf(meta.entity, data), meta.scope];
     }
   }
 
@@ -7969,13 +8065,19 @@ class IndexSet {
 
   async lookup(name, query) {
     await this.ensure();
+    if (query.bounds && this.backend.unordered.has(name)) return null;
     return this.backend.lookup(name, query);
   }
 
-  async apply({ id, entity, after, generation }) {
+  async apply({ id, entity, after, generation, scope }) {
     if (!this.ready) return;
     try {
-      await this.backend.apply(id, this.keysOf(entity, after), generation);
+      await this.backend.apply(
+        id,
+        this.keysOf(entity, after),
+        generation,
+        scope,
+      );
     } catch {
       this.invalidate();
     }
@@ -8010,8 +8112,8 @@ class IndexSet {
 // index-idb.js
 
 // A new domain when the entry layout changes: old databases rebuild
-const IDB_DOMAIN = 'gs:index:4';
-const IDB_VERSION = 2;
+const IDB_DOMAIN = 'gs:index:5';
+const IDB_VERSION = 3;
 const IDB_BATCH = 200;
 // IndexedDB orders every array after every string, so an empty array is
 // above any slot or id; a string sentinel would be below some strings
@@ -8031,6 +8133,10 @@ const idbSchema = (database) => {
   const options = { keyPath: ['index', 'key', 'slot', 'id'] };
   const entries = database.createObjectStore('entries', options);
   entries.createIndex('slot', 'slot');
+  // Only scalar rows have a scope, so text and multivalued keys do not
+  // populate either order. Each order breaks ties by public id.
+  entries.createIndex('ordered', ['index', 'key', 'id', 'scope']);
+  entries.createIndex('scoped', ['index', 'scope', 'key', 'id']);
   database.createObjectStore('meta', { keyPath: 'name' });
 };
 
@@ -8095,15 +8201,15 @@ const idbTransaction = async (database, mode, operate) => {
   }
 };
 
-const idbRange = (name, bounds) => {
+const idbRange = (prefix, bounds) => {
   const empty =
     bounds.lower > bounds.upper ||
     (bounds.lower === bounds.upper &&
       (bounds.isLowerOpen || bounds.isUpperOpen));
   if (empty) return null;
-  // Rows of a key sort between [name, key] and [name, key, IDB_ABOVE]
-  const lower = [name, bounds.lower];
-  const upper = [name, bounds.upper];
+  // Every suffix of a key lies between the key alone and key + IDB_ABOVE
+  const lower = [...prefix, bounds.lower];
+  const upper = [...prefix, bounds.upper];
   if (bounds.isLowerOpen) lower.push(IDB_ABOVE);
   if (!bounds.isUpperOpen) upper.push(IDB_ABOVE);
   return IDBKeyRange.bound(
@@ -8145,11 +8251,15 @@ const distinctIdbIds = async (request, limit, after) => {
   return [...ids];
 };
 
-const rowsOf = (id, keys) => {
+const rowsOf = (id, keys, scope, ordered) => {
   const rows = [];
   const slot = recordSlot(id);
   for (const [index, list] of keys) {
-    for (const key of list) rows.push({ index, key, slot, id });
+    for (const key of list) {
+      const row = { index, key, slot, id };
+      if (ordered.has(index)) row.scope = scope;
+      rows.push(row);
+    }
   }
   return rows;
 };
@@ -8210,7 +8320,24 @@ const idbRangeFor = (name, query) => {
   if (query.eq) return idbExact(name, encodeKey(query.eq), query.after);
   const { prefix = [], range, startsWith } = query;
   const bounds = keyBounds(prefix, range, startsWith);
-  return idbRange(name, bounds);
+  return idbRange([name], bounds);
+};
+
+const idbOrderedPage = async (
+  store,
+  name,
+  { scope, bounds, offset, limit },
+) => {
+  const scoped = scope !== null;
+  const range = idbRange(scoped ? [name, scope] : [name], bounds);
+  if (!range) return { ids: [], total: 0 };
+  const index = store.index(scoped ? 'scoped' : 'ordered');
+  const [total, keys] = await Promise.all([
+    idbRequest(index.count(range)),
+    limit === 0 ? [] : idbRequest(index.getAllKeys(range, offset + limit)),
+  ]);
+  // getAllKeys returns primary keys in secondary index order
+  return { ids: keys.slice(offset).map((key) => key[3]), total };
 };
 
 const idbRowBytes = (store) =>
@@ -8235,6 +8362,10 @@ const idbRowBytes = (store) =>
 class IdbIndex {
   constructor(definitions, root, protect = (task) => task()) {
     this.definitions = definitions;
+    this.ordered = new Set(
+      definitions.filter((d) => d.ordered).map((d) => d.name),
+    );
+    this.unordered = new Set();
     this.databaseName = `globalstorage-index-${root}`;
     this.replica = null;
     this.generation = -1;
@@ -8264,6 +8395,7 @@ class IdbIndex {
       const isValid =
         state?.hash === this.hash && Number.isSafeInteger(state.generation);
       this.generation = isValid ? state.generation : -1;
+      if (isValid) this.unordered = new Set(state.unordered);
     } catch {
       // corruption or blocked upgrade: derived data is disposable
       this.close();
@@ -8273,7 +8405,9 @@ class IdbIndex {
   }
 
   state(generation) {
-    return { name: 'state', generation, hash: this.hash };
+    const state = { name: 'state', generation, hash: this.hash };
+    if (this.unordered.size) state.unordered = [...this.unordered];
+    return state;
   }
 
   read(operate) {
@@ -8295,14 +8429,15 @@ class IdbIndex {
 
   async build(records, generation) {
     this.generation = -1;
+    this.unordered.clear();
     const reset = (transaction) => {
       transaction.objectStore('entries').clear();
       transaction.objectStore('meta').put(this.state(-1));
     };
     await this.write(reset);
     let batch = [];
-    for await (const [id, keys] of records) {
-      for (const row of rowsOf(id, keys)) batch.push(row);
+    for await (const [id, keys, scope] of records) {
+      for (const row of rowsOf(id, keys, scope, this.ordered)) batch.push(row);
       if (batch.length < IDB_BATCH) continue;
       await this.put(batch);
       batch = [];
@@ -8311,9 +8446,9 @@ class IdbIndex {
     this.generation = generation;
   }
 
-  async apply(id, keys, generation) {
+  async apply(id, keys, generation, scope) {
     const wanted = new Map();
-    for (const row of rowsOf(id, keys)) {
+    for (const row of rowsOf(id, keys, scope, this.ordered)) {
       wanted.set(idbEntryKey(row.index, row.key), row);
     }
     const write = async (transaction) => {
@@ -8347,6 +8482,9 @@ class IdbIndex {
   }
 
   async lookup(name, query) {
+    if (query.bounds) {
+      return this.read((store) => idbOrderedPage(store, name, query));
+    }
     const limit = query.limit ?? Infinity;
     const result = await this.read(async (store) => {
       if (query.tokens) return idbTextLookup(store, name, query, limit);
@@ -8850,7 +8988,6 @@ const matchIndex = (definition, conditions) => {
     startsWith = ops.prefix ?? null;
     break;
   }
-  if (startsWith !== null) range = null;
   if (definition.kind === 'reference') {
     const isId = prefix.length === 1 && typeof prefix[0] === 'string';
     if (!isId) return null;
@@ -8890,6 +9027,39 @@ const planLookup = (plan, limit) => {
   return { prefix, range, startsWith, limit };
 };
 
+// Only exact predicates may use the index count and page boundaries.
+const orderedBounds = (ops) => {
+  if (!ops) return keyBounds([]);
+  const keys = Object.keys(ops);
+  if (keys.length === 1 && isScalar(ops.eq)) return keyBounds([ops.eq]);
+  for (const key of keys) {
+    if (key !== 'prefix' && !RANGE_OPERATORS.includes(key)) return null;
+  }
+  if (ops.gt !== undefined && ops.gte !== undefined) return null;
+  if (ops.lt !== undefined && ops.lte !== undefined) return null;
+  const low = ops.gt ?? ops.gte;
+  const high = ops.lt ?? ops.lte;
+  if (low !== undefined && high !== undefined && !isComparable(low, high)) {
+    return null;
+  }
+  return keyBounds([], ops, ops.prefix);
+};
+
+const orderedLookup = (indexSet, query) => {
+  const { entity, conditions, sort, scope, offset, limit } = query;
+  if (sort.length !== 1 || sort[0].isDesc || conditions.length > 1) return null;
+  const field = sort[0].path.join('.');
+  const [condition] = conditions;
+  if (condition && condition.name !== field) return null;
+  const definition = indexSet
+    .definitionsOf(entity)
+    .find((item) => item.ordered && item.fields[0][0] === field);
+  if (!definition) return null;
+  const bounds = orderedBounds(condition?.ops);
+  if (!bounds) return null;
+  return { name: definition.name, lookup: { scope, bounds, offset, limit } };
+};
+
 // One hash per candidate, at most QUERY_MAX_CANDIDATES
 const idsBySlot = (ids) => {
   const pairs = ids.map((id) => ({ id, slot: recordSlot(id) }));
@@ -8925,6 +9095,7 @@ class QueryRun {
     const { sort, offset, limit } = query;
     this.window = new QueryWindow(offset + limit, compareEntries(sort));
     this.textDefinition = null;
+    this.indexTotal = null;
     this.truncated = false;
     this.isComplete = true;
   }
@@ -8985,6 +9156,9 @@ class QueryRun {
         lookup: { tokens, mode, limit, after: cursor },
       };
     }
+    // A permit must see each candidate before offset, limit or count.
+    const ordered = !this.permit && orderedLookup(indexSet, query);
+    if (ordered) return ordered;
     const plan = pickIndex(indexSet, query.entity, query.conditions);
     if (!plan) return null;
     return {
@@ -9001,6 +9175,10 @@ class QueryRun {
     const read = () => indexSet.lookup(plan.name, plan.lookup);
     const found = await this.observe(read).catch(() => null);
     if (!found) return null;
+    if (plan.lookup.bounds) {
+      this.indexTotal = found.total;
+      return found.ids;
+    }
     if (query.sort.length > 0) {
       this.truncated = found.truncated;
       return found.ids;
@@ -9046,7 +9224,8 @@ class QueryRun {
 
   page() {
     const { query, window } = this;
-    const items = window.items.slice(query.offset).map(({ meta, data }) => {
+    const offset = this.indexTotal === null ? query.offset : 0;
+    const items = window.items.slice(offset).map(({ meta, data }) => {
       const { id, entity, scope, revision } = meta;
       const projected = projectData(data, query.fields);
       return { id, entity, scope, revision, data: projected };
@@ -9056,7 +9235,7 @@ class QueryRun {
     // follows the page
     const isFull = query.sort.length === 0 && window.isFull();
     const isTotal = this.isComplete && !this.truncated && !isFull;
-    const total = isTotal ? window.count : null;
+    const total = this.indexTotal ?? (isTotal ? window.count : null);
     const last = window.items.at(-1);
     const isMore = query.sort.length === 0 && window.isFull() && items.length;
     const cursor = isMore ? last.slot : null;
@@ -9064,19 +9243,26 @@ class QueryRun {
   }
 }
 
-// Without `observe` the caller holds the record lock for the whole query;
-// with it, every read takes the lock and the generation check retries once,
-// then fails: a partial page must never look like a finished listing
+const directRead = (read) => read();
+
+// Let a waiting writer proceed between batches. If it commits, retry once
+// under one shared lock. An application permit must always run outside that
+// lock, so its retry takes the same generation check as its first attempt.
 const runQuery = async (source, indexSet, query, options = {}) => {
-  const { permit = null, observe = (read) => read() } = options;
-  let before = await observe(source.generation);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const run = new QueryRun(source, indexSet, query, permit, observe);
+  const { permit = null, observe = directRead } = options;
+  const attempt = async (read) => {
+    const generation = await read(source.generation);
+    const run = new QueryRun(source, indexSet, query, permit, read);
     await run.execute();
-    const after = await observe(source.generation);
-    if (after === before) return { ...run.page(), generation: after };
-    before = after;
-  }
+    const after = await read(source.generation);
+    return after === generation ? { ...run.page(), generation } : null;
+  };
+  const page = await attempt(observe);
+  if (page) return page;
+  const retry = permit
+    ? await attempt(observe)
+    : await observe(() => attempt(directRead));
+  if (retry) return retry;
   // An empty page with no cursor would end a paging loop silently
   throw codedError('EBUSY', 'Storage changed during the query');
 };
@@ -26657,8 +26843,8 @@ class Storage {
   // The shared index follows every commit to keep its generation current.
   // A private index takes values only of the current key session
   async #applyIndexes(meta, after, session) {
-    const { id, entity, seq: generation } = meta;
-    const change = { id, entity, generation, after };
+    const { id, entity, scope, seq: generation } = meta;
+    const change = { id, entity, scope, generation, after };
     await this.#indexes.apply(change);
     const indexes = this.#privateIndexes.get(change.entity);
     if (!indexes) return;
@@ -27220,12 +27406,14 @@ class Storage {
     const permit = options.permit ?? null;
     const normalized = normalizeQuery(query);
     const indexes = this.#indexesOf(normalized.entity);
-    // A permit runs outside the lock, so each read takes it instead
-    const observe = permit ? (read) => this.#observe(read) : undefined;
-    const settings = { permit, observe };
+    const settings = { permit, observe: (read) => this.#observe(read) };
     const read = async (session) => {
-      const run = () => runQuery(this.#source, indexes, normalized, settings);
-      const result = await (permit ? run() : this.#observe(run));
+      const result = await runQuery(
+        this.#source,
+        indexes,
+        normalized,
+        settings,
+      );
       const isProtected =
         this.#privateIndexes.has(normalized.entity) ||
         result.items.some((item) => this.entity(item.entity).encrypt);
