@@ -270,12 +270,18 @@ derived indexes.
 
 ## Record ids
 
+Give each distinct object a globally unique id across entities, scopes,
+devices and replicas. Updates and replicas of the same object keep its id.
+Two different objects with the same id are a collision, even in different
+scopes. The generator chooses the format and is responsible for the risk
+of collisions. GlobalStorage generates a UUID when you omit `options.id`
+on insert. It has no global registry. Check scope and permissions on every
+read, even when you know the id.
+
 A record id is any non-empty, well-formed string of at most 1,024 bytes in
-UTF-8. Ids are compared exactly: GlobalStorage never normalizes, folds the
-case of, trims or truncates them, so `"\u00e9"` and `"e\u0301"` are two
-records. A string with a lone surrogate is rejected, never repaired. Without
-`options.id`, `insert` generates a UUID, and UUIDs remain valid ids. An id is
-unique within a root, whatever its entity and scope.
+UTF-8. GlobalStorage compares ids exactly, without normalization, case
+folding, trimming or truncation. For example, `"\u00e9"` and `"e\u0301"`
+identify two records. A string with a lone surrogate is rejected.
 
 An invalid id makes a mutation throw `TypeError('Invalid record id')`. Reads
 (`get`, `has`, `metadata`, `heads`, `record`) return `null`, `false` or `[]`.
@@ -291,13 +297,20 @@ misplaced file, tampering or a hash collision) fails with `ECORRUPT` and never
 overwrites or merges records. The audit chain routes by the 256 bits of the
 slot, so ids with long common prefixes do not build deep routing paths.
 
-This is a pre-release storage format: a root created before string ids is
-refused with `ECORRUPT` "Unsupported storage metadata". There is no migration.
+Use a fresh root for this pre-release format. Opening an earlier record
+format, a legacy Storage root with a `blockchain/` directory or a Replica
+root with a top-level `meta.json` fails with `ECORRUPT` and the message
+"Unsupported storage metadata". There is no migration. Missing or invalid
+metadata in an existing database also raises `ECORRUPT` with a distinct
+diagnostic. Preserve the files for recovery in that case. In browsers the
+current OPFS directory is `globalstorage-<path>`. Earlier unprefixed
+directories are separate and remain untouched.
 
 ### Compound ids
 
-`compoundId(...parts)` builds one id from several strings, for example an
-entity, a scope and an external key:
+`compoundId(...parts)` builds one storage key from several strings.
+When a part identifies an application object, keep that id globally
+unique even when the key also includes the entity and scope.
 
 ```js
 const { compoundId } = require('globalstorage');
@@ -790,6 +803,11 @@ replica, and `age` keeps a revision whose store time is unknown.
 | CRDT causal metadata                          | the record state; never reclaimed                    |
 | Deletion markers                              | the record state or a deletion head; never reclaimed |
 | Audit blocks and checkpoints                  | the storage `retention` option                       |
+
+The journal packs 64 changes per segment. Until a segment fills, intermediate
+changes use up to 62 reusable files. This bounds the bytes rewritten per
+segment at the cost of up to 62 extra reads on open. A missing or damaged
+journal resets its epoch and peers reconcile from the stored records.
 
 Retention compacts a record only once it is settled: every live replica
 holds its last change and, when any uplink is known, one uplink does. A

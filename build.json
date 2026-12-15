@@ -32,6 +32,7 @@
     "conflicts.js",
     "record-auth.js",
     "replicas.js",
+    "publication.js",
     "sync-common.js",
     "sync-transfer.js",
     "sync-export.js",

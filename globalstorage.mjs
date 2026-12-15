@@ -5044,6 +5044,7 @@ const revisionConfig = (entity) =>
 const JOURNAL_FOLDER = 'journal';
 const JOURNAL_DOMAIN = 'gs:journal:1';
 const SEGMENT_ENTRIES = 64;
+const JOURNAL_READ_BATCH = 16;
 const PAGE_BYTES = 1024 * 1024;
 const JOURNAL_DEFAULTS = {
   journalEntries: 2048,
@@ -5055,6 +5056,11 @@ const segmentOf = (seq) => Math.floor((seq - 1) / SEGMENT_ENTRIES);
 
 const segmentName = (segment) => `changes-${segment}.json`;
 
+// The first entry establishes the segment. The last seals it in place.
+// Intermediate writes reuse one file per position across segments. Only
+// an entry matching the current epoch and exact sequence can fill a slot.
+const tailName = (seq) => `changes-tail-${(seq - 1) % SEGMENT_ENTRIES}.json`;
+
 const segmentNumber = (name) => {
   const match = /^changes-(0|[1-9]\d*)\.json$/.exec(name);
   const segment = match ? Number(match[1]) : -1;
@@ -5063,9 +5069,9 @@ const segmentNumber = (name) => {
 
 // A segment keeps each entry's canonical and JSON text, so an append
 // serializes only its own entry
-const entryText = (entry, json = JSON.stringify(entry)) => ({
+const entryText = (entry, json) => ({
   canonical: canonicalItem(entry, 2),
-  json,
+  json: json ?? JSON.stringify(entry),
 });
 
 const segmentChecksum = (epoch, segment, texts) => {
@@ -5152,89 +5158,123 @@ class Journal {
     this.#size = 0;
   }
 
-  async #readSegment(segment) {
-    const text = await this.#files.read(JOURNAL_FOLDER, segmentName(segment));
-    return text === undefined ? null : JSON.parse(text);
-  }
-
-  // A malformed marker is a lost epoch, which resets the journal
-  async #readMarker() {
-    try {
-      return await readJsonState(this.#files, JOURNAL_FOLDER, 'epoch.json');
-    } catch (error) {
-      if (error.code === 'ECORRUPT') return null;
-      throw error;
+  async #readPart(segment, seq = 0) {
+    const name = seq ? tailName(seq) : segmentName(segment);
+    const part = await readJsonState(this.#files, JOURNAL_FOLDER, name);
+    if (part?.epoch !== this.epoch) return null;
+    const { entries, checksum } = part;
+    if (
+      !Array.isArray(entries) ||
+      entries.length === 0 ||
+      entries.length > SEGMENT_ENTRIES ||
+      !entries.every(isJournalEntry)
+    ) {
+      throw codedError('ECORRUPT', 'Invalid journal entries');
     }
+    if (seq) {
+      if (segmentOf(entries[0].seq) < segment) return null;
+      if (entries.length !== 1 || entries[0].seq !== seq) {
+        throw codedError('ECORRUPT', 'Invalid journal tail');
+      }
+    }
+    let texts;
+    try {
+      texts = entries.map((entry) => entryText(entry));
+    } catch (cause) {
+      throw codedError('ECORRUPT', 'Invalid journal content', { cause });
+    }
+    const hash = await segmentChecksum(this.epoch, segment, texts);
+    if (checksum !== hash) {
+      throw codedError('ECORRUPT', 'Journal checksum mismatch');
+    }
+    return { entries, texts };
   }
 
-  async #load(expected) {
-    const marker = await this.#readMarker();
-    const names = await this.#files.list(JOURNAL_FOLDER);
-    const segments = names.map(segmentNumber).filter((n) => n >= 0);
-    segments.sort((a, b) => a - b);
+  // Only the newest segment may be unfinished. Read through the expected
+  // entry and one more slot to detect a journal ahead of the record.
+  async #readSegment(segment, expected) {
+    const part = await this.#readPart(segment);
+    if (!part || segment !== segmentOf(expected)) return part;
+    const end = Math.min(expected + 1, (segment + 1) * SEGMENT_ENTRIES - 1);
+    const lastSeq = part.entries.at(-1).seq;
+    if (segmentOf(lastSeq) !== segment) {
+      throw codedError('ECORRUPT', 'Invalid journal segment');
+    }
+    for (let seq = lastSeq + 1; seq <= end; seq += JOURNAL_READ_BATCH) {
+      const reads = [];
+      const last = Math.min(end, seq + JOURNAL_READ_BATCH - 1);
+      for (let n = seq; n <= last; n++) {
+        reads.push(this.#readPart(segment, n));
+      }
+      const slots = await Promise.all(reads);
+      for (const slot of slots) {
+        if (!slot) continue;
+        part.entries.push(slot.entries[0]);
+        part.texts.push(slot.texts[0]);
+      }
+    }
+    return part;
+  }
+
+  async #restore(segments, expected) {
+    const marker = await readJsonState(
+      this.#files,
+      JOURNAL_FOLDER,
+      'epoch.json',
+    );
+    const { epoch, start } = marker ?? {};
+    if (
+      !isUuid(epoch) ||
+      !Number.isSafeInteger(start) ||
+      start < 0 ||
+      start > expected
+    ) {
+      return false;
+    }
+    this.epoch = epoch;
+    this.sequence = start;
     const oldest = segmentOf(Math.max(1, expected - this.#limit + 1));
     const retained = segments.filter((segment) => segment >= oldest);
-    let isValid = marker !== undefined;
-    try {
-      const state = marker ?? null;
-      this.epoch = state?.epoch ?? '';
-      this.sequence = state?.start ?? 0;
-      const start = this.sequence;
-      if (
-        !isUuid(this.epoch) ||
-        !Number.isSafeInteger(start) ||
-        start < 0 ||
-        start > expected
-      ) {
-        isValid = false;
-      }
-      let hasEntries = false;
-      const reads = isValid ? retained.map((n) => this.#readSegment(n)) : [];
-      const loaded = await Promise.all(reads);
-      for (let i = 0; isValid && i < retained.length; i++) {
-        const segment = retained[i];
-        const contents = loaded[i];
-        if (contents?.epoch !== this.epoch) continue;
-        const { entries, checksum } = contents;
-        const isArray =
-          Array.isArray(entries) &&
-          entries.length > 0 &&
-          entries.length <= SEGMENT_ENTRIES;
-        if (!isArray || !entries.every(isJournalEntry)) {
-          isValid = false;
-          break;
-        }
-        const texts = entries.map((entry) => entryText(entry));
-        const hash = await segmentChecksum(this.epoch, segment, texts);
-        if (checksum !== hash) {
-          isValid = false;
-          break;
-        }
-        if (!hasEntries) {
-          const first = entries[0].seq;
-          // Retention may remove earlier segments, but not a gap inside one.
+    for (let i = 0; i < retained.length; i += JOURNAL_READ_BATCH) {
+      const batch = retained.slice(i, i + JOURNAL_READ_BATCH);
+      const loaded = await Promise.all(
+        batch.map((segment) => this.#readSegment(segment, expected)),
+      );
+      for (let j = 0; j < batch.length; j++) {
+        if (!loaded[j]) continue;
+        const { entries, texts } = loaded[j];
+        const segment = batch[j];
+        // Retention may remove earlier segments, but not a gap inside one.
+        if (this.#lastSegment.length === 0) {
           this.sequence = Math.max(start, segment * SEGMENT_ENTRIES);
-          if (first !== this.sequence + 1) {
-            isValid = false;
-            break;
-          }
-          hasEntries = true;
         }
-        for (let j = 0; j < entries.length; j++) {
-          const entry = entries[j];
-          const isNext = entry.seq === this.sequence + 1;
-          if (!isNext || segmentOf(entry.seq) !== segment) {
-            isValid = false;
-            break;
+        for (let k = 0; k < entries.length; k++) {
+          const entry = entries[k];
+          if (
+            entry.seq !== this.sequence + 1 ||
+            segmentOf(entry.seq) !== segment
+          ) {
+            return false;
           }
-          this.#keep(entry, textCost(texts[j].json));
+          this.#keep(entry, textCost(texts[k].json));
         }
         this.#lastSegment = texts;
       }
-    } catch {
-      isValid = false;
     }
-    if (!isValid || this.sequence !== expected) await this.#reset(expected);
+    return this.sequence === expected;
+  }
+
+  async #load(expected) {
+    const names = await this.#files.list(JOURNAL_FOLDER);
+    const segments = names.map(segmentNumber).filter((n) => n >= 0);
+    segments.sort((a, b) => a - b);
+    let valid = false;
+    try {
+      valid = await this.#restore(segments, expected);
+    } catch (error) {
+      if (error.code !== 'ECORRUPT') throw error;
+    }
+    if (!valid) await this.#reset(expected);
     else await this.#discard(segments);
   }
 
@@ -5247,7 +5287,7 @@ class Journal {
     const names = await this.#files.list(JOURNAL_FOLDER);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      if (segmentNumber(name) >= 0) {
+      if (segmentNumber(name) >= 0 || /^changes-tail-\d+\.json$/.test(name)) {
         await this.#files.remove(JOURNAL_FOLDER, name);
       }
     }
@@ -5289,7 +5329,7 @@ class Journal {
       throw codedError('ECONFLICT', 'Out-of-order journal update');
     }
     // A large mutable delta is optional: readers fall back to the full state
-    const maxEntryBytes = this.#maxBytes / 64;
+    const maxEntryBytes = this.#maxBytes / SEGMENT_ENTRIES;
     let json = JSON.stringify(entry);
     if (entry.delta !== undefined && textCost(json) > maxEntryBytes) {
       entry = { ...entry };
@@ -5307,12 +5347,16 @@ class Journal {
     const before = segmentOf(Math.max(1, this.#earliest));
     const isNewSegment = segment !== segmentOf(this.sequence);
     const previous = isNewSegment ? [] : this.#lastSegment;
-    const texts = previous.concat([entryText(entry, json)]);
+    const item = entryText(entry, json);
+    const tail = previous.length > 0 && entry.seq % SEGMENT_ENTRIES !== 0;
+    const texts = tail ? [item] : previous.concat([item]);
+    const name = tail ? tailName(entry.seq) : segmentName(segment);
     const { epoch } = this;
     const checksum = await segmentChecksum(epoch, segment, texts);
     const text = segmentFile(epoch, texts, checksum);
-    await this.#files.write(JOURNAL_FOLDER, segmentName(segment), text);
-    this.#lastSegment = texts;
+    await this.#files.write(JOURNAL_FOLDER, name, text);
+    if (tail) previous.push(item);
+    else this.#lastSegment = texts;
     this.#keep(entry, bytes);
     const after = segmentOf(Math.max(1, this.#earliest));
     for (let index = before; index < after; index++) {
@@ -5349,9 +5393,9 @@ class Journal {
     const entries = [];
     let seq = cursor.seq;
     let pageBytes = 0;
-    for (const item of this.#items.values()) {
-      const { entry, bytes } = item;
-      if (entry.seq <= seq) continue;
+    // Retention only removes a prefix. A valid cursor can seek directly.
+    while (seq < end.seq) {
+      const { entry, bytes } = this.#items.get(seq + 1);
       if (select(entry)) {
         if (entries.length > 0 && pageBytes + bytes > PAGE_BYTES) break;
         entries.push(entry);
@@ -6100,6 +6144,20 @@ class RecordFiles {
   // the record evicted
   removals(id) {
     return this.#watched.get(recordSlot(id))?.removals ?? 0;
+  }
+
+  // Under a record lock, a watched id changes position on publication,
+  // eviction or removal of a revision. A repeated revision alone cannot
+  // distinguish an evicted record from a new copy.
+  async position(id) {
+    const meta = (await this.inspect(id))?.meta;
+    return `${meta?.seq ?? 0}:${this.removals(id)}`;
+  }
+
+  async hasNode(id, hash) {
+    const folder = nodeFolder(recordSlot(id));
+    const text = await this.#files.read(folder, `${hash}.json`);
+    return text !== undefined;
   }
 
   async listNodes(id) {
@@ -20294,6 +20352,433 @@ class ReplicaProgress {
   }
 }
 
+// publication.js
+
+const STATE_FOLDER = 'state';
+const FRONTIER_FILE = 'frontier.json';
+
+const scopeOf = (command, entity, before) =>
+  before?.meta.scope ?? command.options.scope ?? entity.scope;
+
+const LOCAL_MODES = ['policy', 'evict'];
+
+// A record is local or follows its collection's policy
+const planOf = (command, entity, before, state, isDeleted) => {
+  const options = command.options;
+  const policy = before?.meta.sync ?? options.sync ?? entity.sync;
+  if (policy !== 'local' && policy !== entity.sync) {
+    throw schemaError('Invalid synchronization policy for this entity');
+  }
+  return {
+    id: command.id,
+    entity,
+    scope: scopeOf(command, entity, before),
+    state,
+    deleted: isDeleted,
+    heads: before?.meta.heads ?? [],
+    nodes: [],
+    // This replica's highest dot counter for a versioned snapshot record,
+    // kept before its heads are dropped
+    counter: 0,
+    sync: policy,
+    before,
+    signal: options.signal,
+    evidence: options.evidence,
+    sign: options.sign,
+    proof: options.proof,
+    origin: options.origin ?? 'local',
+    // Policy changes and evictions only rewrite local state
+    mode: LOCAL_MODES.includes(command.op) ? command.op : 'write',
+  };
+};
+
+const auditOperation = (plan, before) => {
+  if (plan.mode === 'evict') return 'evict';
+  if (plan.deleted) return 'delete';
+  return before ? 'update' : 'insert';
+};
+
+const auditPayload = (envelope, before, plan) => {
+  const { meta } = envelope;
+  const payload = auditData({
+    id: meta.id,
+    entity: meta.entity,
+    operation: auditOperation(plan, before),
+    previous: before?.meta.revision ?? null,
+    revision: meta.revision,
+    checksum: plan.mode === 'evict' ? null : meta.checksum,
+    schema: meta.schema,
+    origin: plan.origin,
+    sequence: meta.seq,
+  });
+  if (plan.evidence) payload.evidence = plan.evidence;
+  return payload;
+};
+
+// Local changes and imports publish under the same records lock. The
+// frontier describes one in-flight write. Only the record file decides
+// whether to finish that write or undo its new revision files on recovery.
+class Publication {
+  #files;
+  #records;
+  #chain;
+  #verifyAudit;
+  #report;
+  #clock = 0;
+  #lists = new Set();
+  replica = '';
+  block = null;
+  sequence = 0;
+  eviction = 0;
+  interrupted = null;
+
+  constructor(files, records, options, { chain, verifyAudit, report }) {
+    this.#files = files;
+    this.#records = records;
+    this.#chain = chain;
+    this.#verifyAudit = verifyAudit;
+    this.#report = report;
+    this.journal = new Journal(files, options);
+  }
+
+  tick(latest) {
+    this.#clock = Math.max(this.#clock + 1, Date.now(), latest + 1);
+    return this.#clock;
+  }
+
+  get failure() {
+    return this.interrupted?.error;
+  }
+
+  async openMeta() {
+    const files = this.#files;
+    const meta = await readJsonState(files, STATE_FOLDER, 'meta.json');
+    if (meta !== undefined) {
+      if (
+        !Number.isSafeInteger(meta?.format) ||
+        meta.format < 1 ||
+        !isUuid(meta.replica)
+      ) {
+        throw codedError('ECORRUPT', 'Invalid storage metadata');
+      }
+      if (meta.format !== RECORD_FORMAT) {
+        throw codedError('ECORRUPT', 'Unsupported storage metadata');
+      }
+      this.replica = meta.replica;
+      return;
+    }
+    // Consumers give reset instructions for an incompatible format. A
+    // damaged current root may still contain recoverable records.
+    const entries = await files.measure();
+    const has = (kind, name) =>
+      entries.some((entry) => entry.kind === kind && entry.name === name);
+    if (has('folder', 'records') || has('folder', 'journal')) {
+      throw codedError('ECORRUPT', 'Missing storage metadata');
+    }
+    if (has('file', 'meta.json') || has('folder', 'blockchain')) {
+      throw codedError('ECORRUPT', 'Unsupported storage metadata');
+    }
+    const replica = createUuid();
+    const value = { format: RECORD_FORMAT, replica, created: Date.now() };
+    await writeJsonState(files, STATE_FOLDER, 'meta.json', value);
+    this.replica = replica;
+  }
+
+  async open() {
+    const { edit, kept } = await this.#recover();
+    // No other import survives across opens. Keep the list needed if
+    // recovery itself gets interrupted, until a new frontier replaces it.
+    const files = this.#files;
+    const swept = await files.protect(() => this.#records.sweepStaging(kept));
+    if (kept !== null) this.#lists.add(kept);
+    await files.protect(() => this.journal.load(this.sequence));
+    return { edit, swept };
+  }
+
+  async reload() {
+    this.#records.forget();
+    const { record, edit, kept } = await this.#recover();
+    await this.#dropLists(kept);
+    await this.#files.protect(() => this.journal.reload(this.sequence));
+    return { record, edit };
+  }
+
+  // Only the frontier record is read: generation comes from the frontier.
+  // Reading it may ask the application to resolve a signer, so the repair
+  // that follows is a boundary of its own
+  async #recover() {
+    const files = this.#files;
+    const frontier = await readJsonState(files, STATE_FOLDER, FRONTIER_FILE);
+    if (frontier === undefined) {
+      this.block = null;
+      const audited = await this.#chain(false)?.recordRoot();
+      if (this.sequence || audited) {
+        throw codedError('ECORRUPT', 'Missing publication frontier');
+      }
+      return { record: null, edit: null, kept: null };
+    }
+    if (
+      !isPlainObject(frontier) ||
+      !isRecordId(frontier.id) ||
+      !isDigest(frontier.revision) ||
+      (frontier.previous !== null && !isDigest(frontier.previous)) ||
+      (frontier.block !== null && !isDigest(frontier.block)) ||
+      (frontier.auditBase !== null && !isDigest(frontier.auditBase)) ||
+      !Number.isSafeInteger(frontier.seq) ||
+      frontier.seq < 1 ||
+      !Number.isSafeInteger(frontier.clock) ||
+      frontier.clock < 0 ||
+      !Number.isSafeInteger(frontier.eviction) ||
+      frontier.eviction < 0 ||
+      frontier.eviction >= frontier.seq ||
+      !Array.isArray(frontier.nodes) ||
+      !frontier.nodes.every(isDigest) ||
+      (frontier.staged !== undefined && !isUuid(frontier.staged))
+    ) {
+      throw codedError('ECORRUPT', 'Invalid publication frontier');
+    }
+    const envelope = await this.#records.inspect(frontier.id);
+    if (envelope && envelope.meta.seq > frontier.seq) {
+      throw codedError('ECORRUPT', 'Record is ahead of its frontier');
+    }
+    const isCommitted =
+      frontier.evicted === true
+        ? !envelope
+        : envelope?.meta.seq === frontier.seq;
+    if (
+      !isCommitted &&
+      (envelope?.meta.revision ?? null) !== frontier.previous
+    ) {
+      throw codedError('ECORRUPT', 'Previous record contradicts frontier');
+    }
+    if (
+      isCommitted &&
+      envelope &&
+      (envelope.meta.revision !== frontier.revision ||
+        envelope.meta.audit !== frontier.block)
+    ) {
+      throw codedError('ECORRUPT', 'Record contradicts publication frontier');
+    }
+    this.sequence = isCommitted ? frontier.seq : frontier.seq - 1;
+    const isStaged = !isCommitted && frontier.staged !== undefined;
+    const kept = isStaged ? frontier.staged : null;
+    this.eviction = frontier.eviction;
+    // Advisory: checked when the registry takes it, never failing recovery
+    const hasEdit = isCommitted && frontier.edit !== undefined;
+    const edit = hasEdit ? { id: frontier.id, edit: frontier.edit } : null;
+    if (isCommitted && frontier.evicted) this.eviction = frontier.seq;
+    this.#clock = frontier.clock;
+    const chain = await this.#chain(Boolean(frontier.block));
+    const repair = () => this.#repair(frontier, envelope, isCommitted, chain);
+    this.block = await this.#files.protect(repair);
+    return { record: isCommitted ? envelope : null, edit, kept };
+  }
+
+  async #repair(frontier, envelope, isCommitted, chain) {
+    if (frontier.block) {
+      const verify = (data, block) => {
+        if (
+          block.record !== true ||
+          data?.type !== 'record' ||
+          data.id !== frontier.id ||
+          data.sequence !== frontier.seq ||
+          data.revision !== frontier.revision ||
+          data.previous !== frontier.previous ||
+          (data.operation === 'evict') !== (frontier.evicted === true)
+        ) {
+          throw codedError(
+            'ECORRUPT',
+            'Audit block contradicts publication frontier',
+          );
+        }
+      };
+      await chain.recover(frontier.block, isCommitted, { verify });
+    }
+    const expectedRoot = (isCommitted && frontier.block) || frontier.auditBase;
+    const currentRoot = await chain?.recordRoot();
+    if ((currentRoot ?? null) !== expectedRoot) {
+      throw codedError('ECORRUPT', 'Audit root contradicts the frontier');
+    }
+    await this.#verifyAudit(frontier.id, envelope);
+    // A commit cut before its record write leaves only the nodes it added,
+    // which nothing reaches; a node stored before it is never listed. Those
+    // it moved from an import's staging are named in the staged list
+    if (!isCommitted) {
+      const { id } = frontier;
+      const staged = frontier.staged;
+      const moved = staged
+        ? await this.#records.readStagedList(staged, id)
+        : [];
+      for (const hash of frontier.nodes.concat(moved)) {
+        await this.#records.removeNode(id, hash);
+      }
+    }
+    if (isCommitted && frontier.evicted && frontier.strategy === 'versioned') {
+      await this.#records.purgeNodes(frontier.id);
+    }
+    return expectedRoot;
+  }
+
+  // Best effort: a list left behind is swept by the next open
+  async #dropLists(kept) {
+    for (const stage of [...this.#lists]) {
+      if (stage === kept) continue;
+      try {
+        await this.#records.dropStagedList(stage);
+        this.#lists.delete(stage);
+      } catch (error) {
+        if (error?.code === 'ESTALE' || error?.code === 'ECLOSED') return;
+        this.#report(error);
+      }
+    }
+  }
+
+  // Seal nodes before the first persistent effect. Recovery removes only
+  // newly added nodes. For a single edit, probing the proposed hash avoids
+  // enumerating the record's entire history on every write.
+  async prepareNodes(plan, fields) {
+    const { id, staged } = plan;
+    if (!plan.nodes.length && !staged?.hashes.length) return null;
+    const nodes = [];
+    for (const [hash, node] of plan.nodes) {
+      const text = await this.#records.sealNode(id, hash, node, fields);
+      nodes.push([hash, text]);
+    }
+    if (nodes.length === 1 && !staged) {
+      const hash = nodes[0][0];
+      const exists = await this.#records.hasNode(id, hash);
+      return { nodes, added: exists ? [] : [hash], moved: [] };
+    }
+    const stored = new Set(await this.#records.listNodes(id));
+    const fresh = (hash) => !stored.has(hash);
+    const added = nodes.map(([hash]) => hash).filter(fresh);
+    const moved = staged?.hashes.filter(fresh) ?? [];
+    return { nodes, added, moved };
+  }
+
+  async #publish({ plan, envelope, nodes: changes }, block) {
+    const { id, entity, before, staged } = plan;
+    const { seq } = envelope.meta;
+    const isEvict = plan.mode === 'evict';
+    const { nodes = [], added = [], moved = [] } = changes ?? {};
+    const frontier = {
+      id,
+      seq,
+      previous: before?.meta.revision ?? null,
+      revision: envelope.meta.revision,
+      block,
+      auditBase: this.block,
+      clock: this.#clock,
+      eviction: this.eviction,
+      nodes: added,
+    };
+    if (isEvict) {
+      Object.assign(frontier, { evicted: true, strategy: entity.strategy });
+    }
+    if (plan.edit) frontier.edit = plan.edit;
+    if (moved.length > 0) frontier.staged = staged.stage;
+    const record = isEvict ? null : prepareRecord(envelope, frontier.block);
+    plan.signal?.throwIfAborted();
+    const files = this.#files;
+    if (moved.length > 0) {
+      this.#lists.add(staged.stage);
+      await this.#records.writeStagedList(staged.stage, id, moved);
+    }
+    await writeJsonState(files, STATE_FOLDER, FRONTIER_FILE, frontier);
+    this.block = frontier.block ?? frontier.auditBase;
+    // Every chunk settled before the record write, and a durable root
+    // flushed the record's node folder
+    if (moved.length > 0) {
+      await this.#records.publishStaged(staged.stage, id, moved);
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      const [hash, text] = nodes[i];
+      await this.#records.writeSealedNode(id, hash, text);
+    }
+    if (plan.counter > 0) {
+      await this.#records.saveCounter(id, this.replica, plan.counter);
+    }
+    if (plan.boundaries) {
+      await this.#records.saveBoundaries(id, plan.boundaries);
+    }
+    if (isEvict) {
+      envelope.meta.audit = frontier.block;
+      await this.#records.evict(id, plan.signal);
+    } else {
+      await this.#records.write(record, plan.signal);
+    }
+  }
+
+  async #append(plan, meta, entry) {
+    const { id, entity } = plan;
+    const { seq } = meta;
+    const isLocal = plan.sync === 'local';
+    const { delta, ...details } = entry;
+    const journalEntry = {
+      seq,
+      time: Date.now(),
+      id,
+      entity: entity.name,
+      scope: plan.scope,
+      strategy: entity.strategy,
+      deleted: plan.deleted,
+      local: isLocal,
+      ...details,
+    };
+    if (!isLocal && !entity.encrypt && !meta.proof && delta) {
+      journalEntry.delta = delta;
+    }
+    await this.journal.append(journalEntry);
+    if (plan.mode === 'evict' && entity.strategy === 'versioned') {
+      await this.#records.purgeNodes(id);
+    }
+  }
+
+  // The owner holds one boundary from the frontier through the derived
+  // indexes. A locked signer can fail before any of the write reached disk.
+  async commit(write, index) {
+    const { plan, envelope, entry } = write;
+    const { meta } = envelope;
+    let started = false;
+    const publish = (prepared) => {
+      started = true;
+      return this.#publish(write, prepared?.hash ?? null);
+    };
+    const interrupt = (cause) => {
+      if (cause?.code !== 'ELOCKED' || started) {
+        const message = 'Commit interrupted, verify the persisted revision';
+        const error = codedError('ERECOVER', message, { cause });
+        this.interrupted = { meta, error };
+      }
+      throw cause;
+    };
+    let chain;
+    try {
+      if (meta.audited) chain = await this.#chain(true);
+    } catch (error) {
+      interrupt(error);
+    }
+    const step = async () => {
+      try {
+        if (chain) {
+          const payload = auditPayload(envelope, plan.before, plan);
+          await chain.publishRecord(payload, publish);
+        } else {
+          await publish(null);
+        }
+        await this.#append(plan, meta, entry);
+      } catch (error) {
+        interrupt(error);
+      }
+      this.sequence = meta.seq;
+      if (plan.mode === 'evict') this.eviction = meta.seq;
+      await index();
+    };
+    await this.#files.protect(step, { signal: plan.signal });
+    await this.#dropLists(null);
+  }
+}
+
 // sync-common.js
 
 const SYNC_UNIT = 'globalstorage';
@@ -21267,15 +21752,7 @@ const checkIncoming = (storage, message, before) => {
   return entity;
 };
 
-const receivedPlan = (
-  internals,
-  entity,
-  message,
-  before,
-  state,
-  deleted,
-  access,
-) => {
+const receivedPlan = (entity, message, before, state, deleted, access) => {
   const { id, scope, proof } = message;
   const options = {
     scope,
@@ -21284,7 +21761,7 @@ const receivedPlan = (
     signal: access.signal,
     origin: 'remote',
   };
-  return internals.plan({ id, options }, entity, before, state, deleted);
+  return planOf({ id, options }, entity, before, state, deleted);
 };
 
 // A received copy of the stored state changes nothing unless it adds a proof
@@ -21318,7 +21795,7 @@ const receiveMutable = async (internals, entity, message, before, access) => {
   const isLive = data !== null;
   if (!isLive) access.assert('delete', identity, previous);
   if (data !== null) {
-    internals.checkData(entity, data, previous);
+    validateData(entity, data, previous);
     access.assert('write', identity, data);
   }
   const meta = publicMeta(message);
@@ -21326,15 +21803,7 @@ const receiveMutable = async (internals, entity, message, before, access) => {
   await access.validate(meta, data, previous);
   if (next === state && isCurrent(before, entity, message)) return false;
 
-  const plan = receivedPlan(
-    internals,
-    entity,
-    message,
-    before,
-    next,
-    !isLive,
-    access,
-  );
+  const plan = receivedPlan(entity, message, before, next, !isLive, access);
   const delta = diff(state, next);
   await internals.commit(plan, { kind: 'delta', delta }, previous, data);
   return true;
@@ -21351,16 +21820,8 @@ const receiveImmutable = async (internals, entity, message, before, access) => {
     }
     if (isCurrent(before, entity, message)) return false;
   }
-  internals.checkData(entity, value, null);
-  const plan = receivedPlan(
-    internals,
-    entity,
-    message,
-    before,
-    value,
-    false,
-    access,
-  );
+  validateData(entity, value, null);
+  const plan = receivedPlan(entity, message, before, value, false, access);
   await internals.commit(
     plan,
     { kind: 'record' },
@@ -21518,20 +21979,14 @@ const localParents = async (version, heads, load, search) => {
 };
 
 // Each adopted state is authorized from its own content before it is stored
-const authorizeVersion = async (
-  internals,
-  entity,
-  message,
-  version,
-  access,
-) => {
+const authorizeVersion = async (entity, message, version, access) => {
   const { schema, state } = version;
   const meta = publicMeta(message);
   meta.schema = schema;
   meta.deleted = !state.present;
   const data = state.present ? state.value : null;
   if (state.present) {
-    internals.checkData(entity, data, null);
+    validateData(entity, data, null);
     access.assert('write', meta, data);
   } else {
     access.assert('delete', meta);
@@ -21647,7 +22102,7 @@ const receiveVersions = async (
   const search = { visits: VERSION_SEARCH };
   for (const version of result.fresh) {
     checkHeadDots(version, local);
-    await authorizeVersion(internals, entity, message, version, access);
+    await authorizeVersion(entity, message, version, access);
     const parents = await localParents(version, previous, stored, search);
     const { state, schema, clock } = version;
     const created = await createRevision(
@@ -21675,7 +22130,7 @@ const receiveVersions = async (
   if (isCurrent && !heads.includes(merged.hash)) {
     const version = { schema: merged.node.schema, state: merged.state };
     try {
-      await authorizeVersion(internals, entity, message, version, access);
+      await authorizeVersion(entity, message, version, access);
       pending.set(merged.hash, merged.node);
       states.set(merged.hash, merged.state);
       heads = [merged.hash];
@@ -21691,15 +22146,7 @@ const receiveVersions = async (
   const current = heads.length === 1 ? await stateOf(heads[0]) : null;
   const prior =
     previous.length === 1 ? await reconstruct(previous[0], stored) : null;
-  const plan = receivedPlan(
-    internals,
-    entity,
-    message,
-    before,
-    null,
-    false,
-    access,
-  );
+  const plan = receivedPlan(entity, message, before, null, false, access);
   plan.heads = heads;
   plan.deleted = current?.present === false;
   plan.nodes = Array.from(pending);
@@ -21709,15 +22156,6 @@ const receiveVersions = async (
   const entry = { kind: 'revision', heads };
   await internals.commit(plan, entry, prior?.value ?? null, data);
   return true;
-};
-
-// Where one record stands, read in a storage lock: its commit sequence,
-// and removals of its nodes and its evictions while the caller watches it,
-// which tell an evicted and re-created record apart
-const recordPosition = async (internals, id) => {
-  const meta = (await internals.records.inspect(id))?.meta;
-  const removals = internals.records.removals(id);
-  return `${meta?.seq ?? 0}:${removals}`;
 };
 
 // Receives an offered history as the exporter walks it: deepest first and
@@ -21968,7 +22406,7 @@ class RevisionImport {
     if (!state.present) {
       access.assert('delete', meta);
     } else if (schema === entity.version) {
-      internal.checkData(entity, data);
+      validateData(entity, data);
       await internal.validateData(entity, data, null);
     }
     await access.validate(meta, copyJson(data), null);
@@ -22033,7 +22471,7 @@ class RevisionImport {
     const isGranted = this.access.hasValidator !== false;
     const position = isGranted
       ? async () => canonical([internal.sequence(), internal.history()])
-      : () => recordPosition(internal, message.id);
+      : () => internal.records.position(message.id);
     const validation = external
       ? await this.guard(internal.observe, position)
       : null;
@@ -22134,7 +22572,7 @@ class RevisionImport {
     if (heads.length === 1 && heads[0] !== currentHash) {
       current = (await rebuild(heads[0])).state;
     }
-    const plan = receivedPlan(internal, entity, message, before, null, false, {
+    const plan = receivedPlan(entity, message, before, null, false, {
       ...this.access,
       signal: this.signal,
     });
@@ -22336,7 +22774,7 @@ const prepareImport = async (storage, message, access, signal, options) => {
   // commits, removals of its nodes and evictions fence them
   const isLocal = isFenced && access.hasValidator === false;
   const position = isLocal
-    ? () => recordPosition(internals, message.id)
+    ? () => internals.records.position(message.id)
     : async () => storePosition();
   if (isLocal) internals.records.watch(message.id);
   try {
@@ -24375,7 +24813,7 @@ class Synchronization {
 
 // storage.js
 
-// A protected value is published only in the key session it was read in
+// An edit on the frontier can settle a registration after a crash.
 const isFrontierEdit = (edit) =>
   isPlainObject(edit) &&
   Object.keys(edit).length === 2 &&
@@ -24397,9 +24835,7 @@ const VALIDATION_ATTEMPTS = 8;
 const RESTART_VALIDATION = Symbol('restart validation');
 
 const DEFAULT_ROOT = 'gs';
-const STATE_FOLDER = 'state';
 const CHECKPOINT_KEY = 'audit-checkpoint';
-const FRONTIER_FILE = 'frontier.json';
 const INTERRUPTED_READ = Symbol('interrupted read');
 const RETAIN_LIMIT = 256;
 const MAX_RETAIN = 4096;
@@ -24442,41 +24878,6 @@ const closedBy = (reason) =>
     : storageClosed();
 
 const commandOf = (op, id, data, options) => ({ op, id, data, options });
-
-const scopeOf = (command, entity, before) =>
-  before?.meta.scope ?? command.options.scope ?? entity.scope;
-
-const LOCAL_MODES = ['policy', 'evict'];
-
-// A record is local or follows its collection's policy
-const planOf = (command, entity, before, state, isDeleted) => {
-  const options = command.options;
-  const policy = before?.meta.sync ?? options.sync ?? entity.sync;
-  if (policy !== 'local' && policy !== entity.sync) {
-    throw schemaError('Invalid synchronization policy for this entity');
-  }
-  return {
-    id: command.id,
-    entity,
-    scope: scopeOf(command, entity, before),
-    state,
-    deleted: isDeleted,
-    heads: before?.meta.heads ?? [],
-    nodes: [],
-    // This replica's highest dot counter for a versioned snapshot record,
-    // kept before its heads are dropped
-    counter: 0,
-    sync: policy,
-    before,
-    signal: options.signal,
-    evidence: options.evidence,
-    sign: options.sign,
-    proof: options.proof,
-    origin: options.origin ?? 'local',
-    // Policy changes and evictions only rewrite local state
-    mode: LOCAL_MODES.includes(command.op) ? command.op : 'write',
-  };
-};
 
 // An unchanged record still commits to upgrade, add evidence or add a proof
 const forcesCommit = (command, before) =>
@@ -24529,12 +24930,6 @@ const nextVersionHeads = async (heads, created, load) => {
   const nodes = [[created.hash, created.node]];
   for (const hash of heads) nodes.push([hash, await load(hash)]);
   return versionHeads(nodes);
-};
-
-const auditOperation = (plan, before) => {
-  if (plan.mode === 'evict') return 'evict';
-  if (plan.deleted) return 'delete';
-  return before ? 'update' : 'insert';
 };
 
 const changedKeys = (before, after) => {
@@ -24652,23 +25047,6 @@ const mutableChanges = (command, current) => {
   return result;
 };
 
-const auditPayload = (envelope, before, plan) => {
-  const { meta } = envelope;
-  const payload = auditData({
-    id: meta.id,
-    entity: meta.entity,
-    operation: auditOperation(plan, before),
-    previous: before?.meta.revision ?? null,
-    revision: meta.revision,
-    checksum: plan.mode === 'evict' ? null : meta.checksum,
-    schema: meta.schema,
-    origin: plan.origin,
-    sequence: meta.seq,
-  });
-  if (plan.evidence) payload.evidence = plan.evidence;
-  return payload;
-};
-
 // A declared kind wins; an undeclared field keeps the kind it already has
 const fieldKind = (entity, state, field, fallback) => {
   const declared = entity.fields.get(field)?.crdt;
@@ -24743,7 +25121,7 @@ const mergeIndexUsage = (found) => {
 class Storage {
   #files = null;
   #records = null;
-  #journal = null;
+  #publication = null;
   #progress = null;
   #entities = null;
   #indexes = null;
@@ -24759,13 +25137,7 @@ class Storage {
   #sync = null;
   #internals = null;
   #schema = null;
-  #replica = '';
-  #sequence = 0;
   #history = 0;
-  #eviction = 0;
-  #clock = 0;
-  #frontierBlock = null;
-  #failure = null;
   #opening = null;
   #ownsFiles = false;
   #closing = null;
@@ -24785,19 +25157,10 @@ class Storage {
   #edits = null;
   #annotations = null;
   #options = null;
-  #interrupted = null;
-  // The edit session that the last committed write moved, from the
-  // publication frontier, until the registry has it
-  #frontierEdit = null;
-  // The staged list an interrupted publication names, kept from the sweep
-  #stagedList = null;
-  // Staged lists this process wrote, until a commit or a recovery no
-  // longer needs them; the sweep on open takes those of earlier processes
-  #lists = new Set();
   // Record reads for queries and index builds. Callers hold the record lock;
   // a scan given `observe` takes it for each batch instead.
   #source = {
-    generation: () => this.#sequence,
+    generation: () => this.#publication.sequence,
     getMany: (ids) => Promise.all(ids.map((id) => this.#queryRead(id))),
     scan: (filter, observe) => this.#scanRecords(filter, observe),
   };
@@ -24831,7 +25194,11 @@ class Storage {
       verifyRecord: (envelope) => this.#verifyProof(envelope),
       verifyAudit: (id, envelope) => this.#verifyAudit(id, envelope),
     });
-    this.#journal = new Journal(files, options);
+    this.#publication = new Publication(files, this.#records, options, {
+      chain: (required) => (required ? this.#ensureChain() : this.#chain),
+      verifyAudit: (id, envelope) => this.#verifyAudit(id, envelope),
+      report: (error) => this.#emit('error', error),
+    });
     this.#annotations = new ConflictAnnotations(files, {
       onError: (error) => this.#emit('error', error),
     });
@@ -24928,48 +25295,26 @@ class Storage {
   // owner between two of them finds what a crash there would leave
   async #open() {
     const files = this.#files;
-    await files.protect(() => this.#openMeta());
-    this.#indexes.backend.replica = this.#replica;
+    await files.protect(() => this.#publication.openMeta());
+    this.#indexes.backend.replica = this.#publication.replica;
     if (await this.#opensChain()) await this.#ensureChain();
     await this.#checkpoints?.requireTail();
-    await this.#recover();
-    // No import of an earlier owner survives it: its staging goes before
-    // this one takes any position, but for the list recovery still needs
-    const kept = this.#stagedList;
-    const swept = await files.protect(() => this.#records.sweepStaging(kept));
-    // The next commit's frontier no longer needs the kept list
-    if (kept !== null) this.#lists.add(kept);
-    await files.protect(() => this.#journal.load(this.#sequence));
+    const { edit, swept } = await this.#publication.open();
     const problems = await this.#progress.load();
     problems.push(...swept);
     this.#edits = new EditRegistry(files, {
-      replica: this.#replica,
+      replica: this.#publication.replica,
       changed: (target) => this.#editingChanged(target),
       onError: (error) => this.#emit('error', error),
     });
     const damaged = await files.protect(() => this.#edits.load());
     problems.push(...damaged);
-    await this.#settleEdit(problems);
+    await this.#settleEdit(edit, problems);
     await this.#indexes.adopt();
     this.#createCollections();
     // Reported once the caller can listen: damaged progress opens anyway
     if (problems.length > 0) this.#reportLater(problems);
     return this;
-  }
-
-  async #openMeta() {
-    const meta = await readJsonState(this.#files, STATE_FOLDER, 'meta.json');
-    if (meta) {
-      if (meta.format !== RECORD_FORMAT || !isUuid(meta.replica)) {
-        throw codedError('ECORRUPT', 'Unsupported storage metadata');
-      }
-      this.#replica = meta.replica;
-      return;
-    }
-    this.#replica = createUuid();
-    const created = Date.now();
-    const value = { format: RECORD_FORMAT, replica: this.#replica, created };
-    await writeJsonState(this.#files, STATE_FOLDER, 'meta.json', value);
   }
 
   // System entities open the chain lazily, on their first audited write
@@ -25010,7 +25355,7 @@ class Storage {
       keyStore,
       retention: this.#options.retention,
       retainBlock: async (hash, data, isRecord) => {
-        if (hash === this.#frontierBlock) return true;
+        if (hash === this.#publication.block) return true;
         if (data?.type === 'invocation' || data?.evidence) return true;
         if (!isRecord) return false;
         const latest = await chain.latestRecord(data.id);
@@ -25028,133 +25373,13 @@ class Storage {
     return chain;
   }
 
-  // Only the frontier record is read: generation comes from the frontier.
-  // Reading it may ask the application to resolve a signer, so the repair
-  // that follows is a boundary of its own
-  async #recover() {
-    const files = this.#files;
-    const frontier = await readJsonState(files, STATE_FOLDER, FRONTIER_FILE);
-    if (frontier === undefined) {
-      this.#frontierBlock = null;
-      const audited = await this.#chain?.recordRoot();
-      if (this.#sequence || audited) {
-        throw codedError('ECORRUPT', 'Missing publication frontier');
-      }
-      return null;
-    }
-    if (
-      !isPlainObject(frontier) ||
-      !isRecordId(frontier.id) ||
-      !isDigest(frontier.revision) ||
-      (frontier.previous !== null && !isDigest(frontier.previous)) ||
-      (frontier.block !== null && !isDigest(frontier.block)) ||
-      (frontier.auditBase !== null && !isDigest(frontier.auditBase)) ||
-      !Number.isSafeInteger(frontier.seq) ||
-      frontier.seq < 1 ||
-      !Number.isSafeInteger(frontier.clock) ||
-      frontier.clock < 0 ||
-      !Number.isSafeInteger(frontier.eviction) ||
-      frontier.eviction < 0 ||
-      frontier.eviction >= frontier.seq ||
-      !Array.isArray(frontier.nodes) ||
-      !frontier.nodes.every(isDigest) ||
-      (frontier.staged !== undefined && !isUuid(frontier.staged))
-    ) {
-      throw codedError('ECORRUPT', 'Invalid publication frontier');
-    }
-    const envelope = await this.#records.inspect(frontier.id);
-    if (envelope && envelope.meta.seq > frontier.seq) {
-      throw codedError('ECORRUPT', 'Record is ahead of its frontier');
-    }
-    const isCommitted =
-      frontier.evicted === true
-        ? !envelope
-        : envelope?.meta.seq === frontier.seq;
-    if (
-      !isCommitted &&
-      (envelope?.meta.revision ?? null) !== frontier.previous
-    ) {
-      throw codedError('ECORRUPT', 'Previous record contradicts frontier');
-    }
-    if (
-      isCommitted &&
-      envelope &&
-      (envelope.meta.revision !== frontier.revision ||
-        envelope.meta.audit !== frontier.block)
-    ) {
-      throw codedError('ECORRUPT', 'Record contradicts publication frontier');
-    }
-    this.#sequence = isCommitted ? frontier.seq : frontier.seq - 1;
-    const isStaged = !isCommitted && frontier.staged !== undefined;
-    this.#stagedList = isStaged ? frontier.staged : null;
-    this.#eviction = frontier.eviction;
-    // Advisory: checked when the registry takes it, never failing recovery
-    const hasEdit = isCommitted && frontier.edit !== undefined;
-    this.#frontierEdit = hasEdit
-      ? { id: frontier.id, edit: frontier.edit }
-      : null;
-    if (isCommitted && frontier.evicted) this.#eviction = frontier.seq;
-    this.#clock = frontier.clock;
-    if (frontier.block) await this.#ensureChain();
-    const repair = () => this.#repair(frontier, envelope, isCommitted);
-    this.#frontierBlock = await this.#files.protect(repair);
-    return isCommitted ? envelope : null;
-  }
-
-  async #repair(frontier, envelope, isCommitted) {
-    if (frontier.block) {
-      const verify = (data, block) => {
-        if (
-          block.record !== true ||
-          data?.type !== 'record' ||
-          data.id !== frontier.id ||
-          data.sequence !== frontier.seq ||
-          data.revision !== frontier.revision ||
-          data.previous !== frontier.previous ||
-          (data.operation === 'evict') !== (frontier.evicted === true)
-        ) {
-          throw codedError(
-            'ECORRUPT',
-            'Audit block contradicts publication frontier',
-          );
-        }
-      };
-      await this.#chain.recover(frontier.block, isCommitted, { verify });
-    }
-    const expectedRoot = (isCommitted && frontier.block) || frontier.auditBase;
-    const currentRoot = await this.#chain?.recordRoot();
-    if ((currentRoot ?? null) !== expectedRoot) {
-      throw codedError('ECORRUPT', 'Audit root contradicts the frontier');
-    }
-    await this.#verifyAudit(frontier.id, envelope);
-    // A commit cut before its record write leaves only the nodes it added,
-    // which nothing reaches; a node stored before it is never listed. Those
-    // it moved from an import's staging are named in the staged list
-    if (!isCommitted) {
-      const { id } = frontier;
-      const staged = this.#stagedList;
-      const moved = staged
-        ? await this.#records.readStagedList(staged, id)
-        : [];
-      for (const hash of frontier.nodes.concat(moved)) {
-        await this.#records.removeNode(id, hash);
-      }
-    }
-    if (isCommitted && frontier.evicted && frontier.strategy === 'versioned') {
-      await this.#records.purgeNodes(frontier.id);
-    }
-    return expectedRoot;
-  }
-
   // A crash, or an interruption, between a committed write and its session
   // file leaves the session on its previous base, an ancestor of the head
   // it wrote: the next write would conflict with its own previous one. The
   // frontier names the session and its new base; a failure is reported
   // The field is advisory: one that is malformed, or names nodes the
   // record does not hold, is ignored and reported
-  async #settleEdit(problems = null) {
-    const found = this.#frontierEdit;
-    this.#frontierEdit = null;
+  async #settleEdit(found, problems = null) {
     if (!found || !this.#edits) return;
     const { id, edit } = found;
     try {
@@ -25176,37 +25401,14 @@ class Storage {
     }
   }
 
-  // Best effort: a list left behind is swept by the next open
-  async #dropLists(kept) {
-    for (const stage of [...this.#lists]) {
-      if (stage === kept) continue;
-      try {
-        await this.#records.dropStagedList(stage);
-        this.#lists.delete(stage);
-      } catch (error) {
-        if (error?.code === 'ESTALE' || error?.code === 'ECLOSED') return;
-        this.#emit('error', error);
-      }
-    }
-  }
-
-  // Committed state is read again after an interrupted commit
-  async #reload() {
-    this.#records.forget();
-    const record = await this.#recover();
-    await this.#dropLists(this.#stagedList);
-    await this.#settleEdit();
-    await this.#files.protect(() => this.#journal.reload(this.#sequence));
-    return record;
-  }
-
   async #resumeInterrupted() {
-    if (!this.#failure) return;
-    const missed = this.#interrupted;
-    const record = await this.#reload();
+    const publication = this.#publication;
+    const { meta: missed } = publication.interrupted;
+    const { record, edit } = await publication.reload();
+    await this.#settleEdit(edit);
     // Recover may set the sequence before a journal repair fails. Keep the
     // intended sequence and eviction metadata through retries.
-    const committed = this.#sequence === missed.seq;
+    const committed = publication.sequence === missed.seq;
     const meta = record?.meta ?? missed;
     let data = null;
     // Recovery holds no key: an encrypted record's private index is built
@@ -25214,21 +25416,19 @@ class Storage {
     const isSealed = Boolean(record) && !Object.hasOwn(record, 'state');
     const session = this.#keys.session;
     if (committed) {
-      const { id, entity, seq: generation } = meta;
+      const { entity } = meta;
       if (isSealed) {
         this.#privateIndexes.get(entity)?.invalidate();
       } else if (record && !meta.deleted && !isConflicted(meta)) {
         data = await this.#materialize(record);
       }
-      const change = { id, entity, generation, after: data };
-      await this.#files.protect(() => this.#applyIndexes(change, session));
+      await this.#files.protect(() => this.#applyIndexes(meta, data, session));
     }
-    this.#interrupted = null;
-    this.#failure = null;
+    publication.interrupted = null;
     if (committed) {
       const isMetaOnly = isSealed || !this.#isCurrent(session, meta.entity);
       this.#notify(meta, null, data, 'recovery', isMetaOnly);
-      this.#emit('recover', { generation: this.#sequence });
+      this.#emit('recover', { generation: publication.sequence });
     }
   }
 
@@ -25244,7 +25444,7 @@ class Storage {
   }
 
   get replica() {
-    return this.#replica;
+    return this.#publication.replica;
   }
 
   get schema() {
@@ -25283,7 +25483,7 @@ class Storage {
   }
 
   get generation() {
-    return this.#sequence;
+    return this.#publication.sequence;
   }
 
   collection(name) {
@@ -25337,10 +25537,11 @@ class Storage {
   // Serialize writes and exclude readers during publication.
   async #write(operation) {
     this.#assertOpen();
-    const failedAtEntry = this.#failure;
+    const failedAtEntry = this.#publication.failure;
     const write = this.#files.lock('records', 'exclusive', async () => {
-      if (this.#failure) {
-        if (this.#failure !== failedAtEntry) throw this.#failure;
+      const failure = this.#publication.failure;
+      if (failure) {
+        if (failure !== failedAtEntry) throw failure;
         await this.#resumeInterrupted();
       }
       return operation();
@@ -25379,7 +25580,7 @@ class Storage {
       try {
         await result.validate();
         const published = await this.#write(async () => {
-          const current = await this.#recordFence(id);
+          const current = await this.#records.position(id);
           if (fence !== current) {
             if (attempt < VALIDATION_ATTEMPTS) return RESTART_VALIDATION;
             throw conflictError(
@@ -25397,22 +25598,10 @@ class Storage {
     }
   }
 
-  // What a staged write of the record depends on besides its arguments:
-  // the record's commit sequence (writes, deletion, policy) and, while it
-  // is watched, removals of its nodes and its evictions, which also tell
-  // an evicted and re-created record from an untouched one. Evictions of
-  // other records leave it standing
-  async #recordFence(id) {
-    const meta = (await this.#records.inspect(id))?.meta;
-    const removals = this.#records.removals(id);
-    return `${meta?.seq ?? 0}:${removals}`;
-  }
-
-  // Counts removals of the record's nodes from now on; the caller unwatches
   async #watchFence(id) {
     this.#records.watch(id);
     try {
-      return await this.#recordFence(id);
+      return await this.#records.position(id);
     } catch (error) {
       this.#records.unwatch(id);
       throw error;
@@ -25422,16 +25611,15 @@ class Storage {
   async #observe(operation) {
     this.#assertOpen();
     const read = this.#files.lock('records', 'shared', () =>
-      this.#failure ? INTERRUPTED_READ : operation(),
+      this.#publication.failure ? INTERRUPTED_READ : operation(),
     );
     const result = await this.#admit(read);
     return result === INTERRUPTED_READ ? this.#write(operation) : result;
   }
 
   #stamp(state) {
-    const latest = latestTime(state) + 1;
-    this.#clock = Math.max(this.#clock + 1, Date.now(), latest);
-    return { time: this.#clock, replica: this.#replica };
+    const time = this.#publication.tick(latestTime(state));
+    return { time, replica: this.#publication.replica };
   }
 
   async #snapshot(envelope, revision) {
@@ -25723,8 +25911,10 @@ class Storage {
       const completed = [];
       for (let i = 0; i < commands.length; i++) {
         const item = commands[i];
-        if (!MUTATIONS.includes(item.op)) {
-          throw new TypeError(`Unknown mutation ${item.op}`);
+        if (!MUTATIONS.includes(item?.op)) {
+          const error = new TypeError(`Unknown mutation ${item?.op}`);
+          error.completed = completed;
+          throw error;
         }
         const id = item.id ?? (item.op === 'insert' ? createUuid() : '');
         const settings = { ...item.options, signal: options.signal };
@@ -26136,8 +26326,11 @@ class Storage {
         clock = { dot: null, seen: joinClocks(...clocks) };
       } else {
         let issued = options.issued;
-        issued ??= await this.#records.counter(identity.id, this.#replica);
-        clock = nextClock(clocks, clocks, this.#replica, issued);
+        issued ??= await this.#records.counter(
+          identity.id,
+          this.#publication.replica,
+        );
+        clock = nextClock(clocks, clocks, this.#publication.replica, issued);
       }
     }
     const { state } = decision;
@@ -26179,8 +26372,13 @@ class Storage {
     const seenOf = async (hash) => (await load(hash)).clock.seen;
     const parentClocks = await Promise.all(parents.map(seenOf));
     const headClocks = await Promise.all(heads.map(seenOf));
-    const issued = await this.#records.counter(id, this.#replica);
-    return nextClock(parentClocks, headClocks, this.#replica, issued);
+    const issued = await this.#records.counter(id, this.#publication.replica);
+    return nextClock(
+      parentClocks,
+      headClocks,
+      this.#publication.replica,
+      issued,
+    );
   }
 
   async #commit(plan, entry, previous, data) {
@@ -26192,7 +26390,7 @@ class Storage {
       data = null;
     }
     plan.signal?.throwIfAborted();
-    const seq = this.#sequence + 1;
+    const seq = this.#publication.sequence + 1;
     const fields = {
       id,
       entity: entity.name,
@@ -26244,25 +26442,18 @@ class Storage {
       return before.meta.revision;
     }
     const envelope = isEvict
-      ? { meta: { ...before.meta, seq, deleted: true, sync: 'local' } }
+      ? {
+          meta: {
+            ...before.meta,
+            seq,
+            deleted: true,
+            sync: 'local',
+            audited: fields.audited,
+          },
+        }
       : await this.#records.createEnvelope(fields, plan.state, prepared.text);
     if (data !== null) await this.#checkUnique(entity, id, data, plan.scope);
-    // Nodes are sealed before publication: a locked key fails the commit
-    // before its first persistent effect
-    const nodes = [];
-    for (const [hash, node] of plan.nodes) {
-      const text = await this.#records.sealNode(id, hash, node, fields);
-      nodes.push([hash, text]);
-    }
-    const stored = await this.#storedNodes(id, nodes, plan.staged);
-    const added = nodes
-      .map(([hash]) => hash)
-      .filter((hash) => !stored.has(hash));
-    // Staged nodes an import validated: the frontier names their list
-    const staged = plan.staged ?? null;
-    const moved = staged
-      ? staged.hashes.filter((hash) => !stored.has(hash))
-      : [];
+    const nodes = await this.#publication.prepareNodes(plan, fields);
     // Annotated before the commit that leaves competing heads: a crash can
     // leave a stale annotation, which readers drop, but never lose one
     const isConflict =
@@ -26270,120 +26461,8 @@ class Storage {
     const annotation = isConflict
       ? await this.#annotateConflict(plan, before?.meta ?? fields)
       : null;
-    let isPublishing = false;
-    const publish = async (prepared) => {
-      isPublishing = true;
-      const frontier = {
-        id,
-        seq,
-        previous: before?.meta.revision ?? null,
-        revision: envelope.meta.revision,
-        block: prepared ? prepared.hash : null,
-        auditBase: this.#frontierBlock,
-        clock: this.#clock,
-        eviction: this.#eviction,
-        nodes: added,
-      };
-      if (isEvict) {
-        Object.assign(frontier, { evicted: true, strategy: entity.strategy });
-      }
-      if (plan.edit) frontier.edit = plan.edit;
-      if (moved.length > 0) frontier.staged = staged.stage;
-      const record = isEvict ? null : prepareRecord(envelope, frontier.block);
-      plan.signal?.throwIfAborted();
-      const files = this.#files;
-      if (moved.length > 0) {
-        this.#lists.add(staged.stage);
-        await this.#records.writeStagedList(staged.stage, id, moved);
-      }
-      await writeJsonState(files, STATE_FOLDER, FRONTIER_FILE, frontier);
-      this.#frontierBlock = frontier.block ?? frontier.auditBase;
-      // Every chunk settled before the record write, and a durable root
-      // flushed the record's node folder
-      if (moved.length > 0) {
-        await this.#records.publishStaged(staged.stage, id, moved);
-      }
-      for (let i = 0; i < nodes.length; i++) {
-        const [hash, text] = nodes[i];
-        await this.#records.writeSealedNode(id, hash, text);
-      }
-      if (plan.counter > 0) {
-        await this.#records.saveCounter(id, this.#replica, plan.counter);
-      }
-      if (plan.boundaries) {
-        await this.#records.saveBoundaries(id, plan.boundaries);
-      }
-      if (isEvict) {
-        envelope.meta.audit = frontier.block;
-        await this.#records.evict(id, plan.signal);
-      } else {
-        await this.#records.write(record, plan.signal);
-      }
-    };
-    const interrupt = (error) => {
-      this.#failure = codedError(
-        'ERECOVER',
-        'Commit interrupted, verify the persisted revision',
-      );
-      this.#failure.cause = error;
-      this.#interrupted = envelope.meta;
-      return error;
-    };
-    let chain = null;
-    try {
-      if (fields.audited) chain = await this.#ensureChain();
-    } catch (error) {
-      if (error?.code === 'ELOCKED') throw error;
-      throw interrupt(error);
-    }
-    const publication = async () => {
-      if (chain) {
-        const payload = auditPayload(envelope, before, plan);
-        await chain.publishRecord(payload, publish);
-      } else {
-        await publish(null);
-      }
-      const isLocal = plan.sync === 'local';
-      const { delta, ...details } = entry;
-      const journalEntry = {
-        seq,
-        time: Date.now(),
-        id,
-        entity: entity.name,
-        scope: plan.scope,
-        strategy: entity.strategy,
-        deleted: plan.deleted,
-        local: isLocal,
-        ...details,
-      };
-      if (!isLocal && !entity.encrypt && !fields.proof && delta) {
-        journalEntry.delta = delta;
-      }
-      await this.#journal.append(journalEntry);
-      if (isEvict && entity.strategy === 'versioned') {
-        await this.#records.purgeNodes(id);
-      }
-    };
-    // From the frontier to the index: one boundary, so a new owner sees the
-    // commit whole or recovers it from the frontier as after a crash
-    // A locked block signer fails before the frontier write: nothing of
-    // the commit persisted, so it is not an interrupted commit
-    const step = async () => {
-      try {
-        await publication();
-      } catch (error) {
-        if (error?.code === 'ELOCKED' && !isPublishing) throw error;
-        throw interrupt(error);
-      }
-      this.#sequence = seq;
-      if (isEvict) this.#eviction = seq;
-      const change = { id, entity: entity.name, generation: seq, after: data };
-      await this.#applyIndexes(change, session);
-    };
-    await this.#files.protect(step, { signal: plan.signal });
-    // Lists are written only inside commits, which this lock serializes: a
-    // committed frontier needs none of them
-    await this.#dropLists(null);
+    const index = () => this.#applyIndexes(envelope.meta, data, session);
+    await this.#publication.commit({ plan, envelope, entry, nodes }, index);
     await this.#markSequence(seq);
     const wasConflict = (before?.meta.heads?.length ?? 0) > 1;
     if (wasConflict && !isConflict) await this.#clearConflict(id);
@@ -26393,16 +26472,6 @@ class Storage {
     this.#notify(envelope.meta, previous, data, plan.origin, isMetaOnly);
     if (annotation) await this.#conflictChanged(envelope.meta, annotation);
     return envelope.meta.revision;
-  }
-
-  // The nodes a commit stores that the record does not hold yet are named
-  // before they are written: recovery of a commit cut before its record
-  // write removes exactly them. A node already stored may be a kept base or
-  // history that only other nodes reach, so it is neither listed nor moved
-  async #storedNodes(id, nodes, staged) {
-    const isAdding = nodes.length > 0 || staged?.hashes.length > 0;
-    if (!isAdding) return new Set();
-    return new Set(await this.#records.listNodes(id));
   }
 
   // Origins come from the write or the import; a version's dot also tells
@@ -26416,7 +26485,10 @@ class Storage {
         let node = fresh.get(head);
         node ??= await this.#records.readNode(plan.id, head, meta);
         const dot = node?.clock.dot;
-        if (dot) origins[head] = dot[0] === this.#replica ? 'local' : 'remote';
+        if (dot) {
+          origins[head] =
+            dot[0] === this.#publication.replica ? 'local' : 'remote';
+        }
       }
     }
     const stale = plan.stale === true;
@@ -26584,7 +26656,9 @@ class Storage {
 
   // The shared index follows every commit to keep its generation current.
   // A private index takes values only of the current key session
-  async #applyIndexes(change, session = this.#keys.session) {
+  async #applyIndexes(meta, after, session) {
+    const { id, entity, seq: generation } = meta;
+    const change = { id, entity, generation, after };
     await this.#indexes.apply(change);
     const indexes = this.#privateIndexes.get(change.entity);
     if (!indexes) return;
@@ -26829,11 +26903,14 @@ class Storage {
   // they are dropped is their counter kept, never ahead of a committed head
   async #ownCounter(meta) {
     const { id, heads } = meta;
-    let counter = await this.#records.counter(id, this.#replica);
+    let counter = await this.#records.counter(id, this.#publication.replica);
     for (const hash of heads) {
       const node = await this.#records.readNode(id, hash, meta);
       if (!node) throw codedError('ECORRUPT', 'Missing version head');
-      counter = Math.max(counter, clockCounter(node.clock.seen, this.#replica));
+      counter = Math.max(
+        counter,
+        clockCounter(node.clock.seen, this.#publication.replica),
+      );
     }
     return counter;
   }
@@ -26843,8 +26920,11 @@ class Storage {
   async #mergeVersions(identity, heads, left, right, load) {
     const nodes = await Promise.all(heads.map(load));
     const clocks = nodes.map((node) => node.clock.seen);
-    const issued = await this.#records.counter(identity.id, this.#replica);
-    const dot = nextDot(clocks, this.#replica, issued);
+    const issued = await this.#records.counter(
+      identity.id,
+      this.#publication.replica,
+    );
+    const dot = nextDot(clocks, this.#publication.replica, issued);
     return mergeVersions(identity, left, right, load, dot);
   }
 
@@ -27161,10 +27241,10 @@ class Storage {
     let cursor;
     const readBatch = async () => {
       // Discard prefetched bytes across commits before caching record bodies.
-      if (generation !== this.#sequence) {
+      if (generation !== this.#publication.sequence) {
         await cursor?.return();
         cursor = this.#records.scan(after, true);
-        generation = this.#sequence;
+        generation = this.#publication.sequence;
       }
       const rows = [];
       for (let n = 0; n < 32; n++) {
@@ -27212,7 +27292,7 @@ class Storage {
     const { signal } = options;
     const mark = async () => {
       if (this.#closing) throw this.#closedError();
-      if (this.#failure) throw this.#failure;
+      if (this.#publication.failure) throw this.#publication.failure;
       const marked = new Set();
       let audited = 0;
       for await (const { meta, text } of this.#records.scan('', true)) {
@@ -27456,12 +27536,12 @@ class Storage {
       access?.canRead !== undefined && access.hasReadFilter !== false;
     const hasCallback = hasValidate || hasFilter;
     const position = async () => {
-      if (hasCallback) return `${this.#sequence}`;
+      if (hasCallback) return `${this.#publication.sequence}`;
       const seqs = [];
       for (const [key] of observed) {
         seqs.push((await this.#records.inspect(key))?.meta.seq ?? 0);
       }
-      seqs.push(await this.#recordFence(id));
+      seqs.push(await this.#records.position(id));
       return seqs.join(':');
     };
     const isEncrypted = (meta) =>
@@ -27581,22 +27661,20 @@ class Storage {
       signal: this.#lifetime.signal,
       assertOpen: () => this.#assertOpen(),
       records: this.#records,
-      journal: this.#journal,
+      journal: this.#publication.journal,
       write: (operation) => this.#write(operation),
       observe: (operation) => this.#observe(operation),
-      replica: () => this.#replica,
-      sequence: () => this.#sequence,
+      replica: () => this.#publication.replica,
+      sequence: () => this.#publication.sequence,
       history: () => this.#history,
-      eviction: () => this.#eviction,
+      eviction: () => this.#publication.eviction,
       entities: this.#entities,
-      plan: planOf,
       commit: (plan, entry, previous, data) =>
         this.#commit(plan, entry, previous, data),
       retainLater: (id) => this.#retainLater(id),
       materialize: (envelope, revision) =>
         this.#materialize(envelope, revision),
       emit: (name, event) => this.#emit(name, event),
-      checkData: validateData,
       hasValidator: this.#validate !== null,
       validateData: (entity, data, before) =>
         this.#validateData(entity, data, before),

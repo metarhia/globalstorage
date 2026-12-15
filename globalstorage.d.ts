@@ -366,9 +366,11 @@ export interface RecordMeta extends Omit<Snapshot, 'data'> {
 }
 export interface MutationOptions {
   /**
-   * Record id for an insert: any well-formed string of 1 to 1,024 UTF-8
-   * bytes, compared exactly. A UUID is generated when absent. Invalid ids
-   * throw `TypeError('Invalid record id')`.
+   * Globally unique object id across scopes and replicas. The generator
+   * chooses the format and is responsible for collision risk. Accepts any
+   * well-formed string of 1 to 1,024 UTF-8 bytes, compared exactly.
+   * Insert generates a UUID when absent. Invalid ids throw
+   * `TypeError('Invalid record id')`.
    */
   id?: string;
   entity?: string;

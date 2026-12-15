@@ -52,6 +52,24 @@ const crashable = async (seed = new Map()) => {
   return { files: wrapped, disk, changes, crashAfter };
 };
 
+test('a single new revision does not list the full history', async (t) => {
+  const schema = {
+    entities: { Note: { strategy: 'versioned', retention: 'full' } },
+  };
+  const files = createMemoryFiles();
+  let scans = 0;
+  const list = (folder) => {
+    if (folder === nodeFolder('note')) scans++;
+    return files.list(folder);
+  };
+  const db = await open({ files: { ...files, list }, schema });
+  t.after(() => db.close());
+  await db.insert({ n: 0 }, { entity: 'Note', id: 'note' });
+  for (let n = 1; n <= 10; n++) await db.update('note', { n });
+  assert.equal(scans, 0);
+  assert.equal((await files.list(nodeFolder('note'))).length, 11);
+});
+
 test('an audited update survives a crash after any write', async () => {
   const schema = { entities: { Note: { strategy: 'versioned', audit: true } } };
   const initial = await crashable();

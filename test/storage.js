@@ -37,6 +37,18 @@ test('Storage rejects a tampered authoritative body read', async (t) => {
   await assert.rejects(reopened.get(id), { code: 'ECORRUPT' });
 });
 
+test('mutate reports the committed prefix on an invalid command', async (t) => {
+  const db = await memoryStorage(t);
+  const insert = { op: 'insert', id: 'first', data: { n: 1 } };
+  const commands = [insert, { op: 'typo' }, { op: 'delete', id: 'first' }];
+  const error = await db.mutate(commands).catch((cause) => cause);
+  assert.ok(error instanceof TypeError);
+  assert.equal(error.message, 'Unknown mutation typo');
+  const { revision } = await db.metadata('first');
+  assert.deepEqual(error.completed, [{ id: 'first', revision }]);
+  assert.deepEqual(await db.get('first'), { n: 1 });
+});
+
 test('CRUD and compare-and-swap commit matching changes', async (t) => {
   const storage = await memoryStorage(t);
   const id = await storage.insert({ a: 1, b: 2, tags: ['x'] });

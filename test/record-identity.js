@@ -51,6 +51,21 @@ test('insert accepts any valid string id and rejects the rest', async (t) => {
   assert.equal(Buffer.byteLength('a'.repeat(1024)), 1024);
 });
 
+test('changing scope cannot reuse a record id', async (t) => {
+  const { storage } = await store(t);
+  const id = 'opaque/message-73';
+  await storage.insert({ n: 1 }, { id, scope: 'a' });
+  await assert.rejects(storage.insert({ n: 2 }, { id, scope: 'b' }), {
+    code: 'EEXIST',
+  });
+  await assert.rejects(storage.set(id, { n: 3 }, { scope: 'b' }), {
+    code: 'ESCOPE',
+  });
+  assert.deepEqual(await storage.get(id), { n: 1 });
+  const page = await storage.query({ entity: 'record', scope: 'b' });
+  assert.deepEqual(page.items, []);
+});
+
 test('mutations and reads treat malformed ids as invalid', async (t) => {
   const { storage } = await store(t);
   await storage.insert({ n: 1 }, { id: 'known' });
@@ -170,6 +185,52 @@ test('a scan ignores files that are not slot names', async (t) => {
   );
   const found = await storage.query({ entity: 'record' });
   assert.equal(found.items.length, 1);
+});
+
+test('legacy roots keep their original identity', async (t) => {
+  for (const marker of ['blockchain/.blockchain.json', 'meta.json']) {
+    const root = await useTemp(t);
+    const file = path.join(root, marker);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, '{}');
+    await assert.rejects(open({ path: root }), {
+      code: 'ECORRUPT',
+      message: 'Unsupported storage metadata',
+    });
+    assert.equal(await fs.readFile(file, 'utf8'), '{}');
+    await assert.rejects(fs.stat(path.join(root, 'state', 'meta.json')), {
+      code: 'ENOENT',
+    });
+  }
+});
+
+test('metadata damage is distinct from an unsupported format', async (t) => {
+  const root = await useTemp(t);
+  const db = await open({ path: root });
+  const id = await db.insert({ n: 1 });
+  await db.close();
+  const file = path.join(root, 'state', 'meta.json');
+  const original = await fs.readFile(file, 'utf8');
+  await fs.unlink(file);
+  await assert.rejects(open({ path: root }), {
+    code: 'ECORRUPT',
+    message: 'Missing storage metadata',
+  });
+  await assert.rejects(fs.stat(file), { code: 'ENOENT' });
+  const invalid = { ...JSON.parse(original), replica: 'broken' };
+  for (const text of ['null', '{}', '{', JSON.stringify(invalid)]) {
+    await fs.writeFile(file, text);
+    await assert.rejects(open({ path: root }), (error) => {
+      assert.equal(error.code, 'ECORRUPT');
+      assert.notEqual(error.message, 'Unsupported storage metadata');
+      return true;
+    });
+    assert.equal(await fs.readFile(file, 'utf8'), text);
+  }
+  await fs.writeFile(file, original);
+  const recovered = await open({ path: root });
+  t.after(() => recovered.close());
+  assert.deepEqual(await recovered.get(id), { n: 1 });
 });
 
 test('a root laid out for UUID names is refused', async () => {
