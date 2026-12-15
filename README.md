@@ -624,6 +624,11 @@ signed history suspends synchronization for manual recovery. Accepting a
 replacement checkpoint requires the configured recovery verifier and retains
 the previous anchor.
 
+For a Metacom host, use a build with the route removal and cancellation
+support in [Metacom #573](https://github.com/metarhia/metacom/pull/573).
+The [WebSocket integration check](bench/README.md#metacom-websocket) exercises
+the host, client, binary transfer and service shutdown together.
+
 `registerStorage(host, storage, { permissions, methods })` exposes only the
 routes that `methods` lists, each with the access value that the host receives
 as `options.access`. The routes are `release`, `manifest`, `prepare`,
@@ -641,6 +646,10 @@ milliseconds (default 0) for active work and still serves `release` meanwhile,
 then cancels the rest, waits until every call has settled and removes the
 routes. The same storage can register again at once. Close the storage after
 `close()` resolves.
+If the host interrupts an active call with its shutdown signal and a 503
+reason, the service returns a fixed 503 response once the handler settles.
+The status alone cannot tell the caller whether a write committed.
+
 One server thread owns a database root. The deployment must run exactly one
 server worker that opens a given root and registers its storage service; other
 workers do not open it. Duplicate-open protection covers one isolate only, not

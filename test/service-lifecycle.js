@@ -3,7 +3,7 @@
 const test = require('node:test');
 const timers = require('node:timers/promises');
 const assert = require('node:assert/strict');
-const { open, Permissions, registerStorage } = require('..');
+const { createMemoryFiles, open, Permissions, registerStorage } = require('..');
 const { Emitter } = require('metautil');
 const {
   Connection,
@@ -407,6 +407,96 @@ const settled = (promise) => {
   );
   return outcome;
 };
+
+test('host shutdown waits for a range write before 503', async (t) => {
+  const files = createMemoryFiles();
+  const gate = Promise.withResolvers();
+  const { write } = files.binary;
+  let started = false;
+  let finished = false;
+  const binary = {
+    ...files.binary,
+    async write(...args) {
+      const target = args[0].startsWith('binaries/media/');
+      if (target) {
+        started = true;
+        await gate.promise;
+      }
+      await write(...args);
+      if (target) finished = true;
+    },
+  };
+  const storage = await open({
+    files: { ...files, binary },
+    binary: { chunkSize: 4 },
+  });
+  const host = createHost();
+  const permissions = new Permissions();
+  const service = registerStorage(host, storage, {
+    permissions,
+    methods: BINARY_ROUTES,
+  });
+  const client = new Connection(host.units);
+  client.open();
+  t.after(async () => {
+    gate.resolve();
+    client.close();
+    await service.close();
+    await storage.close();
+  });
+  const bytes = new Uint8Array(8).fill(7);
+  const draft = await storage.binary.open({ namespace: 'source' });
+  await draft.write(bytes, 0);
+  const source = await draft.seal();
+  await draft.close();
+  const reader = await storage.binary.openSealed(source);
+  const { manifest } = reader;
+  await reader.close();
+  const reference = { ...source, namespace: 'media' };
+  const token = permissions.grant(media);
+  const controller = new AbortController();
+  const context = { client, signal: controller.signal };
+  const api = host.units.globalstorage;
+  const ranges = await api.prepare({ token, reference, manifest }, context);
+  const stream = client.createStream('upload', bytes.length);
+  const args = { token, reference, ranges, streamId: stream.id };
+  const running = settled(api.writeRanges(args, context));
+  stream.write(bytes.subarray(0, 4));
+  await until(() => started);
+  const reason = Object.assign(new Error('Private host detail'), { code: 503 });
+  controller.abort(reason);
+  await timers.setImmediate();
+  assert.equal(running.done, false);
+  gate.resolve();
+  await until(() => running.done);
+  assert.equal(finished, true);
+  assert.equal(running.error, undefined);
+  assert.equal(running.value.code, 503);
+  assert.equal(running.value.message, 'Storage service is closing');
+  assert.equal(running.value.cause, undefined);
+  assert.equal(await storage.binary.has(reference), false);
+});
+
+test('only the host shutdown reason is translated to 503', async (t) => {
+  const { storage, permissions } = await setup(t);
+  const host = createHost();
+  const methods = { boundary: 'public' };
+  const service = registerStorage(host, storage, { permissions, methods });
+  t.after(() => service.close());
+  const client = new Emitter();
+  const reason = Object.assign(new Error('Shutdown'), { code: 503 });
+  const other = Object.assign(new Error('Storage fault'), { code: 503 });
+  permissions.use = () => {
+    throw other;
+  };
+  const { boundary } = host.units.globalstorage;
+  const context = { client, signal: AbortSignal.abort(reason) };
+  await assert.rejects(boundary({}, context), {
+    code: 500,
+    message: 'Request failed',
+    cause: other,
+  });
+});
 
 test('close refuses new calls and lets work finish in the grace', async (t) => {
   const { host, service, state, call } = await serveBinary(t);

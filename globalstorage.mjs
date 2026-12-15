@@ -23462,12 +23462,17 @@ const registerStorage = (host, storage, options = {}) => {
   const route =
     (method, releasing = false) =>
     async (args, context) => {
+      const signal = context?.signal;
       const task = invoke(method, args, context, releasing);
       active.add(task);
       try {
         return await task;
       } catch (error) {
-        const code = error?.code;
+        // A host can stop an active call during shutdown. Only its own
+        // abort reason warrants a public 503, never an arbitrary exception.
+        const shutdown =
+          signal?.aborted && error === signal.reason && error?.code === 503;
+        const code = shutdown ? 'EDETACHED' : error?.code;
         const status = REMOTE_STATUS[code];
         if (status === undefined) {
           throw codedError(500, 'Request failed', { cause: error });

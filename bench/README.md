@@ -17,6 +17,21 @@ Each run starts a headless browser with a temporary profile. It checks OPFS
 reads, exclusive ownership across frames, indexed queries by scope, concurrent
 inserts under a unique index and IndexedDB recovery after invalid metadata.
 
+## Metacom WebSocket
+
+Use a Metacom checkout supporting [registration cleanup and call
+cancellation](https://github.com/metarhia/metacom/pull/573). The server's
+`register()` must return a removal function. Set `METACOM_PATH` to the checkout
+directory or omit it to use a locally installed `metacom` package.
+
+```sh
+METACOM_PATH=/path/to/metacom node --test bench/metacom.js
+```
+
+The test synchronizes records in both directions and uploads and downloads
+an encrypted binary across several chunks. It checks the bytes and closes
+the service. The last call must receive a 404 for the removed route.
+
 ## Browser SHA-256 build
 
 The browser uses the freestanding C SHA-256 implementation and Node uses

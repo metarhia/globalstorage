@@ -33,6 +33,8 @@ because no migration or reader for earlier roots is provided.
 - Opening a legacy Storage or Replica root fails before creating a new
   replica identity. Invalid mutation commands report the committed prefix
   in `error.completed`
+- A storage route interrupted by its host's shutdown signal preserves the
+  503 status without exposing the host error message
 - Browser roots are owned under a renewable lease (60 s renewal, 120 s
   expiry) with a monotonic generation. `installStorageOwner` installs a
   service worker or tab owner, a tab owner yields to a later service worker,
