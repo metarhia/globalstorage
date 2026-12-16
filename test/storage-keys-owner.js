@@ -4,9 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { performance } = require('node:perf_hooks');
 
-const { open, generateKeys } = require('..');
+const { open } = require('..');
 const { installStorageBrowser, openOwner } = require('./utils/owner.js');
 const { takeOver, within, isPending, until } = require('./utils/owner.js');
+const { createUnlockKey } = require('./utils/keys.js');
 
 const LOCKED = { code: 'ELOCKED' };
 const NO_CLOSE = { close: false };
@@ -17,8 +18,6 @@ const schema = {
     Secret: { strategy: 'mutable', encrypt: 'data' },
   },
 };
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 // Every boundary is timed from its start to its end
 const timeBoundaries = (files) => {

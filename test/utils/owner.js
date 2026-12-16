@@ -21,9 +21,13 @@ const until = async (predicate, timeoutMs = 3000) => {
   }
 };
 
-const isPending = async (promise) => {
+const isPending = async (promise, ms = 20) => {
   const marker = Symbol('pending');
-  const result = await Promise.race([promise, sleep(20).then(() => marker)]);
+  const settled = promise.then(
+    () => null,
+    () => null,
+  );
+  const result = await Promise.race([settled, sleep(ms).then(() => marker)]);
   return result === marker;
 };
 

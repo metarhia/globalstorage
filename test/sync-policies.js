@@ -10,6 +10,7 @@ const { logicalRevision } = require('../lib/records.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { exportAll } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -26,17 +27,6 @@ const openPair = async (t, options = {}) => {
   const b = await open({ memory: true, schema, ...options });
   t.after(() => Promise.all([a.close(), b.close()]));
   return { a, b };
-};
-
-const exportAll = async (from, grant = access) => {
-  const records = [];
-  let cursor = null;
-  for (;;) {
-    const page = await from.sync.exportPage(cursor, { access: grant });
-    records.push(...page.records);
-    cursor = page.cursor;
-    if (!page.more) return records;
-  }
 };
 
 const move = async (from, to, grant = access) => {
@@ -207,8 +197,8 @@ test('concurrent disjoint edits converge to one version', async (t) => {
   // Both replicas merge the same pair before they see each other's merge
   await a.update(id, { x: 2 });
   await b.update(id, { y: 2 });
-  const fromA = await exportAll(a);
-  const fromB = await exportAll(b);
+  const fromA = await exportAll(a, access);
+  const fromB = await exportAll(b, access);
   await b.sync.importPage(fromA, { access });
   await a.sync.importPage(fromB, { access });
   assert.notDeepEqual(await a.heads(id), await b.heads(id));
@@ -256,7 +246,7 @@ test('two replicas creating one id are unrelated', async (t) => {
 test('a deletion version prevails over stale versions', async (t) => {
   const { a, b } = await openPair(t);
   const id = await a.insert({ text: 'alive' }, { entity });
-  const alive = await exportAll(a);
+  const alive = await exportAll(a, access);
   await move(a, b);
   await a.delete(id);
   await move(a, b);
@@ -578,7 +568,7 @@ test('revision routes serve history records only', async (t) => {
 test('history imports refuse version nodes', async (t) => {
   const { a, b } = await openPair(t);
   const id = await a.insert({ n: 1 }, { entity: 'book' });
-  const records = await exportAll(a);
+  const records = await exportAll(a, access);
   const clock = { dot: [a.replica, 1], seen: { [a.replica]: [[1, 1]] } };
   await assert.rejects(
     b.sync.importPage(records, {
@@ -637,7 +627,7 @@ test('authority versions are adopted and fenced', async (t) => {
   const c = await open({ ...options, signer: other });
   t.after(() => Promise.all([a.close(), b.close(), c.close()]));
   const id = await a.insert({ owner: 'first' }, { entity: 'claim' });
-  const first = await exportAll(a);
+  const first = await exportAll(a, access);
   await b.sync.importPage(first, { access });
   await assert.rejects(b.update(id, { owner: 'other' }), { code: 'EACCESS' });
   await a.update(id, { owner: 'second' });
@@ -709,7 +699,7 @@ test('imports authorize each version before it is stored', async (t) => {
   const b = await open({ files, schema });
   t.after(() => Promise.all([a.close(), b.close()]));
   const id = await a.insert({ n: 1 }, { entity });
-  const records = await exportAll(a);
+  const records = await exportAll(a, access);
   const readOnly = Permissions.local([{ read: true }]);
   const refusing = Permissions.local(rules, { validate: () => false });
   const silent = Permissions.local(rules, { validate: () => undefined });
@@ -721,7 +711,7 @@ test('imports authorize each version before it is stored', async (t) => {
     assert.deepEqual(await files.list(nodeFolder(id)), []);
   }
   await a.delete(id);
-  const deletion = await exportAll(a);
+  const deletion = await exportAll(a, access);
   const writer = Permissions.local([{ read: true, write: true }]);
   await b.sync.importPage(records, { access });
   const seq = b.generation;

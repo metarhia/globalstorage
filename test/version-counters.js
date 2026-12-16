@@ -7,6 +7,7 @@ const { open, Permissions, generateKeys } = require('..');
 const { versionDigest, versionId } = require('../lib/revisions.js');
 const { nextClock, nextDot } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
+const { exportAll } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -24,19 +25,8 @@ const openMany = async (t, count) => {
   return list;
 };
 
-const exportAll = async (from) => {
-  const records = [];
-  let cursor = null;
-  for (;;) {
-    const page = await from.sync.exportPage(cursor, { access });
-    records.push(...page.records);
-    cursor = page.cursor;
-    if (!page.more) return records;
-  }
-};
-
 const move = async (from, to) => {
-  const records = await exportAll(from);
+  const records = await exportAll(from, access);
   await to.sync.importPage(records, { access });
 };
 

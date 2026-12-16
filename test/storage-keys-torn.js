@@ -3,7 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, createMemoryFiles, generateKeys } = require('..');
+const { open, createMemoryFiles } = require('..');
+const { createUnlockKey } = require('./utils/keys.js');
 
 const TRANSITIONS = ['enable', 'change', 'disable'];
 const schema = {
@@ -15,8 +16,6 @@ const schema = {
 const binary = { encryption: { secret: 'media' } };
 const signer = { keyId: 'chain' };
 const BYTES = Uint8Array.of(1, 2, 3, 4, 5);
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 // From the k-th write on, every write fails: a crash at that write
 const crashWrites = (files, k) => {

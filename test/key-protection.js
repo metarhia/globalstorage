@@ -2,21 +2,14 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { setTimeout: sleep } = require('node:timers/promises');
 
-const { createMemoryFiles, KeyStore, generateKeys } = require('..');
+const { createMemoryFiles, KeyStore } = require('..');
 const { sign, verify } = require('..');
 const { keyAccess } = require('../lib/keys.js');
+const { createUnlockKey } = require('./utils/keys.js');
+const { isPending } = require('./utils/owner.js');
 
 const LOCKED = { code: 'ELOCKED' };
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
-
-const isPending = async (promise) => {
-  const marker = Symbol('pending');
-  const result = await Promise.race([promise, sleep(20).then(() => marker)]);
-  return result === marker;
-};
 
 const readRecord = async (files, id) =>
   JSON.parse(await files.read('keys', `${id}.json`));

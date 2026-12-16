@@ -4,11 +4,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 
-const { createMemoryFiles, openFiles, KeyStore, generateKeys } = require('..');
+const { createMemoryFiles, openFiles, KeyStore } = require('..');
 const browser = require('../lib/fsi-browser.js');
 const { TEMP_PREFIX } = require('../lib/fsi-common.js');
 const { installMockOpfs } = require('./utils/mock-opfs.js');
 const { useTemp } = require('./utils/temp.js');
+const { createUnlockKey } = require('./utils/keys.js');
 
 // Three records: a rotated signing pair, a data key and an agreement pair
 const RECORDS = 3;
@@ -16,8 +17,6 @@ const COMMIT_WRITE = RECORDS + 2;
 const TOTAL_WRITES = 2 * RECORDS + 3;
 const TRANSITIONS = ['enable', 'change', 'disable'];
 const MODES = ['crash', 'once'];
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 const keyIds = async (files) => {
   const names = await files.list('keys');

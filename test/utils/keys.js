@@ -1,8 +1,11 @@
 'use strict';
 
 const { exportKey, cryptoBase64Url, sign } = require('../../lib/crypto.js');
+const { generateKeys } = require('../../lib/crypto.js');
 
 const ENDORSEMENT = 'gs:key-endorsement:1';
+
+const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 const readKeyRecord = async (files, id) =>
   JSON.parse(await files.read('keys', `${id}.json`));
@@ -41,6 +44,7 @@ const plantVersion = async (files, id, planted, fields = {}) => {
 
 module.exports = {
   ENDORSEMENT,
+  createUnlockKey,
   readKeyRecord,
   writeKeyRecord,
   spkiOf,

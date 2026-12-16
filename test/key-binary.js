@@ -2,29 +2,17 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { setTimeout: sleep } = require('node:timers/promises');
 
-const { createMemoryFiles, KeyStore, generateKeys } = require('..');
+const { createMemoryFiles, KeyStore } = require('..');
 const { BinaryStore } = require('../lib/binary.js');
 const { binaryCipherFiles } = require('../lib/binary-encryption.js');
 const { ownershipOf } = require('../lib/ownership.js');
 const { installStorageBrowser, openOwner } = require('./utils/owner.js');
-const { within } = require('./utils/owner.js');
+const { within, isPending } = require('./utils/owner.js');
+const { createUnlockKey } = require('./utils/keys.js');
 
 const LOCKED = { code: 'ELOCKED' };
 const encryption = { secret: 'media' };
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
-
-const isPending = async (promise) => {
-  const marker = Symbol('pending');
-  const settled = promise.then(
-    () => null,
-    () => null,
-  );
-  const result = await Promise.race([settled, sleep(20).then(() => marker)]);
-  return result === marker;
-};
 
 const sealBytes = async (store, namespace, bytes) => {
   const draft = await store.open({ namespace });

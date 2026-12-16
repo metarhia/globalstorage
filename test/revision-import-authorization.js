@@ -3,38 +3,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { open, Permissions, registerStorage } = require('..');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { recordedDatabase } = require('./utils/recorded.js');
 
 const schema = { entities: { Doc: { strategy: 'versioned' } } };
 const rights = { read: true, write: true };
 const withDelete = [{ entity: 'Doc', ...rights, delete: true }];
 const withoutDelete = [{ entity: 'Doc', ...rights }];
 const sourceGrant = Permissions.local(withDelete);
-
-// Every write and removal the storage makes after `watch` is called
-const recordedDatabase = async (t) => {
-  const raw = createMemoryFiles();
-  const changes = [];
-  let isWatching = false;
-  const files = {
-    ...raw,
-    write(folder, ...args) {
-      if (isWatching) changes.push(folder);
-      return raw.write(folder, ...args);
-    },
-    remove(folder, ...args) {
-      if (isWatching) changes.push(folder);
-      return raw.remove(folder, ...args);
-    },
-  };
-  const storage = await open({ files, schema });
-  t.after(() => storage.close());
-  const watch = () => {
-    isWatching = true;
-  };
-  return { storage, changes, watch };
-};
 
 const deletedOffer = async (t) => {
   const source = await open({ memory: true, schema });
@@ -55,7 +32,7 @@ const deletedOffer = async (t) => {
 
 test('a deleted head needs the delete right before staging', async (t) => {
   const { offer, revisionNodes } = await deletedOffer(t);
-  const { storage, changes, watch } = await recordedDatabase(t);
+  const { storage, changes, watch } = await recordedDatabase(t, schema);
   watch();
   const denied = Permissions.local(withoutDelete);
   const options = { access: denied, revisionNodes };
@@ -71,7 +48,7 @@ test('a deleted head needs the delete right before staging', async (t) => {
 
 test('the service route stages no deleted head without delete', async (t) => {
   const { source, offer } = await deletedOffer(t);
-  const { storage, changes, watch } = await recordedDatabase(t);
+  const { storage, changes, watch } = await recordedDatabase(t, schema);
   const units = {};
   const permissions = new Permissions();
   const host = createHost(units);

@@ -15,6 +15,7 @@ const { cryptoBase64Url } = require('../lib/crypto.js');
 const { digest } = require('../lib/format.js');
 const { plantVersion } = require('./utils/keys.js');
 const { hashBlock } = require('../lib/chain.js');
+const { createUnlockKey } = require('./utils/keys.js');
 
 const LOCKED = { code: 'ELOCKED' };
 const EPOCH_MS = 300000;
@@ -22,8 +23,6 @@ const DAY_MS = 86400000;
 const BLOCK = 'gs:block:2';
 const ROTATION = 'gs:key-rotation:1';
 const CHECKPOINT = 'gs:checkpoint:1';
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 // A locked append fails without waiting for unlock; one that waited would
 // never settle here. The deadline only bounds a broken run

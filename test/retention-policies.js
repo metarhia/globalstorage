@@ -16,6 +16,7 @@ const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { exportAll } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -115,19 +116,8 @@ test('a settled record keeps what its policy says', async (t) => {
   });
 });
 
-const exportAll = async (from) => {
-  const records = [];
-  let cursor = null;
-  for (;;) {
-    const page = await from.sync.exportPage(cursor, { access });
-    records.push(...page.records);
-    cursor = page.cursor;
-    if (!page.more) return records;
-  }
-};
-
 const move = async (from, to) => {
-  const records = await exportAll(from);
+  const records = await exportAll(from, access);
   await to.sync.importPage(records, {
     access,
     revisionNodes: (offer, cursor, request) =>
@@ -507,7 +497,7 @@ test('a hot record stalls no other import', async (t) => {
   }
   await b.insert({ n: 0 }, { id: hot, entity: 'log' });
   let edits = 0;
-  const records = await exportAll(a);
+  const records = await exportAll(a, access);
   await b.sync.importPage(records, {
     access,
     revisionNodes: async (offer, cursor, request) => {
@@ -551,7 +541,7 @@ test('an import restarts when retention removes its node', async (t) => {
   // arrives
   for (let n = 0; n < 64; n++) await z.update(id, { side: n });
   let calls = 0;
-  const records = await exportAll(z);
+  const records = await exportAll(z, access);
   await x.sync.importPage(records, {
     access,
     revisionNodes: async (offer, cursor, request) => {

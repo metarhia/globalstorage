@@ -8,6 +8,8 @@ const { open, Permissions, registerStorage, generateKeys } = require('..');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { binaryIdentity } = require('../lib/binary.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { createUnlockKey } = require('./utils/keys.js');
+const { isPending } = require('./utils/owner.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const media = [{ namespace: 'secret', read: true, write: true }];
@@ -19,18 +21,6 @@ const schema = {
   },
 };
 const binary = { encryption: { secret: 'media' }, chunkSize: 4 };
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
-
-const isPending = async (promise) => {
-  const marker = Symbol('pending');
-  const settled = promise.then(
-    () => null,
-    () => null,
-  );
-  const result = await Promise.race([settled, sleep(30).then(() => marker)]);
-  return result === marker;
-};
 
 // A route that fails fast settles without anything being unlocked; one
 // that waited for unlock would never settle here. The deadline only bounds
@@ -148,7 +138,7 @@ test('a pull pauses on a locked import and resumes once', async (t) => {
   const options = { token, peer: 'remote', mode: 'manual', access };
   await local.sync.attach(connection, options);
   const syncing = local.sync.sync();
-  assert.equal(await isPending(syncing), true);
+  assert.equal(await isPending(syncing, 30), true);
   assert.ok(local.generation < ids.length);
   await local.keys.unlock(unlockKey);
   await syncing;
@@ -180,7 +170,7 @@ test('a push pauses on a locked export and resumes', async (t) => {
   const options = { token, peer: 'remote', mode: 'manual', access };
   await local.sync.attach(connection, options);
   const syncing = local.sync.sync();
-  assert.equal(await isPending(syncing), true);
+  assert.equal(await isPending(syncing, 30), true);
   assert.equal(await remote.has(secret), false);
   await local.keys.unlock(unlockKey);
   await syncing;
@@ -218,7 +208,7 @@ test('a download into a locked namespace pauses and resumes', async (t) => {
   await hold.reached.promise;
   await local.keys.lock();
   hold.gate.resolve();
-  assert.equal(await isPending(downloading), true);
+  assert.equal(await isPending(downloading, 30), true);
   await local.keys.unlock(unlockKey);
   assert.deepEqual(await downloading, reference);
   const reader = await local.binary.openSealed(reference);
@@ -275,7 +265,7 @@ test('a push does not send a page decrypted before a lock', async (t) => {
   await local.sync.attach(connection, options);
   const syncing = local.sync.sync();
   await locked;
-  assert.equal(await isPending(syncing), true);
+  assert.equal(await isPending(syncing, 30), true);
   assert.equal(local.keys.state, 'locked');
   assert.equal(await remote.has(secret), false);
   await local.keys.unlock(unlockKey);
@@ -315,7 +305,7 @@ test('revision nodes decrypted before a lock are not sent', async (t) => {
   await local.sync.attach(connection, options);
   const syncing = local.sync.sync();
   await locked.promise;
-  assert.equal(await isPending(syncing), true);
+  assert.equal(await isPending(syncing, 30), true);
   assert.equal(local.keys.state, 'locked');
   assert.equal(await remote.has(id), false);
   await local.keys.unlock(unlockKey);
@@ -340,7 +330,7 @@ test('a download waits for unlock outside its download lock', async (t) => {
   t.after(() => peer.connection.close());
   await local.keys.lock();
   const downloading = local.sync.download(reference, peer);
-  assert.equal(await isPending(downloading), true);
+  assert.equal(await isPending(downloading, 30), true);
   const { files } = local[SYNC_STORAGE];
   const key = `sync:download:secret:${binaryIdentity(reference)}`;
   const signal = AbortSignal.timeout(1000);
@@ -414,7 +404,7 @@ const sealedPush = async (t, entity) => {
   await local.sync.attach(connection, options);
   const syncing = local.sync.sync();
   await locked;
-  assert.equal(await isPending(syncing), true);
+  assert.equal(await isPending(syncing, 30), true);
   assert.equal(local.keys.state, 'locked');
   assert.equal(await remote.has(id), false);
   await local.keys.unlock(unlockKey);

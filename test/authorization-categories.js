@@ -3,8 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { open, Permissions, registerStorage } = require('..');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { recordedDatabase } = require('./utils/recorded.js');
 
 const schema = {
   entities: {
@@ -19,30 +20,6 @@ const binaryOnly = [
 ];
 const recordOnly = [{ entity: 'Note', read: true, write: true, delete: true }];
 const sourceGrant = Permissions.local(general);
-
-// Every write and removal the storage makes after `watch` is called
-const recordedDatabase = async (t) => {
-  const raw = createMemoryFiles();
-  const changes = [];
-  let isWatching = false;
-  const files = {
-    ...raw,
-    write(folder, ...args) {
-      if (isWatching) changes.push(folder);
-      return raw.write(folder, ...args);
-    },
-    remove(folder, ...args) {
-      if (isWatching) changes.push(folder);
-      return raw.remove(folder, ...args);
-    },
-  };
-  const storage = await open({ files, schema });
-  t.after(() => storage.close());
-  const watch = () => {
-    isWatching = true;
-  };
-  return { storage, changes, watch };
-};
 
 // Record messages that also carry the fields of a binary reference
 const disguisedRecords = async (t) => {
@@ -130,7 +107,7 @@ test('a grant names only its categories: no sync right', async (t) => {
   assert.equal(reader.permit('delete', record), false);
   await reader.binary('read', ref);
   await assert.rejects(reader.binary('write', ref), { code: 'EACCESS' });
-  const { storage } = await recordedDatabase(t);
+  const { storage } = await recordedDatabase(t, schema);
   await assert.rejects(
     storage.sync.importPage([immutable], { access: reader }),
     {
@@ -144,7 +121,7 @@ test('a grant names only its categories: no sync right', async (t) => {
 
 test('binary-only grant cannot import disguised records', async (t) => {
   const { immutable, offer, revisionNodes } = await disguisedRecords(t);
-  const { storage, changes, watch } = await recordedDatabase(t);
+  const { storage, changes, watch } = await recordedDatabase(t, schema);
   const access = Permissions.local(binaryOnly);
   watch();
   await assert.rejects(storage.sync.importPage([immutable], { access }), {
@@ -168,7 +145,7 @@ test('record-only grant cannot use binaries', async (t) => {
 
 test('general grant covers records and binaries', async (t) => {
   const { immutable, offer, ref, revisionNodes } = await disguisedRecords(t);
-  const { storage } = await recordedDatabase(t);
+  const { storage } = await recordedDatabase(t, schema);
   const seen = [];
   const access = Permissions.local(general, {
     validate(meta) {
@@ -192,7 +169,7 @@ test('general grant covers records and binaries', async (t) => {
 
 test('service route keeps record and binary grants apart', async (t) => {
   const { source, immutable, offer, ref } = await disguisedRecords(t);
-  const { storage, changes, watch } = await recordedDatabase(t);
+  const { storage, changes, watch } = await recordedDatabase(t, schema);
   const server = serve(storage);
   t.after(() => server.close());
   const draft = await storage.binary.open({ namespace: 'media' });
@@ -236,7 +213,7 @@ test('service route keeps record and binary grants apart', async (t) => {
 
 test('direct validators receive public record metadata', async (t) => {
   const { immutable, mutable } = await disguisedRecords(t);
-  const { storage } = await recordedDatabase(t);
+  const { storage } = await recordedDatabase(t, schema);
   const seen = [];
   // Without a declared validator the import calls validate directly
   const access = {

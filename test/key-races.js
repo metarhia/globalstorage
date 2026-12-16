@@ -4,12 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 
-const { createMemoryFiles, KeyStore, generateKeys } = require('..');
+const { createMemoryFiles, KeyStore } = require('..');
 const { keyAccess } = require('../lib/keys.js');
 const browser = require('../lib/fsi-browser.js');
 const { installMockOpfs } = require('./utils/mock-opfs.js');
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
+const { createUnlockKey } = require('./utils/keys.js');
 
 // The first write that matches waits until released
 const holdWrite = (files, matches) => {

@@ -3,49 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, createMemoryFiles, generateKeys } = require('..');
+const { open, Permissions, generateKeys } = require('..');
 const { nodeFolder } = require('./utils/layout.js');
+const { crashed, crashable } = require('./utils/crash.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
 const entity = 'draft';
-const crashed = new Error('crashed');
-
-// Memory files that mirror their durable state into `disk`; after
-// crashAfter(count) every change past the next count throws (as in
-// test/recovery.js)
-const crashable = async (seed = new Map()) => {
-  const files = createMemoryFiles();
-  for (const [entry, text] of seed) {
-    const at = entry.lastIndexOf('/');
-    await files.write(entry.slice(0, at), entry.slice(at + 1), text);
-  }
-  const disk = new Map(seed);
-  const changes = [];
-  let limit = Infinity;
-  const check = () => {
-    if (changes.length < limit) return;
-    limit = -1;
-    throw crashed;
-  };
-  const wrapped = { ...files };
-  for (const method of ['write', 'remove']) {
-    wrapped[method] = async (folder, name, text, options) => {
-      check();
-      await files[method](folder, name, text, options);
-      const entry = `${folder}/${name}`;
-      if (method === 'remove') disk.delete(entry);
-      else disk.set(entry, text);
-      changes.push(entry);
-      check();
-    };
-  }
-  const crashAfter = (count = Infinity) => {
-    changes.length = 0;
-    limit = count;
-  };
-  return { files: wrapped, disk, crashAfter, changes };
-};
 
 const exportAll = async (from) => {
   const page = await from.sync.exportPage(null, { access });

@@ -7,6 +7,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { open, Permissions, registerStorage, generateKeys } = require('..');
 const { SmartContract } = require('..');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { createUnlockKey } = require('./utils/keys.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const schema = {
@@ -17,8 +18,6 @@ const schema = {
 };
 const methods = { ...ROUTES, invokeContract: 'public' };
 methods.contractEvidence = 'public';
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 // Settles within the time a route takes without waiting for anything
 const isPrompt = async (promise) => {

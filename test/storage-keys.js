@@ -8,10 +8,11 @@ const { open, openFiles, createMemoryFiles } = require('..');
 const { KeyStore, generateKeys, Permissions } = require('..');
 const keyFiles = require('./utils/keys.js');
 const { plantVersion, readKeyRecord, writeKeyRecord } = keyFiles;
-const { ENDORSEMENT, spkiOf, linkOf } = keyFiles;
+const { ENDORSEMENT, spkiOf, linkOf, createUnlockKey } = keyFiles;
 const { sign } = require('../lib/crypto.js');
 const { useTemp } = require('./utils/temp.js');
 const { READ_ENTITY_SNAPSHOT } = require('../lib/views.js');
+const { isPending } = require('./utils/owner.js');
 
 const LOCKED = { code: 'ELOCKED' };
 const DENIED = { code: 'EACCESS' };
@@ -23,8 +24,6 @@ const schema = {
     Secret: { strategy: 'mutable', encrypt: 'data' },
   },
 };
-
-const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
 // The k-th write to the key folder fails, and every later one with it
 const crashKeyWrites = (files, k) => {
@@ -537,16 +536,6 @@ test('a locked store opens its signed chain and checkpoints', async (t) => {
   await reopened.close();
 });
 
-const isPending = async (promise) => {
-  const marker = Symbol('pending');
-  const settled = promise.then(
-    () => null,
-    () => null,
-  );
-  const result = await Promise.race([settled, sleep(30).then(() => marker)]);
-  return result === marker;
-};
-
 test('a locked encrypted write waits and repeats after unlock', async () => {
   const unlockKey = await createUnlockKey();
   const storage = await open({ memory: true, schema, unlockKey });
@@ -557,8 +546,8 @@ test('a locked encrypted write waits and repeats after unlock', async () => {
   const reading = storage.get(secret);
   const note = await storage.insert({ text: 'plain' }, { entity: 'Note' });
   assert.deepEqual(await storage.get(note), { text: 'plain' });
-  assert.equal(await isPending(updating), true);
-  assert.equal(await isPending(reading), true);
+  assert.equal(await isPending(updating, 30), true);
+  assert.equal(await isPending(reading, 30), true);
   await storage.keys.unlock(unlockKey);
   await updating;
   assert.ok(['a', 'b'].includes((await reading).text));
@@ -601,7 +590,7 @@ test('every entry that waits for unlock follows its signal', async () => {
     const controller = new AbortController();
     const reason = new Error(`Cancel ${name}`);
     const waiting = entry(controller.signal);
-    assert.equal(await isPending(waiting), true, name);
+    assert.equal(await isPending(waiting, 30), true, name);
     controller.abort(reason);
     await assert.rejects(waiting, reason, name);
   }
@@ -657,7 +646,7 @@ test('a read decrypted before a lock is not returned', async () => {
   const locking = storage.keys.lock();
   hold.gate.resolve();
   await locking;
-  assert.equal(await isPending(reading), true);
+  assert.equal(await isPending(reading, 30), true);
   await storage.keys.unlock(unlockKey);
   assert.deepEqual(await reading, { text: 'a' });
   await storage.close();
@@ -678,7 +667,7 @@ test('a lock during validation repeats the write after unlock', async () => {
   const secret = await storage.insert({ text: 'a' }, { entity: 'Secret' });
   calls = 0;
   const updating = storage.update(secret, { text: 'b' });
-  assert.equal(await isPending(updating), true);
+  assert.equal(await isPending(updating, 30), true);
   assert.equal(storage.keys.state, 'locked');
   await storage.keys.unlock(unlockKey);
   await updating;
