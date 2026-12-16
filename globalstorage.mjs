@@ -6,8 +6,6 @@ const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const SEGMENT = /^[A-Za-z0-9._-]{1,200}$/;
-const LONE_SURROGATE =
-  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const HEX = Array.from({ length: 256 }, (_, i) =>
   i.toString(16).padStart(2, '0'),
 );
@@ -26,14 +24,17 @@ const isDigest = (value) => typeof value === 'string' && DIGEST.test(value);
 
 const isDigestList = (list) => Array.isArray(list) && list.every(isDigest);
 
-const isSortedDigests = (list, max = Infinity) => {
+// Strictly ascending, so without duplicates
+const isSortedList = (list, isItem, max = Infinity) => {
   if (!Array.isArray(list) || list.length > max) return false;
   for (let i = 0; i < list.length; i++) {
-    if (!isDigest(list[i])) return false;
+    if (!isItem(list[i])) return false;
     if (i > 0 && list[i - 1] >= list[i]) return false;
   }
   return true;
 };
+
+const isSortedDigests = (list, max) => isSortedList(list, isDigest, max);
 
 const isSegment = (value) => {
   const isName = typeof value === 'string' && SEGMENT.test(value);
@@ -56,8 +57,11 @@ const isPlainObject = (value) => {
   );
 };
 
-const isString = (value) =>
-  typeof value === 'string' && !LONE_SURROGATE.test(value);
+// A string without lone surrogates
+const isString = (value) => typeof value === 'string' && value.isWellFormed();
+
+// A counter, size or time: a safe integer from zero
+const isNatural = (value) => Number.isSafeInteger(value) && value >= 0;
 
 // A record id is any well-formed string of 1 to 1024 UTF-8 bytes, compared
 // exactly: no normalization, folding or trimming
@@ -228,6 +232,24 @@ const trimOldest = (collection, capacity) => {
   }
 };
 
+// The set a map holds under the key, created when there is none
+const nestedSet = (map, key) => {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  return set;
+};
+
+// A failing application callback is reported as uncaught, and the code that
+// called it goes on
+const throwLater = (error) => {
+  queueMicrotask(() => {
+    throw error;
+  });
+};
+
 const oldestKey = (collection) => collection.keys().next().value;
 
 const withoutSignature = (value) => {
@@ -266,6 +288,12 @@ const untilAborted = (task, signal) => {
       .then(resolve, reject)
       .finally(() => signal.removeEventListener('abort', stop));
   });
+};
+
+// Either signal may be absent; the first wins when both are aborted
+const combinedSignal = (first, second) => {
+  if (!second || first === second) return first;
+  return first ? AbortSignal.any([first, second]) : second;
 };
 
 // RFC 9562 version 8: a stable record id for content-addressed definitions
@@ -423,6 +451,10 @@ const TRIVIAL_GATE = {
 
 const filesClosed = () => codedError('ECLOSED', 'Files are closed');
 
+// A replaced owner or closed files: nothing more can be done with them
+const isFilesGone = (error) =>
+  error?.code === 'ESTALE' || error?.code === 'ECLOSED';
+
 // Fence old handles before relinquishing ownership and let already started
 // filesystem calls finish. Callback locks aren't I/O and may hold leases.
 // Each mutating call outside protect is its own protected boundary; a
@@ -536,6 +568,16 @@ const readJsonState = async (files, folder, name) => {
   } catch (cause) {
     const message = `State file is malformed: ${folder}/${name}`;
     throw codedError('ECORRUPT', message, { cause });
+  }
+};
+
+// A malformed file reads as null, as one of the wrong shape does
+const readJsonOrNull = async (files, folder, name) => {
+  try {
+    return await readJsonState(files, folder, name);
+  } catch (error) {
+    if (error?.code === 'ECORRUPT') return null;
+    throw error;
   }
 };
 
@@ -931,21 +973,6 @@ const whenAborted = (signal) =>
     else signal.addEventListener('abort', resolve, { once: true });
   });
 
-// The abort listener goes away with the race, so a long-lived signal passed
-// to many boundaries keeps none of them
-const raceSignal = async (promise, signal) => {
-  if (!signal) return promise;
-  signal.throwIfAborted();
-  const aborted = Promise.withResolvers();
-  const onAbort = () => aborted.reject(signal.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    return await Promise.race([promise, aborted.promise]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
-};
-
 // Holder death counts as a release; expiry and a closed announcement only
 // permit another attempt
 const waitForHolder = async (context, lease) => {
@@ -1065,7 +1092,7 @@ const createGate = (options) => {
       const isJoin = current.isHeld;
       const value = isJoin
         ? current.value
-        : await raceSignal(current.ready.promise, signal);
+        : await untilAborted(current.ready.promise, signal);
       check();
       if (isJoin && refresh) await refresh();
       return value;
@@ -1199,13 +1226,7 @@ const createExecutors = (context) => {
     const executor = new Executor(id, port, capacityOf(data.capacity));
     executors.add(executor);
     byPort.set(port, executor);
-    const { owner, generation } = token;
-    port.postMessage({
-      protocol: IO_PROTOCOL,
-      type: 'welcome',
-      owner,
-      generation,
-    });
+    port.postMessage({ protocol: IO_PROTOCOL, type: 'welcome', ...token });
     const options = { mode: 'exclusive', signal: executor.watch.signal };
     const died = () => lose(executor);
     locks.request(executorLock(id), options, died).catch(() => {});
@@ -1246,12 +1267,11 @@ const createExecutors = (context) => {
     sequence++;
     const id = sequence;
     const { folder, body, parts, bytes, isTransfer } = task;
-    const { owner, generation } = token;
     const message = {
       protocol: IO_PROTOCOL,
       type: 'run',
       id,
-      token: { owner, generation },
+      token,
       op: 'parts',
       folder,
       body,
@@ -1416,10 +1436,7 @@ class Ownership {
       await this.renew();
       return;
     }
-    const lease = await this.lease(readLease);
-    if (sameOwner(lease, this.token)) return;
-    this.replace();
-    throw staleOwner();
+    if (await this.confirmStale()) throw staleOwner();
   }
 
   // An executor's ESTALE is a report, not proof. The owner waits for the
@@ -1651,21 +1668,25 @@ const partIndex = (name) => {
   return Number.isSafeInteger(index) && partName(index) === name ? index : -1;
 };
 
-const publish = async (handle, data, position, signal) => {
-  const keepExistingData = position !== undefined;
+// The file changes when the writable closes, or not at all
+const changeFile = async (handle, keepExistingData, change) => {
   const writable = await handle.createWritable({ keepExistingData });
   try {
-    if (keepExistingData) {
-      await writable.write({ type: 'write', position, data });
-    } else {
-      await writable.write(data);
-    }
-    signal?.throwIfAborted();
+    await change(writable);
     await writable.close();
   } catch (error) {
     await writable.abort().catch(() => {});
     throw error;
   }
+};
+
+const publish = (handle, data, position, signal) => {
+  const isPart = position !== undefined;
+  const chunk = isPart ? { type: 'write', position, data } : data;
+  return changeFile(handle, isPart, async (writable) => {
+    await writable.write(chunk);
+    signal?.throwIfAborted();
+  });
 };
 
 const writeText = async (directory, name, text, signal) => {
@@ -1688,16 +1709,8 @@ const writeText = async (directory, name, text, signal) => {
   }
 };
 
-const truncateFile = async (handle, size) => {
-  const writable = await handle.createWritable({ keepExistingData: true });
-  try {
-    await writable.truncate(size);
-    await writable.close();
-  } catch (error) {
-    await writable.abort().catch(() => {});
-    throw error;
-  }
-};
+const truncateFile = (handle, size) =>
+  changeFile(handle, true, (writable) => writable.truncate(size));
 
 const lockedDelay = (ms, signal) =>
   new Promise((resolve, reject) => {
@@ -2354,8 +2367,6 @@ const DOT = /^(0|[1-9]\d*):(0|[1-9]\d*)@(.+)$/;
 
 const STAMP_KEY = /^(0|[1-9]\d*):(.+)$/;
 
-const isCrdtTime = (value) => Number.isSafeInteger(value) && value >= 0;
-
 const isReplica = (value) => isSegment(value) && !RESERVED_KEYS.includes(value);
 
 const isDot = (value) => {
@@ -2664,18 +2675,9 @@ const visibleUnremoved = (entries, removes) => {
   return visible;
 };
 
-const rwsetRemoved = (body) => {
-  const removed = new Map();
-  const dots = Object.keys(body.removes);
-  for (let i = 0; i < dots.length; i++) {
-    const dot = dots[i];
-    const text = canonical(body.removes[dot]);
-    const list = removed.get(text);
-    if (list === undefined) removed.set(text, [dot]);
-    else list.push(dot);
-  }
-  return removed;
-};
+// The dots that removed each value, by its canonical text
+const rwsetRemoved = ({ removes }) =>
+  Map.groupBy(Object.keys(removes), (dot) => canonical(removes[dot]));
 
 // Remove wins: an add shows its value only if it observed every remove
 const coversAll = (covers, removes) => {
@@ -2732,18 +2734,9 @@ const sortChildren = (children, parsed) => {
 // Items form a tree by `after`; siblings go newest first. Items whose
 // parent has not arrived are unreachable from the root and stay hidden
 const rgaSequence = (body) => {
-  const children = new Map();
-  const parsed = new Map();
   const ids = Object.keys(body.items);
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
-    const after = body.items[id].after;
-    const parent = after === null ? '' : after;
-    const list = children.get(parent);
-    if (list === undefined) children.set(parent, [id]);
-    else list.push(id);
-    parsed.set(id, parseDot(id));
-  }
+  const children = Map.groupBy(ids, (id) => body.items[id].after ?? '');
+  const parsed = new Map(ids.map((id) => [id, parseDot(id)]));
   sortChildren(children, parsed);
   const sequence = [];
   const stack = (children.get('') ?? []).slice();
@@ -2782,14 +2775,7 @@ const latestStructured = (tag, body) => {
   return latest;
 };
 
-const isDotList = (list) => {
-  if (!Array.isArray(list)) return false;
-  for (let i = 0; i < list.length; i++) {
-    if (!isDot(list[i])) return false;
-    if (i > 0 && list[i - 1] >= list[i]) return false;
-  }
-  return true;
-};
+const isDotList = (list) => isSortedList(list, isDot);
 
 const isCounterSide = (counts) => {
   if (!isPlainObject(counts)) return false;
@@ -2804,14 +2790,11 @@ const isCounterSide = (counts) => {
 };
 
 // Leaf checks take the JSON level of what they check within a stored state
-const isJsonEntry = (entry, level) =>
-  entry !== undefined && isJson(entry, level);
-
-const isValueEntry = (entry, id, level) => isJsonEntry(entry, level);
+const isValueEntry = (entry, id, level) => isJson(entry, level);
 
 const isRwAdd = (entry, id, level) => {
   const isShaped = hasExactKeys(entry, ['value', 'covers']);
-  const isValue = isShaped && isJsonEntry(entry.value, level + 1);
+  const isValue = isShaped && isJson(entry.value, level + 1);
   return isValue && isDotList(entry.covers);
 };
 
@@ -2821,7 +2804,7 @@ const isRgaItem = (entry, id, level) => {
     entry.after === null ||
     (isDot(entry.after) &&
       compareParsedDots(parseDot(entry.after), parseDot(id)) < 0);
-  return isAnchor && isJsonEntry(entry.value, level + 1);
+  return isAnchor && isJson(entry.value, level + 1);
 };
 
 const ENTRY_CHECKS = {
@@ -2862,7 +2845,7 @@ const isGset = (items, level) => {
   let previous = '';
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (!isJsonEntry(item, level + 1)) return false;
+    if (!isJson(item, level + 1)) return false;
     const text = canonical(item);
     if (i > 0 && previous >= text) return false;
     previous = text;
@@ -2872,8 +2855,8 @@ const isGset = (items, level) => {
 
 const isLwwBody = (body, level) => {
   if (!hasExactKeys(body, ['value', 'time', 'replica'])) return false;
-  const isStamped = isCrdtTime(body.time) && isReplica(body.replica);
-  return isStamped && isJsonEntry(body.value, level + 1);
+  const isStamped = isNatural(body.time) && isReplica(body.replica);
+  return isStamped && isJson(body.value, level + 1);
 };
 
 const isCounterBody = (body) => {
@@ -3270,7 +3253,7 @@ const kindOf = (node) => {
 };
 
 const checkCrdtStamp = (stamp) => {
-  const isStamp = isPlainObject(stamp) && isCrdtTime(stamp.time);
+  const isStamp = isPlainObject(stamp) && isNatural(stamp.time);
   if (!isStamp || !isReplica(stamp.replica)) {
     throw new TypeError('Invalid CRDT stamp');
   }
@@ -3750,7 +3733,7 @@ const leafTag = (node) => {
 
 const isStamp = (value) => {
   const isShaped = hasExactKeys(value, ['time', 'replica']);
-  return isShaped && isCrdtTime(value.time) && isReplica(value.replica);
+  return isShaped && isNatural(value.time) && isReplica(value.replica);
 };
 
 const isStampKey = (key) => {
@@ -3850,6 +3833,9 @@ const REVISION_RIGHT = 2;
 const REVISION_BOTH = 3;
 const REVISION_STALE = 7;
 
+const historyChanged = () =>
+  codedError('ECONFLICT', 'Revision history changed');
+
 const revisionBytes = (value) => canonicalBytes(value).length;
 
 // A keyframe snapshot cuts its history: its single parent may be compacted
@@ -3859,11 +3845,10 @@ const isKeyframe = (node) =>
 const revisionLimits = (config) => {
   const limits = { ...REVISION_DEFAULTS, ...config };
   const { maxDepth, maxDeltaBytes, snapshotFactor, maxSearch } = limits;
-  const isDepth = Number.isSafeInteger(maxDepth) && maxDepth >= 0;
-  const isBytes = Number.isSafeInteger(maxDeltaBytes) && maxDeltaBytes >= 0;
+  const isSizes = isNatural(maxDepth) && isNatural(maxDeltaBytes);
   const isFactor = Number.isFinite(snapshotFactor) && snapshotFactor > 0;
   const isSearch = Number.isSafeInteger(maxSearch) && maxSearch >= 2;
-  if (!isDepth || !isBytes || !isFactor || !isSearch) {
+  if (!isSizes || !isFactor || !isSearch) {
     throw new RangeError('Invalid revision limits');
   }
   return limits;
@@ -3880,8 +3865,7 @@ const isRevisionState = (state) => {
   }
   const size = Object.keys(state).length;
   if (!state.present) return size === 1;
-  const hasValue = Object.hasOwn(state, 'value') && state.value !== undefined;
-  return size === 2 && hasValue && isJson(state.value);
+  return size === 2 && Object.hasOwn(state, 'value') && isJson(state.value);
 };
 
 const isRevisionKey = (key) =>
@@ -3896,20 +3880,18 @@ const isRevisionOp = (op) => {
     if (!isRevisionKey(path[i])) return false;
   }
   if (op.length === 1) return path.length > 0;
-  return op[1] !== undefined && isJson(op[1]);
+  return isJson(op[1]);
 };
 
 const isSortedHashes = (list) => isSortedDigests(list, REVISION_MAX_PARENTS);
 
-const isSchemaVersion = (schema) =>
-  schema === null || (Number.isSafeInteger(schema) && schema >= 0);
+const isSchemaVersion = (schema) => schema === null || isNatural(schema);
 
 // Depth is one above the deepest parent, so a parent is always shallower
 const hasRevisionShape = (node) =>
   isSortedHashes(node.parents) &&
   isSchemaVersion(node.schema) &&
-  Number.isSafeInteger(node.depth) &&
-  node.depth >= 0 &&
+  isNatural(node.depth) &&
   (node.depth === 0) === (node.parents.length === 0);
 
 const hasRevisionData = (node) => {
@@ -4019,7 +4001,7 @@ const clockSubset = (a, b) => {
 // Encodings are normalized, so equal dot sets have equal text
 const sameClock = (a, b) => canonical(a) === canonical(b);
 
-const clockBefore = (a, b) => clockSubset(a, b) && !sameClock(a, b);
+const clockBefore = (a, b) => clockSubset(a, b) && !clockSubset(b, a);
 
 // Sorts the intervals and joins overlapping and adjacent ones
 const dotEntry = (intervals) => {
@@ -4301,14 +4283,8 @@ class RevisionWalk {
     if (queue.length === REVISION_FRONTIER) {
       throw codedError('ELIMIT', 'Revision frontier exceeds its limit');
     }
-    let low = 0;
-    let high = queue.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (compareDepth(queue[middle], entry) < 0) low = middle + 1;
-      else high = middle;
-    }
-    queue.splice(low, 0, entry);
+    const at = partitionPoint(queue, (item) => compareDepth(item, entry) < 0);
+    queue.splice(at, 0, entry);
     this.queued.set(entry.hash, entry);
     this.#tally(entry.flags, 1);
   }
@@ -4351,7 +4327,7 @@ class RevisionWalk {
   async next(flags = this.top.flags) {
     const entry = this.pop();
     const node = await this.read(entry.hash);
-    if (!node) throw codedError('ECONFLICT', 'Revision history changed');
+    if (!node) throw historyChanged();
     if (node.depth !== entry.depth) throw invalidOrder();
     const cut = cutOf(node, this.cuts);
     const missing = [];
@@ -4453,12 +4429,12 @@ const readRevisionChain = async (head, load, limits) => {
   while (node !== null && node.kind === 'delta') {
     bytes += revisionBytes(node.data);
     if (deltas.length >= limits.maxDepth || bytes > limits.maxDeltaBytes) {
-      return { anchor: null, deltas, isDeep: true };
+      return { anchor: null, deltas };
     }
     deltas.push(node.data);
     node = await loadRevision(load, node.parents[0]);
   }
-  return { anchor: node, deltas, bytes, isDeep: false };
+  return { anchor: node, deltas, bytes };
 };
 
 const replayRevisionChain = (chain) => {
@@ -4616,11 +4592,11 @@ const reconstruct = async (hash, load, config) => {
 };
 
 // Rebuilds revisions parent first, keeping the latest states as bases
-const replayStates = (read, config) => {
+const replayStates = (read) => {
   const states = new Map();
   return async (hash) => {
-    const rebuilt = await rebuildRevision(hash, read, states, config);
-    if (!rebuilt) throw codedError('ECONFLICT', 'Revision history changed');
+    const rebuilt = await rebuildRevision(hash, read, states);
+    if (!rebuilt) throw historyChanged();
     if (!states.has(hash)) {
       trimOldest(states, REVISION_DEFAULTS.maxDepth - 1);
       states.set(hash, rebuilt);
@@ -4669,12 +4645,8 @@ const describeGraph = ({ order, missing, cuts }) => {
 // no common descendant is a lowest common ancestor, and what lies below it
 // is stale. The walk ends once only stale nodes are left, so it does not
 // scan history below the lowest common ancestors
-const findMergeBase = async (
-  left,
-  right,
-  load,
-  maxSearch = REVISION_DEFAULTS.maxSearch,
-) => {
+const findMergeBase = async (left, right, load) => {
+  const { maxSearch } = REVISION_DEFAULTS;
   const walk = new RevisionWalk(load);
   await walk.push(left, REVISION_LEFT);
   await walk.push(right, REVISION_RIGHT);
@@ -4698,8 +4670,16 @@ const findMergeBase = async (
 };
 
 // Three-way merge: a side equal to the base yields to the other side;
-// objects merge per field, anything else changed on both sides conflicts
-const mergeRevisionValue = (base, left, right, path, conflicts) => {
+// objects merge per field, anything else changed on both sides is a
+// conflicting path, where `pick` chooses among the three values
+const mergeRevisionValue = (
+  base,
+  left,
+  right,
+  path,
+  conflicts,
+  pick = (_base, ours) => ours,
+) => {
   if (sameRevisionValue(left, right)) return left;
   if (sameRevisionValue(left, base)) return right;
   if (sameRevisionValue(right, base)) return left;
@@ -4707,7 +4687,7 @@ const mergeRevisionValue = (base, left, right, path, conflicts) => {
   const isMergeable = isPlainObject(left) && isPlainObject(right);
   if (!isBaseMergeable || !isMergeable) {
     conflicts.push(path);
-    return left;
+    return pick(base, left, right);
   }
   const common = base === REVISION_ABSENT ? {} : base;
   const keys = revisionKeys([common, left, right]);
@@ -4718,7 +4698,14 @@ const mergeRevisionValue = (base, left, right, path, conflicts) => {
     const ours = revisionProperty(left, key);
     const theirs = revisionProperty(right, key);
     const place = path.concat(key);
-    const value = mergeRevisionValue(before, ours, theirs, place, conflicts);
+    const value = mergeRevisionValue(
+      before,
+      ours,
+      theirs,
+      place,
+      conflicts,
+      pick,
+    );
     if (value !== REVISION_ABSENT) result[key] = value;
   }
   return result;
@@ -4730,34 +4717,30 @@ const mergedSchema = (left, right) => {
   return Math.max(left, right);
 };
 
-const mergeRevisions = async (identity, left, right, load, config) => {
-  const limits = revisionLimits(config);
+const noMerge = (reason) => ({ conflicts: [[]], reason });
+
+const mergeRevisions = async (identity, left, right, load) => {
   const leftNode = await loadRevision(load, left);
   const rightNode = await loadRevision(load, right);
-  if (leftNode === null || rightNode === null) {
-    return { conflicts: [[]], reason: 'missing' };
-  }
+  if (leftNode === null || rightNode === null) return noMerge('missing');
   if (left === right) return { hash: left, node: leftNode };
-  const search = await findMergeBase(left, right, load, limits.maxSearch);
-  const { base, reason } = search;
-  if (base === null) return { conflicts: [[]], reason };
+  const { base, reason } = await findMergeBase(left, right, load);
+  if (base === null) return noMerge(reason);
   if (base === left) return { hash: right, node: rightNode };
   if (base === right) return { hash: left, node: leftNode };
-  const ancestor = await reconstruct(base, load, limits);
-  const ours = await reconstruct(left, load, limits);
-  const theirs = await reconstruct(right, load, limits);
+  const ancestor = await reconstruct(base, load);
+  const ours = await reconstruct(left, load);
+  const theirs = await reconstruct(right, load);
   const isMissing = ancestor === null || ours === null || theirs === null;
-  if (isMissing) return { conflicts: [[]], reason: 'missing' };
+  if (isMissing) return noMerge('missing');
   const conflicts = [];
   const state = mergeRevisionValue(ancestor, ours, theirs, [], conflicts);
   if (conflicts.length > 0) return { conflicts, reason: 'conflict' };
-  if (!isRevisionState(state)) return { conflicts: [[]], reason: 'conflict' };
+  if (!isRevisionState(state)) return noMerge('conflict');
   const schema = mergedSchema(leftNode.schema, rightNode.schema);
   const parents = [left, right];
-  return createRevision(identity, state, parents, schema, load, limits);
+  return createRevision(identity, state, parents, schema, load);
 };
-
-const noMerge = (reason) => ({ conflicts: [[]], reason });
 
 const isVersionBase = (hash, node, pair, meet) => {
   const { dot } = node.clock;
@@ -4778,7 +4761,7 @@ const findVersionBase = async (pair, meet, load, maxSearch) => {
     if (visited === maxSearch) return { base: null, reason: 'limit' };
     const { hash } = walk.top;
     const node = await load(hash);
-    if (!node) throw codedError('ECONFLICT', 'Revision history changed');
+    if (!node) throw historyChanged();
     if (!isVersionBase(hash, node, pair, meet)) {
       await walk.next();
       continue;
@@ -4801,12 +4784,7 @@ const findVersionBase = async (pair, meet, load, maxSearch) => {
 // The witnessed base of two versions under the base rule (N4 3.7), for a
 // conflict view or a resolution: `{ base, reason }`. A causal successor
 // has no base of its own: the pair is not a conflict
-const versionMergeBase = async (
-  left,
-  right,
-  load,
-  maxSearch = REVISION_DEFAULTS.maxSearch,
-) => {
+const versionMergeBase = async (left, right, load) => {
   const leftNode = await loadRevision(load, left);
   const rightNode = await loadRevision(load, right);
   if (leftNode === null || rightNode === null) {
@@ -4814,6 +4792,7 @@ const versionMergeBase = async (
   }
   const meet = meetClocks(leftNode.clock.seen, rightNode.clock.seen);
   if (isEmptyClock(meet)) return { base: null, reason: 'unrelated' };
+  const { maxSearch } = REVISION_DEFAULTS;
   return findVersionBase([left, right], meet, load, maxSearch);
 };
 
@@ -5103,8 +5082,7 @@ const isJournalEntry = (entry) =>
   isPlainObject(entry) &&
   Number.isSafeInteger(entry.seq) &&
   entry.seq > 0 &&
-  Number.isSafeInteger(entry.time) &&
-  entry.time >= 0 &&
+  isNatural(entry.time) &&
   isRecordId(entry.id) &&
   typeof entry.entity === 'string' &&
   typeof entry.scope === 'string' &&
@@ -5223,14 +5201,7 @@ class Journal {
       'epoch.json',
     );
     const { epoch, start } = marker ?? {};
-    if (
-      !isUuid(epoch) ||
-      !Number.isSafeInteger(start) ||
-      start < 0 ||
-      start > expected
-    ) {
-      return false;
-    }
+    if (!isUuid(epoch) || !isNatural(start) || start > expected) return false;
     this.epoch = epoch;
     this.sequence = start;
     const oldest = segmentOf(Math.max(1, expected - this.#limit + 1));
@@ -5376,9 +5347,7 @@ class Journal {
   #isStale(cursor) {
     if (cursor?.epoch !== this.epoch) return true;
     const { seq } = cursor;
-    if (!Number.isSafeInteger(seq) || seq < 0 || seq > this.sequence) {
-      return true;
-    }
+    if (!isNatural(seq) || seq > this.sequence) return true;
     if (seq < this.#earliest - 1) return true;
     const first = this.#items.get(seq + 1)?.entry;
     return Boolean(first && first.time < Date.now() - this.#ageMs);
@@ -5469,11 +5438,7 @@ const recordSlot = (id) => {
 const isConflicted = (meta) =>
   meta.strategy === 'versioned' && meta.heads.length > 1;
 
-const SLOT = /^[0-9a-f]{64}$/;
-
 const recordFolder = (slot) => `${RECORDS_FOLDER}/${slot.slice(0, 2)}`;
-
-const isNodeTime = (time) => Number.isSafeInteger(time) && time >= 0;
 
 const nodeFolder = (slot) => `${REVISIONS_FOLDER}/${slot.slice(0, 2)}/${slot}`;
 
@@ -5809,6 +5774,14 @@ class RecordFiles {
     return text === undefined ? null : this.#open(text, id, true);
   }
 
+  // The current metadata alone, without keys: from memory when the record
+  // is cached, else from its checked file
+  async meta(id) {
+    let envelope = this.#cache.get(id)?.envelope;
+    envelope ??= await this.inspect(id);
+    return envelope?.meta ?? null;
+  }
+
   async #open(text, id, isInspection = false) {
     const parsed = await parseRecord(text, id);
     const { meta, state } = parsed;
@@ -5960,7 +5933,7 @@ class RecordFiles {
       if (!isPlainObject(stored)) throw corrupted(id, `revision ${hash}`);
       const hasTime = Object.hasOwn(stored, 'time');
       const size = Object.keys(stored).length - Number(hasTime);
-      const time = isNodeTime(stored.time) ? stored.time : null;
+      const time = isNatural(stored.time) ? stored.time : null;
       let node = stored.node;
       if (!policy && (size !== 1 || !Object.hasOwn(stored, 'node'))) {
         throw corrupted(id, `revision ${hash}`);
@@ -6013,11 +5986,6 @@ class RecordFiles {
   writeSealedNode(id, hash, text) {
     const folder = nodeFolder(recordSlot(id));
     return this.#files.write(folder, `${hash}.json`, text);
-  }
-
-  async writeNode(id, hash, node, record) {
-    const text = await this.sealNode(id, hash, node, record);
-    await this.writeSealedNode(id, hash, text);
   }
 
   // Staging belongs to one import, named by `stage`: only that import reads
@@ -6097,7 +6065,7 @@ class RecordFiles {
       try {
         return await operation();
       } catch (error) {
-        if (error?.code === 'ESTALE' || error?.code === 'ECLOSED') throw error;
+        if (isFilesGone(error)) throw error;
         failures.push(error);
         return [];
       }
@@ -6150,8 +6118,13 @@ class RecordFiles {
   // eviction or removal of a revision. A repeated revision alone cannot
   // distinguish an evicted record from a new copy.
   async position(id) {
-    const meta = (await this.inspect(id))?.meta;
+    const meta = await this.meta(id);
     return `${meta?.seq ?? 0}:${this.removals(id)}`;
+  }
+
+  // Loads the record's stored nodes, each of them once while it is cached
+  loader(id, meta) {
+    return memoLoad((hash) => this.readNode(id, hash, meta));
   }
 
   async hasNode(id, hash) {
@@ -6174,7 +6147,7 @@ class RecordFiles {
   // Whether every target is one of the record's heads or their ancestor.
   // The walk ends below the shallowest target, not at the oldest revision
   async reaches(meta, targets, load = undefined) {
-    const read = load ?? memoLoad((hash) => this.readNode(meta.id, hash, meta));
+    const read = load ?? this.loader(meta.id, meta);
     const pending = new Set(targets);
     let lowest = Infinity;
     for (const hash of pending) {
@@ -6245,7 +6218,7 @@ class RecordFiles {
       for (let j = 0; j < names.length; j += RECORD_SCAN_BATCH) {
         const page = names.slice(j, j + RECORD_SCAN_BATCH).filter((name) => {
           const slot = jsonStem(name);
-          return SLOT.test(slot) && slot.startsWith(shard) && slot > after;
+          return isDigest(slot) && slot.startsWith(shard) && slot > after;
         });
         const texts = await Promise.all(page.map(read));
         for (let k = 0; k < page.length; k++) {
@@ -6680,7 +6653,7 @@ const conflictError = (message) => codedError('ECONFLICT', message);
 // What a write says of a session or a base that is gone. Read at call
 // time: the bundle defines the editing module after this one
 const isGoneError = (error) =>
-  error?.message === 'Unknown edit session' ||
+  error?.message === unknownEditSession().message ||
   (error?.code === 'ECONFLICT' &&
     error.message === editBaseUnavailable().message);
 
@@ -7238,12 +7211,7 @@ class Record {
       throw new TypeError(`Unknown event ${name}`);
     }
     if (typeof listener !== 'function') throw new TypeError('Invalid listener');
-    let listeners = this.#listeners.get(name);
-    if (!listeners) {
-      listeners = new Set();
-      this.#listeners.set(name, listeners);
-    }
-    listeners.add(listener);
+    nestedSet(this.#listeners, name).add(listener);
     return this;
   }
 
@@ -7280,9 +7248,7 @@ class Record {
       try {
         listener(event);
       } catch (error) {
-        queueMicrotask(() => {
-          throw error;
-        });
+        throwLater(error);
       }
     }
   }
@@ -8340,21 +8306,14 @@ const idbOrderedPage = async (
   return { ids: keys.slice(offset).map((key) => key[3]), total };
 };
 
-const idbRowBytes = (store) =>
-  new Promise((resolve, reject) => {
-    let total = 0;
-    const cursor = store.openCursor();
-    cursor.onerror = () => reject(cursor.error);
-    cursor.onsuccess = () => {
-      const row = cursor.result;
-      if (!row) {
-        resolve(total);
-        return;
-      }
-      total += JSON.stringify(row.value).length;
-      row.continue();
-    };
+const idbRowBytes = async (store) => {
+  let total = 0;
+  await idbWalk(store.openCursor(), (cursor) => {
+    total += JSON.stringify(cursor.value).length;
+    return true;
   });
+  return total;
+};
 
 // The storage owner is the only writer, so the persisted generation is read
 // once at open and written with each change. Every write transaction runs in
@@ -9763,6 +9722,12 @@ const lockedError = () => {
 };
 const isLockError = (error) => lockErrors.has(error);
 const closedError = () => codedError('ECLOSED', 'Key store is closed');
+const keyMissing = (id) => codedError('ENOTFOUND', `Key not found: ${id}`);
+
+const checkSamePurpose = ({ id, purpose }, expected) => {
+  if (purpose === expected) return;
+  throw codedError('ECONFLICT', `Key ${id} has purpose ${purpose}`);
+};
 
 const keyFileName = (id) => {
   const name = `${id}${KEYS_SUFFIX}`;
@@ -9803,10 +9768,8 @@ const checkDerivation = (value, unlockKey) => {
 
 const isMaterial = (value) => typeof value === 'string' && value.length > 0;
 
-const isEpoch = (value) => Number.isSafeInteger(value) && value >= 0;
-
 const isProtectionStep = (value) => {
-  if (!isPlainObject(value) || !isEpoch(value.epoch)) return false;
+  if (!isPlainObject(value) || !isNatural(value.epoch)) return false;
   const { sealed, check, derivation } = value;
   if (typeof sealed !== 'boolean' || !isDerivation(derivation)) return false;
   if (sealed) return isMaterial(check);
@@ -9930,7 +9893,7 @@ const isKeyRecord = (record, id) => {
   if (!Object.hasOwn(KEY_PROFILES, purpose)) return false;
   if (record.algorithm !== KEY_PROFILES[purpose]) return false;
   const isPair = purpose !== 'data';
-  if (!isEpoch(record.epoch) || !isKeyEntry(record, isPair)) return false;
+  if (!isNatural(record.epoch) || !isKeyEntry(record, isPair)) return false;
   if (!isKeyHistory(record.history, record.version, isPair)) return false;
   if (!isEndorsedAs(record)) return false;
   return isShadow(record.next, record, isPair);
@@ -10149,19 +10112,6 @@ const bindKeys = (loaded, session) => {
   return named;
 };
 
-const waitOrAbort = async (promise, signal) => {
-  if (!signal) return promise;
-  signal.throwIfAborted();
-  const aborted = Promise.withResolvers();
-  const onAbort = () => aborted.reject(signal.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  try {
-    return await Promise.race([promise, aborted.promise]);
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-  }
-};
-
 const callHooks = (hooks, name) => {
   for (const hook of hooks) {
     try {
@@ -10253,7 +10203,7 @@ class KeyStore {
       this.#checkOpen();
       if (this.#state === 'unprotected') return;
       if (this.#state === 'unlocked' && this.#isValid()) return;
-      await waitOrAbort(this.#unlocked.promise, signal);
+      await untilAborted(this.#unlocked.promise, signal);
     }
   }
 
@@ -10371,12 +10321,7 @@ class KeyStore {
     const change = () =>
       this.#change(id, async () => {
         const record = await this.#read(id);
-        if (record !== null && record.purpose !== purpose) {
-          throw codedError(
-            'ECONFLICT',
-            `Key ${id} has purpose ${record.purpose}`,
-          );
-        }
+        if (record !== null) checkSamePurpose(record, purpose);
         const isNew = record === null;
         const endorser = isNew ? null : await this.#materialize(record, record);
         const keys = await extractableKeys(purpose, material);
@@ -10390,16 +10335,9 @@ class KeyStore {
       const exported = () => this.#exportPrivate(id, format, options.version);
       return this.#waiting(options.signal, exported);
     }
-    await this.#ready();
-    const record = await this.#read(id);
-    if (record === null) throw codedError('ENOTFOUND', `Key not found: ${id}`);
-    const entry = selectEntry(record, options.version);
-    if (entry.publicKey === null) {
-      throw codedError('EINVALID', `Key ${id} is secret`);
-    }
-    await this.#checkTrusted(record, entry);
-    const publicKey = await this.#publicKeyOf(record, entry);
-    return exportKey(publicKey, format);
+    const found = await this.loadPublic(id, options);
+    if (found === null) throw keyMissing(id);
+    return exportKey(found.publicKey, format);
   }
 
   rotate(id, options = {}) {
@@ -10407,9 +10345,7 @@ class KeyStore {
     const change = () =>
       this.#change(id, async () => {
         const record = await this.#read(id);
-        if (record === null) {
-          throw codedError('ENOTFOUND', `Key not found: ${id}`);
-        }
+        if (record === null) throw keyMissing(id);
         const endorser = await this.#materialize(record, record);
         const keys = await generateKeys(record.purpose);
         return this.#publish(id, record.purpose, keys, record, endorser);
@@ -10707,15 +10643,19 @@ class KeyStore {
     if (state === 'unlocked') this.#resume();
   }
 
+  #dropKey() {
+    this.#unlockKey = null;
+    this.#keyEpoch = -1;
+    this.#changes++;
+    this.#session.controller.abort(lockedError());
+  }
+
   // Locking: drop the key and plaintext at once, then drain key use,
   // re-protection and the hooks; a lock never waits inside a key use
   #beginLock() {
     if (this.#state !== 'unlocked') return;
     this.#state = 'locked';
-    this.#unlockKey = null;
-    this.#keyEpoch = -1;
-    this.#changes++;
-    this.#session.controller.abort(lockedError());
+    this.#dropKey();
     callHooks(this.#hooks, 'lock');
     this.#wipe();
     const generation = ++this.#generation;
@@ -10769,10 +10709,7 @@ class KeyStore {
     if (this.#isClosed) return;
     this.#isClosed = true;
     if (this.#state === 'unlocked') this.#state = 'locked';
-    this.#unlockKey = null;
-    this.#keyEpoch = -1;
-    this.#changes++;
-    this.#session.controller.abort(lockedError());
+    this.#dropKey();
     this.#wipe();
     this.#unlocked.reject(closedError());
     this.#hooks.clear();
@@ -10834,11 +10771,10 @@ class KeyStore {
   }
 
   // Each key mutation is one protected boundary inside its key lock, and
-  // excludes re-protection
-  // A mutation queued behind a transition that failed to settle would
-  // write under a protection that is no longer the one on disk: it fails
-  // with ELOCKED instead, and its caller recovers first. Recovery is not
-  // started here, as it needs the exclusive lock
+  // excludes re-protection. A mutation queued behind a transition that
+  // failed to settle would write under a protection that is no longer the
+  // one on disk: it fails with ELOCKED instead, and its caller recovers
+  // first. Recovery is not started here, as it needs the exclusive lock
   #change(id, fn) {
     const files = this.#files;
     const key = () => {
@@ -10877,12 +10813,7 @@ class KeyStore {
         const keys = await generateKeys(purpose);
         return this.#publish(id, purpose, keys, null);
       }
-      if (record.purpose !== purpose) {
-        throw codedError(
-          'ECONFLICT',
-          `Key ${id} has purpose ${record.purpose}`,
-        );
-      }
+      checkSamePurpose(record, purpose);
       return this.#materialize(record, record);
     });
   }
@@ -10890,7 +10821,7 @@ class KeyStore {
   async #exportPrivate(id, format, version) {
     this.#checkOpen();
     const record = await this.#read(id);
-    if (record === null) throw codedError('ENOTFOUND', `Key not found: ${id}`);
+    if (record === null) throw keyMissing(id);
     const entry = selectEntry(record, version);
     await this.#checkTrusted(record, entry);
     this.#guard(entry.sealed);
@@ -10909,9 +10840,7 @@ class KeyStore {
       return exportKey(imported, format);
     })();
     const exported = await this.#track(exporting);
-    if (this.#session !== session || session.view.signal.aborted) {
-      throw lockedError();
-    }
+    this.#checkSession(session);
     return exported;
   }
 
@@ -10919,12 +10848,16 @@ class KeyStore {
     const session = bindings.get(named);
     if (session === undefined) throw new TypeError('Unknown named keys');
     if (this.#state === 'unlocked' && !this.#isValid()) throw lockedError();
-    const isCurrent = () =>
-      session === this.#session.view && !session.signal.aborted;
-    if (!isCurrent()) throw lockedError();
+    if (!this.#isLive(named)) throw lockedError();
     const result = await this.#track((async () => task(named))());
-    if (!isCurrent()) throw lockedError();
+    if (!this.#isLive(named)) throw lockedError();
     return result;
+  }
+
+  // The session some work started in has not ended since
+  #checkSession(session) {
+    if (session === this.#session && !session.view.signal.aborted) return;
+    throw lockedError();
   }
 
   #isLive(named) {
@@ -11007,16 +10940,12 @@ class KeyStore {
     const entry = { ...created, ...signatures };
     const record = recordOf(id, purpose, epoch, entry, history);
     const loaded = await this.#importEntry(record, entry, key);
-    if (this.#session !== session || session.view.signal.aborted) {
-      throw lockedError();
-    }
+    this.#checkSession(session);
     const name = keyFileName(id);
     await writeJsonState(this.#files, KEYS_FOLDER, name, record);
     this.#forget(id);
     // The record stays written; only a key of the current session is kept
-    if (this.#session !== session || session.view.signal.aborted) {
-      throw lockedError();
-    }
+    this.#checkSession(session);
     const named = bindKeys(loaded, session.view);
     this.#remember(cacheKeyOf(record, entry), named);
     return named;
@@ -11093,9 +11022,7 @@ class KeyStore {
     const session = this.#session;
     const loading = this.#importEntry(record, entry, this.#keyOf(record));
     const loaded = await this.#track(loading);
-    if (this.#session !== session || session.view.signal.aborted) {
-      throw lockedError();
-    }
+    this.#checkSession(session);
     const named = bindKeys(loaded, session.view);
     this.#remember(cacheKey, named);
     return named;
@@ -11153,6 +11080,23 @@ class KeyStore {
   }
 }
 
+// Runs a step that fails with ELOCKED again after unlock, holding nothing
+// while it waits. It repeats only when the key session changed: an error
+// that the session outlived is thrown, as is a failure of a batch that
+// committed a part
+const retryUnlocked = async (keys, signal, step) => {
+  for (;;) {
+    const session = keys.session;
+    try {
+      return await step(session);
+    } catch (error) {
+      if (error?.code !== 'ELOCKED' || error.completed?.length) throw error;
+      await keys.ready({ signal });
+      if (keys.session === session) throw error;
+    }
+  }
+};
+
 // A version a key store verifies with: only that endorsed version of a
 // `sign` key, never the current one in its place
 const storedPublic = async (store, id, version) => {
@@ -11176,9 +11120,8 @@ const rawSigner = (signer) => {
   const use = async (task) => task(keys);
   const loadPublic = async () => publicKey;
   const resolve = async () => ({ version, publicKey });
-  const publicKeyOf = async (wanted) => (wanted === version ? publicKey : null);
   const fields = { keyId, version, epoch, publicKey, isStored: false };
-  return { ...fields, use, loadPublic, resolve, publicKeyOf };
+  return { ...fields, use, loadPublic, resolve };
 };
 
 const signerUnavailable = (keyId) =>
@@ -11247,14 +11190,12 @@ const storedSigner = (signer, store) => {
     const pinned = await pin();
     return pinned === null ? null : pinned.publicKey;
   };
-  const publicKeyOf = (wanted) => storedPublic(store, keyId, wanted);
   const fields = { keyId, version, epoch, publicKey, isStored: true };
-  return { ...fields, use, loadPublic, resolve: pin, publicKeyOf };
+  return { ...fields, use, loadPublic, resolve: pin };
 };
 
 // `resolve` gives the version every signature names and its public key,
-// null while the key store has no such key; `publicKeyOf` verifies one
-// version of the signer's key id only
+// null while the key store has no such key
 const keySigner = (signer, store = null) => {
   if (signer === null || signer === undefined) return null;
   if (signers.has(signer)) return signer;
@@ -11524,7 +11465,7 @@ const binaryCipherFiles = (files, options) => {
     const last = state.ranges.at(-1);
     const extend = first >= state.highWater && last?.[1] === first;
     const tag = extend ? last[2] : createUuid();
-    const frames = new Uint8Array(cipherBytes(end - first));
+    const sectors = [];
     let overwrite = false;
     for (let index = first; index < end; index++) {
       const base = index * CIPHER_DATA;
@@ -11536,10 +11477,15 @@ const binaryCipherFiles = (files, options) => {
       if (previous) overwrite = true;
       const plain = whole ? bytes : await readSector(ctx, index, previous);
       if (!whole) plain.set(bytes, from - base);
-      const aad = sectorAad(ctx, index, tag);
-      const frame = await withKey(ctx, (key) => sealBytes(key, plain, aad));
-      frames.set(frame, cipherBytes(index - first));
+      sectors.push(plain);
     }
+    const frames = new Uint8Array(cipherBytes(end - first));
+    const sealSector = async (plain, i) => {
+      const aad = sectorAad(ctx, first + i, tag);
+      const frame = await withKey(ctx, (key) => sealBytes(key, plain, aad));
+      frames.set(frame, cipherBytes(i));
+    };
+    await Promise.all(sectors.map(sealSector));
     let ranges = replaceCipherRange(state.ranges, first, end, tag);
     if (trim !== undefined) {
       ranges = replaceCipherRange(ranges, end, Infinity, null);
@@ -11569,14 +11515,14 @@ const binaryCipherFiles = (files, options) => {
   };
 
   // A mutation and its metadata, redo record included, is one boundary
-  const operate = async (folder, body, create, plain, encrypted, isChange) => {
+  const operate = async (folder, body, create, plain, encrypted) => {
     const keyId = await policy(folder, create);
     if (!keyId) return plain();
     const run = async () => {
       const opened = await openBody(folder, body, keyId, create);
       return encrypted(opened);
     };
-    const step = isChange ? () => files.protect(run) : run;
+    const step = create ? () => files.protect(run) : run;
     const lock = `cipher:${namespaceOf(folder)}:${body}`;
     return files.lock(lock, 'exclusive', step);
   };
@@ -11659,7 +11605,6 @@ const binaryCipherFiles = (files, options) => {
           position = end;
         }
       },
-      true,
     );
 
   const truncate = (folder, body, size) =>
@@ -11700,7 +11645,6 @@ const binaryCipherFiles = (files, options) => {
         await writeMeta(ctx, staged);
         await replay(ctx, staged);
       },
-      true,
     );
 
   const size = (folder, body) =>
@@ -11815,6 +11759,7 @@ const binaryCipherFiles = (files, options) => {
 // binary.js
 
 const BINARY_PROTECTED = Symbol('binary namespace protected');
+const BINARY_LOCK = Symbol('binary handle locked');
 
 const BINARY_VERSION = 3;
 const BINARY_MANIFEST_DOMAIN = 'gs:binary:manifest:3';
@@ -11837,6 +11782,11 @@ const binaryMissing = () => codedError('ENOTFOUND', 'Binary is unavailable');
 const binaryBusy = () => codedError('EBUSY', 'Binary is in use');
 
 const binaryLocked = () => codedError('ELOCKED', 'Storage is locked');
+
+const binaryComplete = (bytes, length) => {
+  if (bytes.byteLength === length) return bytes;
+  throw codedError('ECORRUPT', 'Incomplete binary read');
+};
 
 // A binary is named by its namespace, hash scheme and digest. Equal digests
 // under different schemes are different binaries: a one-leaf tree root is
@@ -11861,8 +11811,7 @@ const binaryParseIdentity = (key) => {
 const binaryReference = (ref) => {
   if (!isPlainObject(ref)) throw new TypeError('Invalid binary reference');
   const { namespace, hash, digest, size } = ref;
-  const isSize =
-    size === undefined || (Number.isSafeInteger(size) && size >= 0);
+  const isSize = size === undefined || isNatural(size);
   if (!isSegment(namespace) || binaryIdentity(ref) === null || !isSize) {
     throw new TypeError('Invalid binary reference');
   }
@@ -11873,8 +11822,7 @@ const binaryReference = (ref) => {
 const binaryPreviewReference = (ref) => {
   if (!isPlainObject(ref)) throw new TypeError('Invalid binary preview');
   const { namespace, id, size } = ref;
-  const isSize = Number.isSafeInteger(size) && size >= 0;
-  if (!isSegment(namespace) || !isUuid(id) || !isSize) {
+  if (!isSegment(namespace) || !isUuid(id) || !isNatural(size)) {
     throw new TypeError('Invalid binary preview');
   }
   return { namespace, id, size };
@@ -11890,8 +11838,8 @@ const binaryDescriptorKey = (ref) =>
   `sealed:${ref.namespace}:${binaryIdentity(ref)}`;
 
 const binaryCheckLength = (value, maximum) => {
-  const isLength = Number.isSafeInteger(value) && value >= 0;
-  if (!isLength || value > maximum) throw new RangeError('Invalid range');
+  const isLength = isNatural(value) && value <= maximum;
+  if (!isLength) throw new RangeError('Invalid range');
   return value;
 };
 
@@ -12012,8 +11960,8 @@ const binaryManifest = (value) => {
   if (checkedManifests.has(value)) return value;
   if (!isPlainObject(value)) throw new TypeError('Invalid binary manifest');
   const { hash, size, chunkSize, digest, chunks } = value;
-  const isSize = Number.isSafeInteger(size) && size >= 0;
-  const isShape = isSize && binaryIsChunkSize(chunkSize) && isDigest(digest);
+  const isSizes = isNatural(size) && binaryIsChunkSize(chunkSize);
+  const isShape = isSizes && isDigest(digest);
   const isHash = binaryCheckHash(hash, chunkSize);
   if (!isShape || !isHash || !Array.isArray(chunks)) {
     throw new TypeError('Invalid binary manifest');
@@ -12094,9 +12042,9 @@ const binaryDisjointRanges = (ranges, fragments) => {
 // apart as fragments.
 const binaryReceipt = (value, manifest, namespace, body) => {
   const { hash, size, length, chunkSize, ranges, fragments } = value;
-  const isSize = size === null || (Number.isSafeInteger(size) && size >= 0);
-  const isLength = Number.isSafeInteger(length) && length >= 0;
-  const isBounded = isSize && isLength && (size === null || length <= size);
+  const isSize = size === null || isNatural(size);
+  const isBounded =
+    isSize && isNatural(length) && (size === null || length <= size);
   const isFormat = value.version === BINARY_VERSION && isBounded;
   const isChunk = binaryIsChunkSize(chunkSize);
   const isHash = isChunk && binaryCheckHash(hash, chunkSize);
@@ -12281,13 +12229,8 @@ const binaryScan = async (read, receipt, record, budget, signal) => {
     previous = length;
   }
   const release = budget.reserve(peak);
-  const readBlock = async (range) => {
-    const bytes = await read(range);
-    if (bytes.byteLength !== readLength(range)) {
-      throw codedError('ECORRUPT', 'Incomplete binary read');
-    }
-    return bytes;
-  };
+  const readBlock = async (range) =>
+    binaryComplete(await read(range), readLength(range));
   const startRead = (range) => {
     const pending = readBlock(range);
     pending.catch(() => {});
@@ -12386,10 +12329,10 @@ const binaryStream = (open, options = {}) => {
     if (size === 0) return null;
     const release = budget?.reserve(size);
     try {
-      const bytes = await source.read(source.position, size);
-      if (bytes.byteLength !== size) {
-        throw codedError('ECORRUPT', 'Incomplete binary read');
-      }
+      const bytes = binaryComplete(
+        await source.read(source.position, size),
+        size,
+      );
       source.position += size;
       return bytes;
     } finally {
@@ -12628,11 +12571,6 @@ class BinaryBudget {
 }
 
 let binaryResourceOf = null;
-let binaryLockReader = null;
-let binaryLockDraft = null;
-
-const binaryCloseLocked = (handle) =>
-  binaryLockReader(handle) ?? binaryLockDraft(handle);
 
 // A reader serves one immutable resource of the store that issued it: a
 // sealed { namespace, hash, digest, size } or a preview of a pending draft
@@ -12655,11 +12593,6 @@ class BinaryReader {
       const isReader = Object(reader) === reader && #owner in reader;
       if (!isReader || reader.#owner !== owner) return null;
       return reader.#closing === null ? reader.#resource : null;
-    };
-    binaryLockReader = (reader) => {
-      if (!(#owner in reader)) return null;
-      reader.#isLocked ||= reader.#closing === null;
-      return reader.close();
     };
   }
 
@@ -12697,11 +12630,7 @@ class BinaryReader {
     try {
       read = this.#source.read(offset, length);
       this.#reads.add(read);
-      const bytes = await read;
-      if (bytes.byteLength !== length) {
-        throw codedError('ECORRUPT', 'Incomplete binary read');
-      }
-      return bytes;
+      return binaryComplete(await read, length);
     } finally {
       this.#reads.delete(read);
       release();
@@ -12741,6 +12670,12 @@ class BinaryReader {
   close() {
     this.#closing ??= this.#close();
     return this.#closing;
+  }
+
+  // A handle the lock closes fails its later calls as locked, not closed
+  [BINARY_LOCK]() {
+    this.#isLocked ||= this.#closing === null;
+    return this.close();
   }
 
   async #close() {
@@ -12787,14 +12722,6 @@ class BinaryDraft {
   #closing = null;
   #isLocked = false;
   #bodies = '';
-
-  static {
-    binaryLockDraft = (draft) => {
-      if (!(#context in draft)) return null;
-      draft.#isLocked ||= draft.#closing === null;
-      return draft.close();
-    };
-  }
   #key = '';
   #chunkSize = 0;
 
@@ -13008,16 +12935,7 @@ class BinaryDraft {
       fragments = binaryCutRange(fragments, first, limit);
       const release = this.#budget.reserve(limit - first);
       try {
-        const { binary } = this.#files;
-        const chunk = await binary.read(
-          this.#bodies,
-          this.id,
-          first,
-          limit - first,
-        );
-        if (chunk.byteLength !== limit - first) {
-          throw codedError('ECORRUPT', 'Incomplete binary read');
-        }
+        const chunk = await this.#readBody(first, limit - first);
         await binaryVerifyWhole(manifest, chunk, first);
         binaryHashed(hashed, this.#key, receipt, first, chunk);
       } catch (error) {
@@ -13186,16 +13104,13 @@ class BinaryDraft {
       throw new RangeError('Binary range is not confirmed');
     }
     if (length === 0) return new Uint8Array(0);
-    const bytes = await this.#files.binary.read(
-      this.#bodies,
-      this.id,
-      offset,
-      length,
-    );
-    if (bytes.byteLength !== length) {
-      throw codedError('ECORRUPT', 'Incomplete binary read');
-    }
-    return bytes;
+    return this.#readBody(offset, length);
+  }
+
+  async #readBody(offset, length) {
+    const { binary } = this.#files;
+    const bytes = await binary.read(this.#bodies, this.id, offset, length);
+    return binaryComplete(bytes, length);
   }
 
   stream(offset = 0, length = undefined, options = {}) {
@@ -13268,16 +13183,10 @@ class BinaryDraft {
       );
     }
     if (this.#sealing) throw binaryBusy();
-    this.#sealing = this.#sealOnce(options);
-    return this.#track(this.#sealing);
-  }
-
-  async #sealOnce(options) {
-    try {
-      return await this.#seal(options);
-    } finally {
+    this.#sealing = this.#seal(options).finally(() => {
       this.#sealing = null;
-    }
+    });
+    return this.#track(this.#sealing);
   }
 
   // Under the exclusive mutation lock the draft is frozen, its descriptor
@@ -13301,17 +13210,7 @@ class BinaryDraft {
         binaryCheckRange(offset, length, receipt.size);
         const release = this.#budget.reserve(length);
         try {
-          const { binary } = this.#files;
-          const bytes = await binary.read(
-            this.#bodies,
-            this.id,
-            offset,
-            length,
-          );
-          if (bytes.byteLength !== length) {
-            throw codedError('ECORRUPT', 'Incomplete binary read');
-          }
-          return bytes;
+          return await this.#readBody(offset, length);
         } finally {
           release();
         }
@@ -13395,6 +13294,12 @@ class BinaryDraft {
     return this.#closing;
   }
 
+  // A handle the lock closes fails its later calls as locked, not closed
+  [BINARY_LOCK]() {
+    this.#isLocked ||= this.#closing === null;
+    return this.close();
+  }
+
   async #close() {
     const reason = this.#closedError();
     for (const stop of this.#writers) stop(reason);
@@ -13466,7 +13371,7 @@ class BinaryStore {
     }
     for (const handle of this.#handles) {
       if (this.#plainHandles.has(handle)) continue;
-      this.#lockClosing.push(binaryCloseLocked(handle));
+      this.#lockClosing.push(handle[BINARY_LOCK]());
       this.#lockedNamespaces.add(handle.namespace);
     }
   }
@@ -13504,16 +13409,16 @@ class BinaryStore {
     this.#invalidated.clear();
   }
 
-  // An operation on an encrypted namespace starts when keys are unlocked,
-  // and starts again if a lock ends its session. It waits holding nothing,
-  // no handle slot either, cancelled by its signal or by store close; with
-  // `wait: false` it fails at once with ELOCKED instead
   // Whether the namespace's handles live in a key session: storage keys
   // transfers by the same decision
   [BINARY_PROTECTED](namespace) {
     return this.#keys !== null && this.#files.cipher.isEncrypted(namespace);
   }
 
+  // An operation on an encrypted namespace starts when keys are unlocked,
+  // and starts again if a lock ends its session. It waits holding nothing,
+  // no handle slot either, cancelled by its signal or by store close; with
+  // `wait: false` it fails at once with ELOCKED instead
   async #entered(namespace, options, task, isHandle) {
     this.#check();
     binaryRoot(namespace);
@@ -13525,9 +13430,7 @@ class BinaryStore {
       return value;
     }
     const isWaiting = options.wait !== false;
-    const closed = this.#closed.signal;
-    const { signal } = options;
-    const wait = signal ? AbortSignal.any([signal, closed]) : closed;
+    const wait = combinedSignal(options.signal, this.#closed.signal);
     for (;;) {
       const session = await this.#unlocked(wait, isWaiting);
       const isCurrent = () =>
@@ -13692,10 +13595,8 @@ class BinaryStore {
     const isSameManifest =
       expected !== null && binarySameManifest(expected, manifest ?? expected);
     const isHashConflict = hash !== undefined && hash !== receipt.hash;
-    if (isSizeConflict || isHashConflict) {
-      throw codedError('ECONFLICT', 'Binary draft options conflict');
-    }
-    if (manifest !== null && !isSameManifest) {
+    const isManifestConflict = manifest !== null && !isSameManifest;
+    if (isSizeConflict || isHashConflict || isManifestConflict) {
       throw codedError('ECONFLICT', 'Binary draft options conflict');
     }
     const restored =
@@ -14034,18 +13935,15 @@ class BinaryStore {
   async #collect(namespace, referenced, selected, signal) {
     const files = this.#files;
     const sweepAll = selected === null;
+    const list = (name) => files.list(binaryFolder(namespace, name));
     const bodies = sweepAll
       ? await files.binary.bodies(binaryFolder(namespace, 'bodies'))
       : [];
-    const receipts = sweepAll
-      ? await files.list(binaryFolder(namespace, 'pending'))
-      : [];
+    const receipts = sweepAll ? await list('pending') : [];
     const descriptors = sweepAll
-      ? await files.list(binaryFolder(namespace, 'sealed'))
+      ? await list('sealed')
       : Array.from(selected, (key) => `${key}.json`);
-    const manifests = sweepAll
-      ? await files.list(binaryFolder(namespace, 'manifests'))
-      : [];
+    const manifests = sweepAll ? await list('manifests') : [];
     const drafts = new Set();
     for (let i = 0; i < receipts.length; i++) {
       const stem = jsonStem(receipts[i]);
@@ -14218,9 +14116,7 @@ const mediaRespond = (reader, request, contentType) => {
 const serveMedia = async (binary, request, ref, options = {}) => {
   const { contentType = MEDIA_TYPE, authorize, waitUntil } = options;
   const pending = options.pending === true;
-  const signal = options.signal
-    ? AbortSignal.any([request.signal, options.signal])
-    : request.signal;
+  const signal = combinedSignal(request.signal, options.signal);
   signal.throwIfAborted();
   if (!MEDIA_METHODS.includes(request.method)) {
     const headers = { Allow: 'GET, HEAD' };
@@ -14317,8 +14213,6 @@ const hashBlock = async (block) => {
   return hashHeader({ ...block, dataHash });
 };
 
-const isSequence = (value) => Number.isSafeInteger(value) && value >= 0;
-
 // A pruning marker repeats the position of the record header it keeps
 const isMarkerOf = (marker, hash, header) =>
   marker.hash === hash &&
@@ -14336,7 +14230,7 @@ const auditRecordData = (data) => {
 const checkRouting = (routing) => {
   if (!routing || !isRecordId(routing.id)) return false;
   if (routing.checksum !== null && !isDigest(routing.checksum)) return false;
-  if (!isSequence(routing.count)) return false;
+  if (!isNatural(routing.count)) return false;
   const { links } = routing;
   if (!Array.isArray(links) || links.length > SLOT_BITS) return false;
   let depth = -1;
@@ -14479,7 +14373,7 @@ const checkBlock = (block, isHeader) => {
   if (typeof block !== 'object' || block === null) return 'Not an object';
   if (block.pruned !== undefined) return 'Unexpected pruning marker';
   if (!isUuid(block.chain)) return 'Invalid chain id';
-  if (!isSequence(block.sequence)) return 'Invalid sequence';
+  if (!isNatural(block.sequence)) return 'Invalid sequence';
   const isRoot = block.previous === null;
   if (!isRoot && !isDigest(block.previous)) return 'Invalid previous link';
   if (!Number.isFinite(block.timestamp)) return 'Invalid timestamp';
@@ -14544,7 +14438,7 @@ const linkError = (hash, sequence, entry) => {
 
 const checkTail = (tail) => {
   const isObject = typeof tail === 'object' && tail !== null;
-  const isTail = isObject && isUuid(tail.chain) && isSequence(tail.sequence);
+  const isTail = isObject && isUuid(tail.chain) && isNatural(tail.sequence);
   const hasCandidate = isObject && tail.candidate !== undefined;
   if (!isTail || !isDigest(tail.hash)) return false;
   return !hasCandidate || isDigest(tail.candidate);
@@ -14937,10 +14831,8 @@ class Blockchain {
       const { hash: root } = await this.#root(tail);
       const pointer = await this.#pointer(tail);
       const isLinked = block.rotation === pointer;
-      if (reason || block.recordRoot !== root || !isLinked) {
-        throw codedError('EINVALID', 'Prepared block is not valid');
-      }
-      if (isRotationData(block.data)) {
+      const isValid = !reason && block.recordRoot === root && isLinked;
+      if (!isValid || isRotationData(block.data)) {
         throw codedError('EINVALID', 'Prepared block is not valid');
       }
       await this.#writeBlockFile(hash, block);
@@ -15369,8 +15261,9 @@ class Blockchain {
 
   // A single block outside a walk belongs to this chain's anchors, within
   // the era of the anchor it names
-  async #checkMember(hash, header) {
-    const members = await this.#establish(await this.head());
+  async #checkMember(hash, header, head = null) {
+    const tail = head === null ? await this.head() : head;
+    const members = await this.#establish(tail);
     if (header.sequence === 0) {
       if (hash === members.list[0].hash) return;
       throw codedError('EINVALID', `Foreign genesis: ${hash}`);
@@ -15443,17 +15336,18 @@ class Blockchain {
     return header;
   }
 
-  async readBlock(hash) {
+  // A walk that holds the chain lock passes the head it has read
+  async readBlock(hash, head) {
     if (!isDigest(hash)) throw new TypeError(`Invalid block hash: ${hash}`);
     const entry = await this.#load(hash);
     if (entry.block) {
-      await this.#checkMember(hash, entry.block);
+      await this.#checkMember(hash, entry.block, head);
       this.#issued.add(entry.block);
       return entry.block;
     }
     if (entry.marker?.hash === hash) {
       const { header } = entry.marker;
-      if (header) await this.#checkMember(hash, header);
+      if (header) await this.#checkMember(hash, header, head);
       return entry.marker;
     }
     if (entry.reason) throw codedError('EINVALID', entry.reason);
@@ -15605,7 +15499,7 @@ class Blockchain {
     if (!from) return { hash: tail.hash, sequence: tail.sequence, reason: '' };
     const entry = await this.#load(from);
     const sequence = entry.block?.sequence ?? entry.marker?.sequence;
-    if (!isSequence(sequence) || sequence > tail.sequence) {
+    if (!isNatural(sequence) || sequence > tail.sequence) {
       const reason = `Not a chain member: ${from}`;
       return { hash: from, sequence: -1, reason };
     }
@@ -15616,7 +15510,7 @@ class Blockchain {
 
   async validate(options = {}) {
     const { last = Infinity, from = null, checkpoints = null } = options;
-    if (last !== Infinity && (!isSequence(last) || !last)) {
+    if (last !== Infinity && (!isNatural(last) || !last)) {
       throw new RangeError('Invalid validation length');
     }
     if (from !== null && !isDigest(from)) {
@@ -15717,15 +15611,14 @@ const subtreeRoot = async (leaves, start, end, memo) => {
   return root;
 };
 
-const merkleRoot = (leafHashes) => {
+const merkleRoot = (leafHashes, memo) => {
   if (leafHashes.length === 0) return Promise.resolve(MERKLE_EMPTY);
-  return subtreeRoot(leafHashes, 0, leafHashes.length);
+  return subtreeRoot(leafHashes, 0, leafHashes.length, memo);
 };
 
 // RFC 9162 2.1.3.1: siblings ordered from the leaf to the root
 const inclusionProof = async (leafHashes, index, memo) => {
-  const isIndex = Number.isSafeInteger(index) && index >= 0;
-  if (!isIndex || index >= leafHashes.length) {
+  if (!isNatural(index) || index >= leafHashes.length) {
     throw new RangeError(`Leaf index out of range: ${index}`);
   }
   const siblings = [];
@@ -15901,9 +15794,10 @@ class EpochPages {
       cursor = Math.floor(cursor / EPOCH_PAGE);
       const upper = await this.#page(depth, cursor, count);
       if (upper[index] !== root) throw treeError();
-      const siblings = await inclusionProof(upper, index);
+      const memo = new Map();
+      const siblings = await inclusionProof(upper, index, memo);
       path.push(...siblings);
-      root = await merkleRoot(upper);
+      root = await merkleRoot(upper, memo);
       width = Math.ceil(width / EPOCH_PAGE);
     }
     if (root !== checkpoint.root) throw treeError();
@@ -15993,8 +15887,9 @@ const isParentOf = (parent, child) =>
 const hashCheckpoint = (checkpoint) =>
   digest(CHECKPOINT_DOMAIN, withoutSignature(checkpoint));
 
-const isPosition = (value) =>
-  value === null || (Number.isSafeInteger(value) && value >= 0);
+const checkpointLeaves = (hashes) => hashes.map((hash) => ['checkpoint', hash]);
+
+const isPosition = (value) => value === null || isNatural(value);
 
 const isCheckpoint = (value) => {
   if (typeof value !== 'object' || value === null) return false;
@@ -16004,15 +15899,12 @@ const isCheckpoint = (value) => {
   if (!isUuid(value.chain) || value.protocol !== CHECKPOINT_PROTOCOL) {
     return false;
   }
-  if (!Number.isSafeInteger(count) || count < 0 || !isDigest(value.root)) {
-    return false;
-  }
+  if (!isNatural(count) || !isDigest(value.root)) return false;
   const { first, last, signer, sealed } = value;
   if (
     sealed !== null &&
     (!sealed ||
-      !Number.isSafeInteger(sealed.sequence) ||
-      sealed.sequence < 0 ||
+      !isNatural(sealed.sequence) ||
       !isDigest(sealed.hash) ||
       !isDigest(sealed.rotation) ||
       (sealed.recordRoot !== null && !isDigest(sealed.recordRoot)))
@@ -16593,13 +16485,13 @@ class Checkpoints {
         await this.#writeJson(scratch, name, packet);
         page = [];
       }
-      const block = await this.#chain.readBlock(hash);
+      const block = await this.#chain.readBlock(hash, head);
       if (block.pruned || block.sequence !== sequence) {
         const message = `Unsealed block unavailable: ${hash}`;
         throw codedError('EINVALID', message);
       }
       const recordRoot = block.record === true ? hash : block.recordRoot;
-      const rotation = isAnchorBlock(block) ? hash : block.rotation;
+      const rotation = anchorAfter(hash, block);
       const { timestamp } = block;
       page.push({ hash, sequence, recordRoot, rotation, timestamp });
       hash = block.previous;
@@ -16913,7 +16805,7 @@ class Checkpoints {
       if (checkpoint.last !== null) last = checkpoint.last;
       time = child.end;
     }
-    const leaves = children.map((hash) => ['checkpoint', hash]);
+    const leaves = checkpointLeaves(children);
     return { leaves, first, last, children };
   }
 
@@ -17049,7 +16941,8 @@ class Checkpoints {
     const nowMs = options.now ?? this.#now();
     const hash = await this.#checkCommitment(commitment, publicKey, nowMs);
     return this.#chain.serialize(async () => {
-      const pending = await this.#loadPending();
+      if (this.#pending === null) await this.#loadPending();
+      const pending = this.#pending;
       signal?.throwIfAborted();
       const known = pending.get(hash);
       if (known) return this.#receiptOf(hash, known.start);
@@ -17102,7 +16995,10 @@ class Checkpoints {
         signal?.throwIfAborted();
         await this.#files.write(folder, `${hash}.json`, text, { signal });
       };
+      // A write that failed may still have landed: the next call reads again
+      this.#pending = null;
       await this.#files.protect(admit, { signal });
+      this.#pending = pending;
       this.#arrival = arrival;
       this.#pendingBytes += text.length;
       pending.set(hash, entry);
@@ -17122,7 +17018,7 @@ class Checkpoints {
       if (index < 0) {
         throw codedError('EINVALID', `Child not in parent: ${hash}`);
       }
-      const leaves = parent.children.map((item) => ['checkpoint', item]);
+      const leaves = checkpointLeaves(parent.children);
       const path = await inclusionProof(await leafHashesOf(leaves), index);
       result.push({ checkpoint: parent, index, path });
       child = parent;
@@ -17263,8 +17159,7 @@ class Checkpoints {
     }
     const proof = await this.#findProof(hash, MAX_CONTINUITY);
     if (!proof) return { pending: true };
-    const top = proof.steps.at(-1).checkpoint;
-    const verified = await verifyProof(proof, top, this.#publicKey);
+    const verified = await this.#verifyTop(proof);
     if (!verified) {
       throw codedError('EINVALID', 'Invalid invocation inclusion');
     }
@@ -17309,13 +17204,19 @@ class Checkpoints {
       knownHash === undefined ? await hashCheckpoint(checkpoint) : knownHash;
     const { children } = checkpoint;
     if (children) {
-      const leaves = children.map((item) => ['checkpoint', item]);
+      const leaves = checkpointLeaves(children);
       const root = await merkleRoot(await leafHashesOf(leaves));
       if (root !== checkpoint.root) return false;
     }
     const publicKey = this.#publicKey;
     if (!publicKey || checkpoint.chain !== this.#chain.id) return false;
     return this.#isSigned(checkpoint, hash);
+  }
+
+  // Up to the checkpoint the proof itself ends with
+  #verifyTop(proof) {
+    const top = proof.steps.at(-1).checkpoint;
+    return verifyProof(proof, top, this.#publicKey);
   }
 
   async #pinProofs(pinned) {
@@ -17327,8 +17228,7 @@ class Checkpoints {
       if (proof === null) {
         throw codedError('EPRUNED', `Requested proof unavailable: ${hash}`);
       }
-      const top = proof.steps[proof.steps.length - 1].checkpoint;
-      const isValid = await verifyProof(proof, top, this.#publicKey);
+      const isValid = await this.#verifyTop(proof);
       if (!isValid) throw codedError('EINVALID', `Invalid proof: ${hash}`);
       await this.#writeJson(folder, `${hash}.json`, proof);
     }
@@ -17350,7 +17250,9 @@ class Checkpoints {
   async #pruneEpoch(checkpoint, pinned, marker, counts) {
     const pages = this.#pages(checkpoint);
     const head = await this.#chain.head();
-    const floor = await this.#floorBlocks();
+    // The sealed floor stays: a reopened chain checks the anchor its
+    // checkpoint names against the floor header
+    const floor = (await this.#loadState())?.hash ?? null;
     const epoch = { checkpoint, head, floor, pinned, marker, counts };
     epoch.upper = null;
     for (let offset = 0; offset < checkpoint.count; offset += EPOCH_PAGE) {
@@ -17367,8 +17269,7 @@ class Checkpoints {
       const { path } = proof.steps[0];
       return verifyInclusion({ leaf, index, size, path, root });
     }
-    const top = proof.steps[proof.steps.length - 1].checkpoint;
-    const isValid = await verifyProof(proof, top, this.#publicKey);
+    const isValid = await this.#verifyTop(proof);
     if (isValid) epoch.upper = proof.steps.slice(1);
     return isValid;
   }
@@ -17381,11 +17282,11 @@ class Checkpoints {
     const read = new Map();
     for (const [kind, hash] of leaves) {
       if (kind !== 'block' || pinned.has(hash)) continue;
-      if (hash === head.hash || floor.has(hash)) {
+      if (hash === head.hash || hash === floor) {
         kept.add(hash);
         continue;
       }
-      const block = await this.#chain.readBlock(hash);
+      const block = await this.#chain.readBlock(hash, head);
       if (block.pruned) continue;
       // Anchors name who signs the chain and checkpoints: always kept
       const isRecord = block.record === true;
@@ -17433,13 +17334,6 @@ class Checkpoints {
         counts.blocks++;
       }
     }
-  }
-
-  // The sealed floor stays: a reopened chain checks the anchor its
-  // checkpoint names against the floor header
-  async #floorBlocks() {
-    const state = await this.#loadState();
-    return new Set(state?.hash ? [state.hash] : []);
   }
 
   async #pruneTree(checkpoint, pinned, marker, counts) {
@@ -18436,8 +18330,6 @@ const invalidEditing = () => codedError('EPROTOCOL', 'Invalid editing request');
 const editBaseUnavailable = () =>
   codedError('ECONFLICT', 'Edit base is no longer available');
 
-const isEditTime = (value) => Number.isSafeInteger(value) && value >= 0;
-
 const isEditDuration = (value) =>
   Number.isSafeInteger(value) && value > 0 && value <= EDIT_MAX_DURATION;
 
@@ -18476,8 +18368,8 @@ const isEditEntry = (entry) => {
     isReplicaLabel(entry.replica);
   if (!isShaped || !isEditBase(entry.base)) return false;
   const isTimed =
-    isEditTime(entry.started) &&
-    isEditTime(entry.expires) &&
+    isNatural(entry.started) &&
+    isNatural(entry.expires) &&
     isEditDuration(entry.duration);
   const isRemote = entry.origin === 'remote';
   const remoteState = isRemote
@@ -18490,25 +18382,27 @@ const isWireRegistration = (item) =>
   hasExactKeys(item, EDIT_REGISTRATION_KEYS) &&
   isUuid(item.session) &&
   isReplicaLabel(item.replica) &&
-  isEditTime(item.started) &&
-  isEditTime(item.expires) &&
+  isNatural(item.started) &&
+  isNatural(item.expires) &&
   typeof item.reserve === 'boolean';
+
+const wireRegistration = (entry) => ({
+  session: entry.session,
+  replica: entry.replica,
+  started: entry.started,
+  expires: entry.expires,
+  reserve: entry.reserve,
+});
 
 const parseRegistrations = (list) => {
   const isList = Array.isArray(list) && list.length <= EDIT_LIST_ENTRIES;
   if (!isList || !list.every(isWireRegistration)) throw invalidEditing();
-  return list.map(({ session, replica, started, expires, reserve }) => ({
-    session,
-    replica,
-    started,
-    expires,
-    reserve,
-  }));
+  return list.map(wireRegistration);
 };
 
 const parseRegisterReply = (reply) => {
   const isReply =
-    hasExactKeys(reply, ['expires', 'others']) && isEditTime(reply.expires);
+    hasExactKeys(reply, ['expires', 'others']) && isNatural(reply.expires);
   if (!isReply) throw invalidEditing();
   return parseRegistrations(reply.others);
 };
@@ -18525,21 +18419,9 @@ const parseListReply = (reply, ids) => {
   return result;
 };
 
-const wireRegistration = (entry) => ({
-  session: entry.session,
-  replica: entry.replica,
-  started: entry.started,
-  expires: entry.expires,
-  reserve: entry.reserve,
-});
-
 const viewRegistration = (entry, origin) => ({
-  session: entry.session,
-  replica: entry.replica,
+  ...wireRegistration(entry),
   origin,
-  started: entry.started,
-  expires: entry.expires,
-  reserve: entry.reserve,
 });
 
 // Reservations first, then the oldest: a capped reply keeps the warnings
@@ -18565,16 +18447,6 @@ const isLiveEntry = (entry, now) =>
 // Expiry ends every registration, local or remote, whichever process
 // opened it: a closed tab or a crash leaves nothing behind for good
 const isPurgeable = (entry, now) => entry.expires <= now;
-
-// A torn file reads as null, as one of the wrong shape does
-const readEditEntry = async (files, name) => {
-  try {
-    return await readJsonState(files, EDITS_FOLDER, name);
-  } catch (error) {
-    if (error?.code === 'ECORRUPT') return null;
-    throw error;
-  }
-};
 
 const checkRequest = (request) => {
   const op = request?.op;
@@ -18787,7 +18659,6 @@ class EditRegistry {
   #entries = new Map();
   #records = new Map();
   #replicas = new Map();
-  #local = 0;
   #remote = 0;
   #known = new Map();
   #attempted = new Set();
@@ -18818,6 +18689,10 @@ class EditRegistry {
     return this.#entries.size;
   }
 
+  get #local() {
+    return this.#entries.size - this.#remote;
+  }
+
   // A damaged file never fails the storage: it is removed and returned as
   // an ECORRUPT error, as damaged progress files are. Its session is lost,
   // which costs only the base it kept and its notice to others
@@ -18829,7 +18704,7 @@ class EditRegistry {
       const name = names[i];
       const session = jsonStem(name);
       if (session === '') continue;
-      const entry = await readEditEntry(this.#files, name);
+      const entry = await readJsonOrNull(this.#files, EDITS_FOLDER, name);
       if (!isEditEntry(entry) || entry.session !== session) {
         const message = `Edit registration is malformed: ${name}`;
         problems.push(codedError('ECORRUPT', message));
@@ -18853,16 +18728,8 @@ class EditRegistry {
 
   #add(entry) {
     this.#entries.set(entry.session, entry);
-    let sessions = this.#records.get(entry.id);
-    if (!sessions) {
-      sessions = new Set();
-      this.#records.set(entry.id, sessions);
-    }
-    sessions.add(entry.session);
-    if (entry.origin === 'local') {
-      this.#local++;
-      return;
-    }
+    nestedSet(this.#records, entry.id).add(entry.session);
+    if (entry.origin === 'local') return;
     this.#remote++;
     const count = this.#replicas.get(entry.replica) ?? 0;
     this.#replicas.set(entry.replica, count + 1);
@@ -18873,10 +18740,7 @@ class EditRegistry {
     const sessions = this.#records.get(entry.id);
     sessions.delete(entry.session);
     if (sessions.size === 0) this.#records.delete(entry.id);
-    if (entry.origin === 'local') {
-      this.#local--;
-      return;
-    }
+    if (entry.origin === 'local') return;
     this.#remote--;
     const count = this.#replicas.get(entry.replica) - 1;
     if (count === 0) this.#replicas.delete(entry.replica);
@@ -18949,9 +18813,7 @@ class EditRegistry {
     try {
       this.#onError(error);
     } catch (failure) {
-      queueMicrotask(() => {
-        throw failure;
-      });
+      throwLater(failure);
     }
   }
 
@@ -18968,26 +18830,20 @@ class EditRegistry {
     try {
       this.#changed(editResource(entry));
     } catch (error) {
-      queueMicrotask(() => {
-        throw error;
-      });
+      throwLater(error);
     }
   }
 
-  #ownEntry(session) {
+  sessionOf(session) {
     const entry = typeof session === 'string' && this.#entries.get(session);
     const isOwn = entry && entry.origin === 'local';
     return isOwn && entry.remote !== 'released' ? entry : null;
   }
 
-  sessionOf(session) {
-    return this.#ownEntry(session);
-  }
-
   // This replica's own unreleased session of the record, also expired
   // until a purge drops it. The only registry call a write path makes
   own(session, id) {
-    const entry = this.#ownEntry(session);
+    const entry = this.sessionOf(session);
     if (!entry || entry.id !== id) throw unknownEditSession();
     const base = entry.base === null ? null : entry.base.slice();
     return { id, entity: entry.entity, scope: entry.scope, base };
@@ -19026,7 +18882,7 @@ class EditRegistry {
     const sessions = this.#records.get(id);
     if (!sessions) return null;
     for (const session of sessions) {
-      const entry = this.#ownEntry(session);
+      const entry = this.sessionOf(session);
       if (entry) return editResource(entry);
     }
     return null;
@@ -19199,7 +19055,7 @@ class EditRegistry {
   // Resolves with the session before and after the change
   #update(session, change) {
     return this.#locked(async () => {
-      const previous = this.#ownEntry(session);
+      const previous = this.sessionOf(session);
       if (!previous) throw unknownEditSession();
       const next = change(previous, this.#now());
       const entry = await this.#store({ ...previous, ...next });
@@ -19231,7 +19087,7 @@ class EditRegistry {
     try {
       const reply = await untilAborted(send(request, { signal }), signal);
       const isReply =
-        hasExactKeys(reply, ['expires']) && isEditTime(reply.expires);
+        hasExactKeys(reply, ['expires']) && isNatural(reply.expires);
       if (isReply) await this.#acknowledge(entry);
     } catch (error) {
       if (error?.code === 'ENOTFOUND') await this.#register(entry, signal);
@@ -19246,7 +19102,7 @@ class EditRegistry {
     if (!isEditBase(base)) throw new TypeError('Invalid edit base');
     let failure = null;
     const entry = await this.#locked(async () => {
-      const current = this.#ownEntry(session);
+      const current = this.sessionOf(session);
       if (!current || current.id !== id) throw unknownEditSession();
       const isLocal = current.remote === 'local';
       const advanced = this.#put({
@@ -19274,7 +19130,7 @@ class EditRegistry {
   settle(session, id, base) {
     if (!isEditBase(base)) throw new TypeError('Invalid edit base');
     return this.#locked(async () => {
-      const current = this.#ownEntry(session);
+      const current = this.sessionOf(session);
       const isBehind = current?.id === id && !sameJson(current.base, base);
       if (!isBehind) return false;
       const isLocal = current.remote === 'local';
@@ -19286,7 +19142,7 @@ class EditRegistry {
 
   async release(session) {
     const released = await this.#locked(async () => {
-      const entry = this.#ownEntry(session);
+      const entry = this.sessionOf(session);
       if (!entry) return null;
       const isSent = this.#attempted.has(session);
       if (entry.remote === 'local' || !isSent) {
@@ -19449,8 +19305,6 @@ const CONFLICTS_FOLDER = 'conflicts';
 const CONFLICT_FORMAT = 1;
 const CONFLICT_PAGE = 100;
 const CONFLICT_MAX_PAGE = 1024;
-const CONFLICT_SLOT = /^[0-9a-f]{64}$/;
-const CONFLICT_ABSENT = Symbol('absent');
 const CONFLICT_ORIGINS = ['local', 'remote', 'unknown'];
 const CONFLICT_ANNOTATION_KEYS = [
   'format',
@@ -19460,15 +19314,6 @@ const CONFLICT_ANNOTATION_KEYS = [
   'stale',
   'kept',
   'since',
-];
-const CONFLICT_STRATEGIES = [
-  'automatic',
-  'manual',
-  'prefer-local',
-  'prefer-remote',
-  'prefer-authority',
-  'keep-both',
-  'custom',
 ];
 const UNATTENDED_POLICIES = ['automatic', 'keep-both'];
 const INTERACTIVE_POLICIES = ['manual', 'prefer-local', 'prefer-remote'];
@@ -19493,24 +19338,11 @@ const strategyNotApplicable = () =>
 const ambiguousPreference = () =>
   codedError('EINVALID', 'Preferred version is ambiguous');
 
-const historyChanged = () =>
-  codedError('ECONFLICT', 'Revision history changed');
-
 // Binds the record to the conflicting versions (D11.9)
 const conflictKey = (record, heads) => {
   const { id, entity, scope } = record;
   const sorted = heads.toSorted();
   return digest(CONFLICT_DOMAIN, [id, entity, scope, sorted]);
-};
-
-const isConflictState = (state) => {
-  if (!isPlainObject(state) || typeof state.present !== 'boolean') {
-    return false;
-  }
-  const size = Object.keys(state).length;
-  if (!state.present) return size === 1;
-  const hasValue = Object.hasOwn(state, 'value') && state.value !== undefined;
-  return size === 2 && hasValue;
 };
 
 const isOrigins = (origins, heads) => {
@@ -19535,8 +19367,7 @@ const isAnnotation = (annotation) => {
     isOrigins(annotation.origins, heads) &&
     typeof annotation.stale === 'boolean' &&
     typeof annotation.kept === 'boolean' &&
-    Number.isSafeInteger(since) &&
-    since >= 0
+    isNatural(since)
   );
 };
 
@@ -19545,62 +19376,15 @@ const sameConflictHeads = (a, b) =>
 
 const hasCommonHead = (a, b) => a.some((head) => b.includes(head));
 
-const conflictProperty = (object, key) => {
-  const isPresent = Object.hasOwn(object, key) && object[key] !== undefined;
-  return isPresent ? object[key] : CONFLICT_ABSENT;
-};
-
-const sameConflictValue = (a, b) => sameJson(a, b, CONFLICT_ABSENT);
-
-const conflictKeys = (objects) => {
-  const keys = new Set();
-  for (let i = 0; i < objects.length; i++) {
-    const names = Object.keys(objects[i]);
-    for (let j = 0; j < names.length; j++) keys.add(names[j]);
-  }
-  return Array.from(keys).sort();
-};
-
-// The three-way merge of `revisions.js`: a side equal to the base yields to
-// the other, objects merge per field, anything else changed on both sides is
-// a conflicting path, where the merge takes the given side
-const mergeConflictValue = (sides, place, paths, side) => {
-  const base = sides[MERGE_BASE];
-  const left = sides[MERGE_LEFT];
-  const right = sides[MERGE_RIGHT];
-  if (sameConflictValue(left, right)) return left;
-  if (sameConflictValue(left, base)) return right;
-  if (sameConflictValue(right, base)) return left;
-  const isBaseMergeable = base === CONFLICT_ABSENT || isPlainObject(base);
-  const isMergeable = isPlainObject(left) && isPlainObject(right);
-  if (!isBaseMergeable || !isMergeable) {
-    paths.push(place);
-    return sides[side];
-  }
-  const common = base === CONFLICT_ABSENT ? {} : base;
-  const keys = conflictKeys([common, left, right]);
-  const result = {};
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const before = conflictProperty(common, key);
-    const ours = conflictProperty(left, key);
-    const theirs = conflictProperty(right, key);
-    const below = [before, ours, theirs];
-    const value = mergeConflictValue(below, place.concat(key), paths, side);
-    if (value !== CONFLICT_ABSENT) result[key] = value;
-  }
-  return result;
-};
-
 // Paths are reported within the record value; the whole record is `[]`
 const valuePath = (path) => (path[0] === 'value' ? path.slice(1) : []);
 
 const mergeConflictStates = (base, left, right, side) => {
   const found = [];
-  const sides = [base, left, right];
-  const state = mergeConflictValue(sides, [], found, side);
+  const pick = (...sides) => sides[side];
+  const state = mergeRevisionValue(base, left, right, [], found, pick);
   const paths = found.map(valuePath);
-  return { state, paths, isValid: isConflictState(state) };
+  return { state, paths, isValid: isRevisionState(state) };
 };
 
 const stateView = (revision, state) => ({
@@ -19608,13 +19392,6 @@ const stateView = (revision, state) => ({
   value: state.present ? copyJson(state.value) : null,
   deleted: !state.present,
 });
-
-const freezeConflictInput = (value) => {
-  if (value === null || typeof value !== 'object') return value;
-  const values = Object.values(value);
-  for (let i = 0; i < values.length; i++) freezeConflictInput(values[i]);
-  return Object.freeze(value);
-};
 
 const annotationFor = (annotation, heads) => {
   const isCurrent = annotation && sameConflictHeads(annotation.heads, heads);
@@ -19713,7 +19490,7 @@ const resolverInput = (analysis) => {
   const heads = analysis.heads.map((revision) =>
     stateView(revision, analysis.states.get(revision)),
   );
-  return freezeConflictInput({
+  return freezeRecord({
     id: record.id,
     entity: record.entity,
     scope: record.scope,
@@ -19849,7 +19626,7 @@ const RESOLUTIONS = {
 const decideResolution = async (analysis, options, context) => {
   const { key, strategy } = options;
   if (!analysis || key !== analysis.key) throw conflictChanged();
-  if (!CONFLICT_STRATEGIES.includes(strategy)) {
+  if (!Object.keys(RESOLUTIONS).includes(strategy)) {
     throw new TypeError('Unknown conflict strategy');
   }
   return RESOLUTIONS[strategy](analysis, options, context);
@@ -19874,8 +19651,6 @@ const reconcilePlan = async (policy, record, graph) => {
   return { input: resolverInput(analysis), parents, resolver: policy.custom };
 };
 
-// Runs a planned custom resolver: a throw or null keeps both heads, and a
-// throw is reported (fail closed)
 // A refused automatic merge, reported as `error`: it names the record that
 // keeps both heads and carries the refusal as its cause and code
 const mergeRefusal = (record, cause) => {
@@ -19886,6 +19661,8 @@ const mergeRefusal = (record, cause) => {
   return error;
 };
 
+// Runs a planned custom resolver: a throw or null keeps both heads, and a
+// throw is reported (fail closed)
 const runResolver = async (plan, resolvers, onError) => {
   try {
     const state = await resolvers.run(plan.resolver, plan.input);
@@ -19943,7 +19720,7 @@ const conflictPolicyOf = (entity, resolvers) => {
 
 const checkConflictCursor = (cursor) => {
   if (cursor === undefined || cursor === null) return '';
-  if (typeof cursor === 'string' && CONFLICT_SLOT.test(cursor)) return cursor;
+  if (isDigest(cursor)) return cursor;
   throw new TypeError('Invalid conflict cursor');
 };
 
@@ -20083,7 +19860,7 @@ class ConflictAnnotations {
     const slots = [];
     for (let i = 0; i < names.length; i++) {
       const slot = jsonStem(names[i]);
-      if (CONFLICT_SLOT.test(slot) && slot > after) slots.push(slot);
+      if (isDigest(slot) && slot > after) slots.push(slot);
     }
     const chosen = slots.sort().slice(0, size);
     const items = [];
@@ -20102,9 +19879,8 @@ class ConflictAnnotations {
     const found = [];
     for (let i = 0; i < items.length; i++) {
       const meta = await readMeta(items[i].id);
-      const isConflict =
-        meta?.strategy === 'versioned' && meta.heads.length > 1;
-      if (!isConflict || !matchesConflictQuery(meta, query)) continue;
+      if (!meta || !isConflicted(meta)) continue;
+      if (!matchesConflictQuery(meta, query)) continue;
       const annotation = annotationFor(items[i], meta.heads);
       found.push({
         id: meta.id,
@@ -20249,10 +20025,9 @@ const PROGRESS_FORMAT = 1;
 const PROGRESS_KINDS = ['client', 'uplink'];
 // An uplink entry is named like its peer file, a client entry by a digest
 const UPLINK_KEY = /^[0-9a-f]{40}$/;
-const CLIENT_KEY = /^[0-9a-f]{64}$/;
 const kindOfKey = (key) => {
   if (UPLINK_KEY.test(key)) return 'uplink';
-  return CLIENT_KEY.test(key) ? 'client' : null;
+  return isDigest(key) ? 'client' : null;
 };
 const MAX_PROGRESS = 4096;
 // Amendment 1 of N5 §13: one replica's selections never crowd out others
@@ -20261,8 +20036,6 @@ const MAX_LABEL = 256;
 const SEQ_SAVE_MS = 60000;
 const MARK_INTERVAL = 3600000;
 const DEFAULT_ABSENCE = 30 * 86400000;
-
-const isTime = (value) => Number.isSafeInteger(value) && value >= 0;
 
 const checkAbsence = (absence = DEFAULT_ABSENCE) => {
   if (!Number.isSafeInteger(absence) || absence <= 0) {
@@ -20278,9 +20051,9 @@ const isProgressEntry = (entry) =>
   typeof entry.replica === 'string' &&
   entry.replica.length > 0 &&
   entry.replica.length <= MAX_LABEL &&
-  isTime(entry.seq) &&
-  isTime(entry.acked) &&
-  isTime(entry.seen);
+  isNatural(entry.seq) &&
+  isNatural(entry.acked) &&
+  isNatural(entry.seen);
 
 const isMarks = (state) =>
   isPlainObject(state) &&
@@ -20290,23 +20063,13 @@ const isMarks = (state) =>
     (mark, i, marks) =>
       Array.isArray(mark) &&
       mark.length === 2 &&
-      isTime(mark[0]) &&
-      isTime(mark[1]) &&
+      isNatural(mark[0]) &&
+      isNatural(mark[1]) &&
       (i === 0 || (mark[0] > marks[i - 1][0] && mark[1] >= marks[i - 1][1])),
   );
 
 const progressError = (name) =>
   codedError('ECORRUPT', `Invalid replica progress: ${name}`);
-
-// A file that is not JSON reads as null, as one of the wrong shape does
-const readProgress = async (files, name) => {
-  try {
-    return await readJsonState(files, PROGRESS_FOLDER, name);
-  } catch (error) {
-    if (error?.code === 'ECORRUPT') return null;
-    throw error;
-  }
-};
 
 // The entry of one client replica and selection of a grant
 const clientKey = (replica, selection) =>
@@ -20345,7 +20108,7 @@ class ReplicaProgress {
       const key = name.endsWith('.json') ? name.slice(0, -5) : '';
       const kind = kindOfKey(key);
       if (kind === null) continue;
-      let entry = await readProgress(files, name);
+      let entry = await readJsonOrNull(files, PROGRESS_FOLDER, name);
       if (!isProgressEntry(entry) || entry.kind !== kind) {
         problems.push(progressError(name));
         if (kind === 'client') {
@@ -20364,7 +20127,7 @@ class ReplicaProgress {
       this.#entries.set(key, entry);
       this.#saved.set(key, { seq: entry.seq, acked: entry.acked });
     }
-    const state = await readProgress(files, MARKS_FILE);
+    const state = await readJsonOrNull(files, PROGRESS_FOLDER, MARKS_FILE);
     if (state === undefined) return problems;
     if (!isMarks(state)) {
       problems.push(progressError(MARKS_FILE));
@@ -20712,10 +20475,8 @@ class Publication {
       (frontier.auditBase !== null && !isDigest(frontier.auditBase)) ||
       !Number.isSafeInteger(frontier.seq) ||
       frontier.seq < 1 ||
-      !Number.isSafeInteger(frontier.clock) ||
-      frontier.clock < 0 ||
-      !Number.isSafeInteger(frontier.eviction) ||
-      frontier.eviction < 0 ||
+      !isNatural(frontier.clock) ||
+      !isNatural(frontier.eviction) ||
       frontier.eviction >= frontier.seq ||
       !Array.isArray(frontier.nodes) ||
       !frontier.nodes.every(isDigest) ||
@@ -20813,7 +20574,7 @@ class Publication {
         await this.#records.dropStagedList(stage);
         this.#lists.delete(stage);
       } catch (error) {
-        if (error?.code === 'ESTALE' || error?.code === 'ECLOSED') return;
+        if (isFilesGone(error)) return;
         this.#report(error);
       }
     }
@@ -20986,9 +20747,6 @@ const REMOTE_STATUS = {
   EDETACHED: 503,
 };
 
-const combinedSignal = (first, second) =>
-  second && first !== second ? AbortSignal.any([first, second]) : first;
-
 const SYNC_STORAGE = Symbol('storage synchronization');
 
 const anchorResource = () => ({ id: '', entity: 'anchor', scope: 'audit' });
@@ -21052,7 +20810,7 @@ const withTransfer = async (
 // opened its handle
 const keyedSignal = (storage, namespace, signal) => {
   const session = storage[SYNC_STORAGE].binarySession(namespace);
-  return session ? AbortSignal.any([signal, session]) : signal;
+  return combinedSignal(signal, session);
 };
 
 const missingRanges = (progress) => {
@@ -21445,8 +21203,7 @@ const revisionFence = (meta, boundaries) =>
 
 // The head versions: their states and clocks, never their local parents
 const exportVersions = async (internals, meta) => {
-  const read = (hash) => internals.records.readNode(meta.id, hash, meta);
-  const load = memoLoad(read);
+  const load = internals.records.loader(meta.id, meta);
   const versions = [];
   for (const hash of meta.heads) {
     const node = await load(hash);
@@ -21592,7 +21349,10 @@ const snapshotPage = (storage, cursor, options, guard) => {
     }
     const batches = recordBatches(page.entries);
     for (const entry of page.entries) {
-      const envelope = await internals.records.read(entry.id);
+      // A record goes once, so its later entries only move the cursor
+      const envelope = offered.has(entry.id)
+        ? null
+        : await internals.records.read(entry.id);
       const next = { epoch: page.cursor.epoch, seq: entry.seq };
       const batch = batches.get(entry.id);
       const accepted = await take(envelope, batch, next);
@@ -21714,7 +21474,7 @@ const snapshotDecision = async (internal, snapshot, access) => {
     if (access.signal.aborted) return 'denied';
     let isCurrent = snapshot.generation === internal.sequence();
     if (isStatic) {
-      const current = (await internal.records.inspect(meta.id))?.meta;
+      const current = await internal.records.meta(meta.id);
       isCurrent = current?.seq === snapshot.meta.seq;
     }
     return isCurrent ? 'allowed' : 'stale';
@@ -21780,8 +21540,7 @@ const readRevisionNodes = async (storage, offer, cursor, options) => {
     (cursor !== null &&
       (typeof cursor !== 'string' || cursor.length > MAX_REVISION_CURSOR)) ||
     !isSortedDigests(known, MAX_KNOWN) ||
-    !Number.isSafeInteger(floor) ||
-    floor < 0
+    !isNatural(floor)
   ) {
     throw codedError('EPROTOCOL', 'Invalid revision continuation');
   }
@@ -21802,10 +21561,10 @@ const readRevisionNodes = async (storage, offer, cursor, options) => {
     const { meta, fence, boundaries } = snapshot;
     guard.mark(meta);
     if (continuation && continuation.fence !== fence) {
-      throw codedError('ECONFLICT', 'Revision history changed');
+      throw historyChanged();
     }
     const skip = new Set(known);
-    const read = memoLoad((hash) => records.readNode(meta.id, hash, meta));
+    const read = records.loader(meta.id, meta);
     const walk = new RevisionWalk(read, new Set(boundaries));
     const missing = () =>
       codedError('EPROTOCOL', 'Missing advertised revision');
@@ -22148,7 +21907,7 @@ const localParents = async (version, heads, load, search) => {
   for (; walk.size > 0 && search.visits > 0; search.visits--) {
     const { hash, depth } = walk.top;
     const node = await load(hash);
-    if (!node) throw codedError('ECONFLICT', 'Revision history changed');
+    if (!node) throw historyChanged();
     const { dot, seen } = node.clock;
     if (hash !== version.hash && sameDot(dot, version.clock.dot)) {
       throw versionError('Version dot collision');
@@ -22215,6 +21974,13 @@ const versionResult = (entity, message, local, offered) => {
 const isRefusal = (error) =>
   error?.code === 'ESCHEMA' || error?.code === 'EACCESS';
 
+// A merge the checks refuse is reported and leaves both heads
+const reportRefusal = (internals, entity, message, error) => {
+  if (!isRefusal(error)) throw error;
+  const record = { id: message.id, entity: entity.name };
+  internals.emit('error', mergeRefusal(record, error));
+};
+
 // Origins of competing heads after an import: the earlier local heads
 // against the offered ones
 const importOrigins = (heads, previous) => {
@@ -22231,10 +21997,7 @@ const importOrigins = (heads, previous) => {
 const reconcileHeads = async (internals, entity, message, heads, options) => {
   const { id, scope } = message;
   const record = { id, entity: entity.name, scope, heads };
-  const planned = await internals.reconcilePlan(entity, record, options.load);
-  const decision = planned?.input
-    ? await internals.runResolver(planned, record)
-    : planned?.decision;
+  const decision = await internals.reconcile(entity, record, options.load);
   if (!decision) return null;
   const merged = await internals.reconciledNode(
     message,
@@ -22321,9 +22084,7 @@ const receiveVersions = async (
       states.set(merged.hash, merged.state);
       heads = [merged.hash];
     } catch (error) {
-      if (!isRefusal(error)) throw error;
-      const record = { id: message.id, entity: entity.name };
-      internals.emit('error', mergeRefusal(record, error));
+      reportRefusal(internals, entity, message, error);
     }
   }
   const addsProof = Boolean(message.proof) && !before?.meta.proof;
@@ -22353,7 +22114,7 @@ class RevisionImport {
   constructor(internal, context) {
     Object.assign(this, context);
     this.internal = internal;
-    const { id, heads } = this.message;
+    const { id } = this.message;
     const { records } = internal;
     this.previous = this.before?.meta.heads ?? [];
     this.stage = createUuid();
@@ -22364,20 +22125,26 @@ class RevisionImport {
       this.staged.has(hash)
         ? records.readStagedNode(this.stage, id, hash, this.message)
         : records.readNode(id, hash, this.message);
-    this.load = memoLoad(this.loadNode);
     this.read = (hash) =>
       internal.observe(() => {
         this.signal.throwIfAborted();
         return this.load(hash);
       });
+    this.floor = 0;
+    this.released = false;
+    this.reset();
+  }
+
+  // A transfer from the start, against the current heads and cuts
+  reset() {
+    const { heads } = this.message;
+    this.load = memoLoad(this.loadNode);
     this.local = new RevisionWalk(this.load, this.oldCuts);
     this.known = new Map();
-    this.floor = 0;
     this.frontier = new Map(heads.map((hash) => [hash, Infinity]));
     this.last = null;
     this.cuts = new Set();
     this.received = false;
-    this.released = false;
   }
 
   // The record changed under the import (`staleImport`), read again in the
@@ -22407,13 +22174,7 @@ class RevisionImport {
       if (isIntact) return true;
       this.oldCuts = cuts;
       this.removals = removals;
-      this.load = memoLoad(this.loadNode);
-      this.local = new RevisionWalk(this.load, this.oldCuts);
-      this.known = new Map();
-      this.frontier = new Map(message.heads.map((hash) => [hash, Infinity]));
-      this.last = null;
-      this.cuts = new Set();
-      this.received = false;
+      this.reset();
       await this.start();
       return false;
     });
@@ -22434,8 +22195,7 @@ class RevisionImport {
     try {
       await records.dropStaged(this.stage, this.published);
     } catch (error) {
-      const isGone = error?.code === 'ESTALE' || error?.code === 'ECLOSED';
-      if (!isGone) this.internal.emit('error', error);
+      if (!isFilesGone(error)) this.internal.emit('error', error);
     }
   }
 
@@ -22517,8 +22277,7 @@ class RevisionImport {
     ) {
       throw codedError('ELIMIT', 'Invalid revision page');
     }
-    const validDepth = Number.isSafeInteger(depth) && depth >= 0;
-    if (more ? !validDepth : depth !== null) throw invalidOrder();
+    if (more ? !isNatural(depth) : depth !== null) throw invalidOrder();
     const { id } = this.message;
     const { records } = this.internal;
     await this.guard(this.internal.write, async () => {
@@ -22618,9 +22377,7 @@ class RevisionImport {
     try {
       await this.validate(merged.state, entity.version);
     } catch (error) {
-      if (!isRefusal(error)) throw error;
-      const record = { id: message.id, entity: entity.name };
-      internal.emit('error', mergeRefusal(record, error));
+      reportRefusal(internal, entity, message, error);
       return null;
     }
     this.load.remember(merged.hash, merged.node);
@@ -22740,7 +22497,7 @@ class RevisionImport {
       throw codedError('EPROTOCOL', 'Revision deletion state mismatch');
     }
     let heads = [...headsToKeep].sort();
-    if (canonical(heads) === canonical(this.previous) && !addsProof) {
+    if (sameHeads(heads, this.previous) && !addsProof) {
       await this.guard(internal.observe, checkValidation);
       return false;
     }
@@ -22918,11 +22675,7 @@ const receiveWith = async (
     throw codedError('EPROTOCOL', 'Record revision mismatch');
   }
   signal?.throwIfAborted();
-  const grant = {
-    ...access,
-    ownerSignal: access.signal,
-    signal: combinedSignal(access.signal, signal),
-  };
+  const grant = { ...access, signal: combinedSignal(access.signal, signal) };
   if (message.kind === 'state' || message.kind === 'delta') {
     return receiveMutable(internals, entity, message, before, grant);
   }
@@ -23077,7 +22830,7 @@ const acknowledgeCursor = async (storage, access, cursor, selection) => {
   const { replica } = access;
   if (replica === null || !isPlainObject(cursor)) return;
   const { epoch, seq } = cursor;
-  if (!isUuid(epoch) || !Number.isSafeInteger(seq) || seq < 0) return;
+  if (!isUuid(epoch) || !isNatural(seq)) return;
   const internal = storage[SYNC_STORAGE];
   const current = await internal.observe(() => internal.journal.cursor());
   if (epoch !== current.epoch || seq > current.seq) return;
@@ -23131,7 +22884,7 @@ const pushImports = (storage) => {
         }
         released = entry ? drop(entry) : undefined;
         const { signal } = access;
-        const id = crypto.randomUUID();
+        const id = createUuid();
         const abort = () => dropIdle(entry);
         entry = { id, signal, abort, owner, busy: false, transfer: null };
         entry.stale = 0;
@@ -23255,9 +23008,9 @@ const streamsOf = (context) => {
 // waiting for keys; any failure but a locked key denies (fail closed)
 const editingPeer = (storage, access) => {
   const internal = storage[SYNC_STORAGE];
+  const metaOf = (id) => internal.observe(() => internal.records.meta(id));
   const recordOf = async (resource) => {
-    const read = () => internal.records.inspect(resource.id);
-    const meta = (await internal.observe(read))?.meta;
+    const meta = await metaOf(resource.id);
     const isSame =
       meta?.entity === resource.entity && meta.scope === resource.scope;
     return isSame ? meta : null;
@@ -23275,18 +23028,10 @@ const editingPeer = (storage, access) => {
       return false;
     }
   };
-  const entityOf = (name) => {
-    try {
-      return storage.entity(name);
-    } catch {
-      return null;
-    }
-  };
   const describe = async (resource) => {
-    const entity = entityOf(resource.entity);
+    const entity = internal.entities.get(resource.entity);
     if (!entity) return null;
-    const read = () => internal.records.inspect(resource.id);
-    const meta = (await internal.observe(read))?.meta ?? null;
+    const meta = await metaOf(resource.id);
     const isOther =
       meta &&
       (meta.entity !== resource.entity || meta.scope !== resource.scope);
@@ -23537,9 +23282,7 @@ const registerStorage = (host, storage, options = {}) => {
     const { pending } = entry;
     pending.delete(id);
     pending.add(id);
-    if (pending.size > MAX_PENDING_WAKES) {
-      pending.delete(pending.values().next().value);
-    }
+    trimOldest(pending, MAX_PENDING_WAKES);
     schedule(entry);
   };
 
@@ -23581,7 +23324,7 @@ const registerStorage = (host, storage, options = {}) => {
   const binary = storage.binary;
   const contractRoutes = {};
   if (typeof options.authorizeContract === 'function') {
-    for (const name of ['invokeContract', 'contractEvidence']) {
+    for (const name of CONTRACT_ROUTES) {
       contractRoutes[name] = route(async (args, context, access, signal) => {
         const { envelope } = args;
         const tag = [unit, name, access.token];
@@ -23959,8 +23702,12 @@ class SyncSession {
     return this.#signal;
   }
 
+  get #internals() {
+    return this.#storage[SYNC_STORAGE];
+  }
+
   get #files() {
-    return this.#storage[SYNC_STORAGE].files;
+    return this.#internals.files;
   }
 
   // The uplink's progress entry is named like its peer file
@@ -23996,8 +23743,7 @@ class SyncSession {
       this.#selection,
       this.#options.policyId ?? null,
     ]);
-    const files = this.#storage[SYNC_STORAGE].files;
-    const stored = await readJsonState(files, SYNC_FOLDER, this.#file);
+    const stored = await readJsonState(this.#files, SYNC_FOLDER, this.#file);
     this.#state = stored ?? {
       replica: '',
       pull: null,
@@ -24055,10 +23801,7 @@ class SyncSession {
   async #start() {
     await this.#bindUnit();
     await this.#loadState();
-    const boundary = await this.#call('boundary', {
-      since: this.#state.anchor ?? null,
-    });
-    const verdict = await this.#trust(boundary);
+    const verdict = await this.#checkBoundary();
     this.signal.throwIfAborted();
     if (verdict !== 'ok') return this.#suspend(verdict);
     this.status = 'active';
@@ -24074,7 +23817,7 @@ class SyncSession {
   #attachEdits() {
     const hasRoute = typeof this.#remote.editing === 'function';
     if (!this.#isUplink || !hasRoute) return;
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     const registry = internals.edits();
     const send = (request, options = {}) =>
       this.#editingCall(request, options.signal);
@@ -24103,7 +23846,7 @@ class SyncSession {
   }
 
   async #refreshEditing(id) {
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     const registry = internals.edits();
     const target = isRecordId(id) ? registry.localTarget(id) : null;
     if (!target || this.status !== 'active') return;
@@ -24116,13 +23859,17 @@ class SyncSession {
     }
   }
 
+  async #checkBoundary() {
+    const since = this.#state.anchor ?? null;
+    return this.#trust(await this.#call('boundary', { since }));
+  }
+
   // Reconcile + manual recovery (plan 14.2): reset is not deletion
   async #trust(boundary) {
     if (
       !isUuid(boundary?.replica) ||
       !isUuid(boundary.epoch) ||
-      !Number.isSafeInteger(boundary.seq) ||
-      boundary.seq < 0
+      !isNatural(boundary.seq)
     ) {
       throw codedError('EPROTOCOL', 'Invalid remote boundary');
     }
@@ -24156,7 +23903,7 @@ class SyncSession {
       const trusted = await this.#options.verifyAnchor?.(boundary.anchor);
       if (trusted !== true) return 'unverified';
     }
-    if (state.anchor && boundary.anchor && compare) {
+    if (state.anchor && boundary.anchor) {
       const relation = await compare(
         state.anchor,
         boundary.anchor,
@@ -24167,7 +23914,7 @@ class SyncSession {
       }
       if (relation !== 'same' && relation !== 'extends') return 'unverified';
     }
-    if (state.anchor && (!boundary.anchor || !compare)) return 'unverified';
+    if (state.anchor && !boundary.anchor) return 'unverified';
     this.signal.throwIfAborted();
     if (reset) {
       if (!verify) return 'identity';
@@ -24175,7 +23922,7 @@ class SyncSession {
       state.pull = null;
       state.push = null;
       await this.#resetProgress();
-      this.#storage[SYNC_STORAGE].emit('reset', { replica: boundary.replica });
+      this.#internals.emit('reset', { replica: boundary.replica });
     }
     const changed =
       state.replica !== boundary.replica ||
@@ -24218,9 +23965,7 @@ class SyncSession {
       this.#isDirty = true;
       return;
     }
-    this.run().catch((error) =>
-      this.#storage[SYNC_STORAGE].emit?.('error', error),
-    );
+    this.run().catch((error) => this.#internals.emit('error', error));
   }
 
   run() {
@@ -24245,7 +23990,7 @@ class SyncSession {
             if (!this.#isDirty || !isActive || failures === DRAIN_FAILURES) {
               throw error;
             }
-            this.#storage[SYNC_STORAGE].emit?.('error', error);
+            this.#internals.emit('error', error);
           }
         } while (this.#isDirty && this.status === 'active');
       } finally {
@@ -24257,33 +24002,19 @@ class SyncSession {
   }
 
   // A page that needs locked keys is not acknowledged: its cursor stays,
-  // and the session waits for unlock, then starts the step again. It
-  // repeats only when the key session changed
-  async #unlocked(step) {
-    const keys = this.#storage.keys;
-    for (;;) {
-      const session = keys.session;
-      try {
-        return await step();
-      } catch (error) {
-        if (error?.code !== 'ELOCKED') throw error;
-        await keys.ready({ signal: this.signal });
-        if (keys.session === session) throw error;
-      }
-    }
+  // and the session waits for unlock, then starts the step again
+  #unlocked(step) {
+    return retryUnlocked(this.#storage.keys, this.signal, step);
   }
 
   async #cycle() {
     this.signal.throwIfAborted();
-    const boundary = await this.#call('boundary', {
-      since: this.#state.anchor ?? null,
-    });
-    const verdict = await this.#trust(boundary);
+    const verdict = await this.#checkBoundary();
     if (verdict !== 'ok') {
       this.#suspend(verdict);
       return;
     }
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     const { synced } = this.#state;
     const absence = internals.progress.absence;
     if (synced && Date.now() - synced > absence) this.#markStale('absence');
@@ -24304,7 +24035,7 @@ class SyncSession {
   // has not acknowledged
   #markStale(reason) {
     if (this.#stale) return;
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     const changed = new Set();
     const listener = (event) => {
       if (event.origin === 'remote') changed.add(event.id);
@@ -24329,14 +24060,11 @@ class SyncSession {
   async #recovered() {
     const stale = this.#releaseStale();
     if (!stale) return;
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     const conflicts = [];
     for (const id of stale.changed) {
-      const row = await internals.observe(() => internals.records.inspect(id));
-      const meta = row?.meta;
-      if (meta?.strategy === 'versioned' && meta.heads.length > 1) {
-        conflicts.push(id);
-      }
+      const meta = await internals.observe(() => internals.records.meta(id));
+      if (meta && isConflicted(meta)) conflicts.push(id);
     }
     conflicts.sort();
     internals.emit('recovered', { replica: this.#state.replica, conflicts });
@@ -24346,7 +24074,7 @@ class SyncSession {
   // the uplink's progress: records past it are unsent and stay unsettled
   async #ackPush(cursor) {
     if (!isUuid(cursor?.epoch) || !Number.isSafeInteger(cursor.seq)) return;
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     const { replica } = this.#state;
     try {
       await internals.progress.ack(
@@ -24362,7 +24090,7 @@ class SyncSession {
 
   // A remote reset or an approved recovery pushes everything again
   async #resetProgress() {
-    const internals = this.#storage[SYNC_STORAGE];
+    const internals = this.#internals;
     try {
       await internals.progress.reset(this.#uplinkKey);
     } catch (error) {
@@ -24639,7 +24367,7 @@ class SyncSession {
     await this.#options.access.binary('write', local);
     const signal = combinedSignal(this.signal, options.signal);
     signal.throwIfAborted();
-    const { files } = this.#storage[SYNC_STORAGE];
+    const { files } = this.#internals;
     const key = `sync:download:${local.namespace}:${binaryIdentity(local)}`;
     const download = () =>
       files.lock(
@@ -24811,7 +24539,7 @@ class SyncSession {
         throw accessDenied();
       }
     }
-    const lifetime = this.#storage[SYNC_STORAGE].signal;
+    const lifetime = this.#internals.signal;
     const signal = combinedSignal(this.#options.access.signal, lifetime);
     signal.throwIfAborted();
     if (this.status !== 'suspended' || this.#closed) {
@@ -25030,7 +24758,6 @@ const CHECKPOINT_KEY = 'audit-checkpoint';
 const INTERRUPTED_READ = Symbol('interrupted read');
 const RETAIN_LIMIT = 256;
 const MAX_RETAIN = 4096;
-const RECORD_SLOT = /^[0-9a-f]{64}$/;
 // A base read before the session file is written may be compacted before
 // it: the session is then opened again on the current heads
 const EDIT_ATTEMPTS = 3;
@@ -25064,9 +24791,17 @@ const storageClosed = () => codedError('ECLOSED', 'Storage is closed');
 // A storage closed because its owner was replaced says so, so that clients
 // reconnect instead of retrying
 const closedBy = (reason) =>
-  reason?.code === 'ESTALE'
-    ? codedError('ESTALE', 'Storage owner changed. Reconnect before retrying.')
-    : storageClosed();
+  reason?.code === 'ESTALE' ? staleOwner() : storageClosed();
+
+const anotherEntity = (id) =>
+  codedError('EENTITY', `Record ${id} is another entity`);
+
+const scopeConflict = () => codedError('ESCOPE', 'Record scope conflicts');
+
+const checkVersioned = (meta) => {
+  if (meta?.strategy === 'versioned') return;
+  throw codedError('EVERSIONED', 'Versioned record is required');
+};
 
 const commandOf = (op, id, data, options) => ({ op, id, data, options });
 
@@ -25075,6 +24810,14 @@ const forcesCommit = (command, before) =>
   command.upgrade ||
   command.options.evidence ||
   (command.options.sign && !before?.meta.proof);
+
+// A versioned write on the sole head that leaves the value as it was
+const isUnchanged = (command, before, parents, current, data) => {
+  const heads = before?.meta.heads ?? [];
+  const isSole =
+    parents.length === 1 && heads.length === 1 && parents[0] === heads[0];
+  return isSole && !forcesCommit(command, before) && sameJson(current, data);
+};
 
 const queryMeta = (meta) => {
   const { id, entity, scope, strategy, schema, revision, deleted } = meta;
@@ -25093,11 +24836,12 @@ const markBinaryReferences = (value, namespace, marked) => {
   }
 };
 
-// Heads of a versioned snapshot record: the versions no other one follows
-const versionHeads = (nodes) => {
-  const versions = [];
-  for (const entry of nodes) {
-    versions.push({ hash: entry[0], seen: entry[1].clock.seen });
+// The heads after a created node: of versions, those no other one follows
+const headsAfter = async (heads, { hash, node }, load) => {
+  if (!node.clock) return nextHeads(heads, hash, node);
+  const versions = [{ hash, seen: node.clock.seen }];
+  for (const head of heads) {
+    versions.push({ hash: head, seen: (await load(head)).clock.seen });
   }
   return maximalVersions(versions)
     .map((version) => version.hash)
@@ -25115,12 +24859,6 @@ const conflictGraph = (entity, load) => {
         ? versionMergeBase(left, right, load)
         : findMergeBase(left, right, load),
   };
-};
-
-const nextVersionHeads = async (heads, created, load) => {
-  const nodes = [[created.hash, created.node]];
-  for (const hash of heads) nodes.push([hash, await load(hash)]);
-  return versionHeads(nodes);
 };
 
 const changedKeys = (before, after) => {
@@ -25213,10 +24951,10 @@ const matchesOptions = (meta, options) =>
 const matchesTarget = (meta, entity, command) => {
   const { entity: name, scope, revision } = command.options;
   if (meta && name !== undefined && name !== meta.entity) {
-    throw codedError('EENTITY', `Record ${meta.id} is another entity`);
+    throw anotherEntity(meta.id);
   }
   if (meta && scope !== undefined && scope !== meta.scope) {
-    throw codedError('ESCOPE', 'Record scope conflicts');
+    throw scopeConflict();
   }
   if (meta && meta.schema !== entity.version && !command.upgrade) {
     throw schemaError('Explicit schema upgrade required');
@@ -25698,23 +25436,10 @@ class Storage {
   }
 
   // Entries of protected data wait for unlock holding nothing, then start
-  // again. ELOCKED repeats an entry only when the key session changed: one
-  // that the session outlived is thrown, as is a failure of a batch that
-  // committed a part
+  // again
   async #entry(signal, attempt) {
-    const keys = this.#keys;
-    const lifetime = this.#lifetime.signal;
-    const wait = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
-    for (;;) {
-      const session = keys.session;
-      try {
-        return await attempt(session);
-      } catch (error) {
-        if (error?.code !== 'ELOCKED' || error.completed?.length) throw error;
-        await keys.ready({ signal: wait });
-        if (keys.session === session) throw error;
-      }
-    }
+    const wait = combinedSignal(signal, this.#lifetime.signal);
+    return retryUnlocked(this.#keys, wait, attempt);
   }
 
   // Protected values read in a session that ended are not returned
@@ -25827,7 +25552,7 @@ class Storage {
     let load;
     if (revision !== undefined && meta.strategy === 'versioned') {
       // Share node reads across ancestry, schema lookup and reconstruction.
-      load = memoLoad((hash) => this.#records.readNode(meta.id, hash, meta));
+      load = this.#records.loader(meta.id, meta);
       if (!meta.heads.includes(revision)) {
         const reachable = await this.#records.reaches(meta, [revision], load);
         if (!reachable) return null;
@@ -26168,10 +25893,10 @@ class Storage {
     const own = this.#edits.own(edit, command.id);
     const { entity = own.entity, scope = own.scope } = command.options;
     if (entity !== own.entity) {
-      throw codedError('EENTITY', `Record ${command.id} is another entity`);
+      throw anotherEntity(command.id);
     }
     if (scope !== own.scope) {
-      throw codedError('ESCOPE', 'Record scope conflicts');
+      throw scopeConflict();
     }
     const options = { ...command.options, entity, scope };
     return { ...command, options };
@@ -26182,8 +25907,13 @@ class Storage {
   async #advanceEdit(command, base) {
     const { edit } = command.options;
     if (edit === undefined) return;
+    await this.#attempt(() => this.#edits.advance(edit, command.id, base));
+  }
+
+  // A step whose failure is reported and fails nothing else
+  async #attempt(step) {
     try {
-      await this.#edits.advance(edit, command.id, base);
+      await step();
     } catch (error) {
       this.#emit('error', error);
     }
@@ -26280,10 +26010,7 @@ class Storage {
       throw codedError('EVERSIONED', `${op} is not supported for versions`);
     }
     const id = command.id;
-    const load = memoLoad((hash) =>
-      this.#records.readNode(id, hash, before?.meta),
-    );
-    const heads = before?.meta.heads ?? [];
+    const load = this.#records.loader(id, before?.meta);
     const parents = await this.#parentsOf(command, before, load);
     if (parents.length > 1 && !options.parents && !options.edit) {
       throw codedError('ECONFLICT', 'Competing heads require explicit parents');
@@ -26316,13 +26043,7 @@ class Storage {
       data,
       current,
       async () => {
-        const soleHead =
-          parents.length === 1 && heads.length === 1 && parents[0] === heads[0];
-        if (
-          soleHead &&
-          !forcesCommit(command, before) &&
-          sameJson(current, state.present ? state.value : null)
-        ) {
+        if (isUnchanged(command, before, parents, current, data)) {
           return before.meta.revision;
         }
         const identity = {
@@ -26360,10 +26081,7 @@ class Storage {
       revisionConfig(entity),
       clock,
     );
-    const next = clock
-      ? await nextVersionHeads(heads, created, load)
-      : nextHeads(heads, created.hash, created.node);
-    return { ...created, heads: next };
+    return { ...created, heads: await headsAfter(heads, created, load) };
   }
 
   // A write with an edit session (D11.5). When the heads moved, it
@@ -26373,14 +26091,10 @@ class Storage {
   // A merge that fails validation leaves both heads (fail closed)
   async #applyEdited(command, entity, before, version) {
     const { parents, current, state } = version;
-    const heads = before?.meta.heads ?? [];
     const data = state.present ? state.value : null;
     if (data !== null) validateData(entity, data);
-    const isSole =
-      parents.length === 1 && heads.length === 1 && parents[0] === heads[0];
-    const isSame = sameJson(current, data);
-    if (isSole && isSame && !forcesCommit(command, before)) {
-      await this.#advanceEdit(command, heads);
+    if (isUnchanged(command, before, parents, current, data)) {
+      await this.#advanceEdit(command, before.meta.heads);
       return before.meta.revision;
     }
     const identity = {
@@ -26480,8 +26194,7 @@ class Storage {
     plan.origins = { [created.hash]: 'local' };
     const isSole = heads.length === 1;
     const advanced = isSole ? heads : [created.hash];
-    const { edit: session } = command.options;
-    if (session !== undefined) plan.edit = { session, base: advanced };
+    plan.edit = { session: command.options.edit, base: advanced };
     const data = final?.present ? final.value : null;
     const entry = decision
       ? { kind: 'revision', heads }
@@ -26489,6 +26202,11 @@ class Storage {
     const revision = await this.#commit(plan, entry, edited.current, data);
     await this.#advanceEdit(command, advanced);
     return revision;
+  }
+
+  // The last counter kept for this replica's dots of the record
+  #issued(id) {
+    return this.#records.counter(id, this.replica);
   }
 
   // The version a decision writes on the competing heads, with the default
@@ -26503,7 +26221,7 @@ class Storage {
     const nodes = [];
     for (let i = 0; i < parents.length; i++) {
       const node = await load(parents[i]);
-      if (!node) throw codedError('ECONFLICT', 'Revision history changed');
+      if (!node) throw historyChanged();
       nodes.push(node);
     }
     let schema = options.schema;
@@ -26516,12 +26234,9 @@ class Storage {
       if (decision.identical) {
         clock = { dot: null, seen: joinClocks(...clocks) };
       } else {
-        let issued = options.issued;
-        issued ??= await this.#records.counter(
-          identity.id,
-          this.#publication.replica,
-        );
-        clock = nextClock(clocks, clocks, this.#publication.replica, issued);
+        let { issued } = options;
+        issued ??= await this.#issued(identity.id);
+        clock = nextClock(clocks, clocks, this.replica, issued);
       }
     }
     const { state } = decision;
@@ -26549,7 +26264,7 @@ class Storage {
         return node !== null;
       };
       const base = await editParents(this.#edits, edit, command.id, isStored);
-      if (base === null) throw new TypeError('Unknown edit session');
+      if (base === null) throw unknownEditSession();
       return base;
     }
     if (parents === undefined) return before?.meta.heads ?? [];
@@ -26563,20 +26278,17 @@ class Storage {
     const seenOf = async (hash) => (await load(hash)).clock.seen;
     const parentClocks = await Promise.all(parents.map(seenOf));
     const headClocks = await Promise.all(heads.map(seenOf));
-    const issued = await this.#records.counter(id, this.#publication.replica);
-    return nextClock(
-      parentClocks,
-      headClocks,
-      this.#publication.replica,
-      issued,
-    );
+    const issued = await this.#issued(id);
+    return nextClock(parentClocks, headClocks, this.replica, issued);
   }
 
   async #commit(plan, entry, previous, data) {
     const session = this.#keys.session;
     const { id, entity, before } = plan;
     const isEvict = plan.mode === 'evict';
-    if (entity.strategy === 'versioned' && plan.heads.length > 1 && !isEvict) {
+    const isVersioned = entity.strategy === 'versioned';
+    const isConflict = isVersioned && plan.heads.length > 1 && !isEvict;
+    if (isConflict) {
       plan.deleted = false;
       data = null;
     }
@@ -26647,8 +26359,6 @@ class Storage {
     const nodes = await this.#publication.prepareNodes(plan, fields);
     // Annotated before the commit that leaves competing heads: a crash can
     // leave a stale annotation, which readers drop, but never lose one
-    const isConflict =
-      entity.strategy === 'versioned' && plan.heads.length > 1 && !isEvict;
     const annotation = isConflict
       ? await this.#annotateConflict(plan, before?.meta ?? fields)
       : null;
@@ -26657,7 +26367,7 @@ class Storage {
     await this.#markSequence(seq);
     const wasConflict = (before?.meta.heads?.length ?? 0) > 1;
     if (wasConflict && !isConflict) await this.#clearConflict(id);
-    const isRetained = entity.strategy === 'versioned' && !isEvict;
+    const isRetained = isVersioned && !isEvict && entity.retention !== 'full';
     if (isRetained && !plan.retainLater) await this.#retainNow(id);
     const isMetaOnly = !this.#isCurrent(session, entity.name);
     this.#notify(envelope.meta, previous, data, plan.origin, isMetaOnly);
@@ -26677,8 +26387,7 @@ class Storage {
         node ??= await this.#records.readNode(plan.id, head, meta);
         const dot = node?.clock.dot;
         if (dot) {
-          origins[head] =
-            dot[0] === this.#publication.replica ? 'local' : 'remote';
+          origins[head] = dot[0] === this.replica ? 'local' : 'remote';
         }
       }
     }
@@ -26688,33 +26397,22 @@ class Storage {
 
   // A resolved conflict's annotation is dropped; one left behind is only
   // ignored by readers, so a failure is reported and the commit stands
-  async #clearConflict(id) {
-    try {
-      await this.#annotations.clear(id);
-    } catch (error) {
-      this.#emit('error', error);
-    }
+  #clearConflict(id) {
+    return this.#attempt(() => this.#annotations.clear(id));
   }
 
-  async #conflictChanged(meta, annotation) {
-    try {
+  #conflictChanged(meta, { stale }) {
+    return this.#attempt(async () => {
       const { id, entity, scope, heads } = meta;
       const key = await conflictKey(meta, heads);
-      const { stale } = annotation;
       this.#emit('conflict', { id, entity, scope, key, stale });
-    } catch (error) {
-      this.#emit('error', error);
-    }
+    });
   }
 
   // Hourly marks tell where the sequence was when replicas fell behind. A
   // lost mark only lowers what liveness asks, so a failure is reported
-  async #markSequence(seq) {
-    try {
-      await this.#progress.mark(seq);
-    } catch (error) {
-      this.#emit('error', error);
-    }
+  #markSequence(seq) {
+    return this.#attempt(() => this.#progress.mark(seq));
   }
 
   #reportLater(errors) {
@@ -26743,8 +26441,7 @@ class Storage {
     try {
       await this.#write(() => this.#retainNow(id));
     } catch (error) {
-      const isGone = error?.code === 'ECLOSED' || error?.code === 'ESTALE';
-      if (!isGone) this.#emit('error', retentionError(id, error));
+      if (!isFilesGone(error)) this.#emit('error', retentionError(id, error));
     }
   }
 
@@ -26773,7 +26470,7 @@ class Storage {
   // nodes removed, or null when the record must wait: not settled yet, or
   // its encrypted nodes need keys that are locked
   async #retainLocked(id) {
-    const meta = (await this.#records.inspect(id))?.meta;
+    const meta = await this.#records.meta(id);
     const entity = meta && this.#entities.get(meta.entity);
     if (meta?.strategy !== 'versioned' || !entity) return 0;
     if (entity.retention === 'full') return 0;
@@ -26949,9 +26646,7 @@ class Storage {
       if (name !== 'error' && this.#listeners.get('error')?.size) {
         this.#emit('error', error);
       } else {
-        queueMicrotask(() => {
-          throw error;
-        });
+        throwLater(error);
       }
     };
     try {
@@ -26969,12 +26664,7 @@ class Storage {
   }
 
   on(name, listener) {
-    let listeners = this.#listeners.get(name);
-    if (!listeners) {
-      listeners = new Set();
-      this.#listeners.set(name, listeners);
-    }
-    listeners.add(listener);
+    nestedSet(this.#listeners, name).add(listener);
     return this;
   }
 
@@ -26984,11 +26674,7 @@ class Storage {
   }
 
   subscribe(id, listener) {
-    let subscribers = this.#subscriptions.get(id);
-    if (!subscribers) {
-      subscribers = new Set();
-      this.#subscriptions.set(id, subscribers);
-    }
+    const subscribers = nestedSet(this.#subscriptions, id);
     subscribers.add(listener);
     return () => {
       subscribers.delete(listener);
@@ -27042,9 +26728,7 @@ class Storage {
     const write = () =>
       this.#writeValidated(async () => {
         const before = await this.#records.read(id);
-        if (before?.meta.strategy !== 'versioned') {
-          throw codedError('EVERSIONED', 'Versioned record is required');
-        }
+        checkVersioned(before?.meta);
         const { meta } = before;
         const entity = this.entity(meta.entity);
         const command = commandOf('merge', id, null, options);
@@ -27054,9 +26738,8 @@ class Storage {
         }
         await this.#checkParents(meta, [left, right]);
         const identity = { id, entity: meta.entity, scope: meta.scope };
-        const load = memoLoad((hash) => this.#records.readNode(id, hash, meta));
-        const isVersion = hasVersions(entity);
-        const result = isVersion
+        const load = this.#records.loader(id, meta);
+        const result = hasVersions(entity)
           ? await this.#mergeVersions(identity, meta.heads, left, right, load)
           : await mergeRevisions(identity, left, right, load);
         if (!result.hash) return result;
@@ -27066,9 +26749,7 @@ class Storage {
         if (result.node.schema !== entity.version) {
           throw schemaError('Merge needs current schema versions');
         }
-        const heads = isVersion
-          ? await nextVersionHeads(meta.heads, result, load)
-          : nextHeads(meta.heads, result.hash, result.node);
+        const heads = await headsAfter(meta.heads, result, load);
         // A reconciled version that a head already follows is not a new head
         const isNewHead = heads.includes(result.hash);
         if (!isNewHead) return { hash: null, reason: 'stale' };
@@ -27094,14 +26775,11 @@ class Storage {
   // they are dropped is their counter kept, never ahead of a committed head
   async #ownCounter(meta) {
     const { id, heads } = meta;
-    let counter = await this.#records.counter(id, this.#publication.replica);
+    let counter = await this.#issued(id);
     for (const hash of heads) {
       const node = await this.#records.readNode(id, hash, meta);
       if (!node) throw codedError('ECORRUPT', 'Missing version head');
-      counter = Math.max(
-        counter,
-        clockCounter(node.clock.seen, this.#publication.replica),
-      );
+      counter = Math.max(counter, clockCounter(node.clock.seen, this.replica));
     }
     return counter;
   }
@@ -27111,11 +26789,8 @@ class Storage {
   async #mergeVersions(identity, heads, left, right, load) {
     const nodes = await Promise.all(heads.map(load));
     const clocks = nodes.map((node) => node.clock.seen);
-    const issued = await this.#records.counter(
-      identity.id,
-      this.#publication.replica,
-    );
-    const dot = nextDot(clocks, this.#publication.replica, issued);
+    const issued = await this.#issued(identity.id);
+    const dot = nextDot(clocks, this.replica, issued);
     return mergeVersions(identity, left, right, load, dot);
   }
 
@@ -27123,42 +26798,31 @@ class Storage {
   // less than everything; each record is compacted under its own write
   retain(options = {}) {
     const { signal, cursor = null, limit = RETAIN_LIMIT } = options;
-    const isCursor = cursor === null || RECORD_SLOT.test(cursor);
+    const isCursor = cursor === null || isDigest(cursor);
     if (!isCursor) return Promise.reject(new TypeError('Invalid cursor'));
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RETAIN) {
       return Promise.reject(new RangeError('Invalid retain limit'));
     }
-    const lifetime = this.#lifetime.signal;
-    const stop = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+    const stop = combinedSignal(signal, this.#lifetime.signal);
     const sweep = async () => {
       await this.#purgeEdits();
-      const ids = [];
-      let last = cursor;
-      let more = false;
-      let scanned = 0;
-      await this.#observe(async () => {
-        for await (const { slot, meta } of this.#records.scan(cursor ?? '')) {
-          stop.throwIfAborted();
-          if (scanned === limit) {
-            more = true;
-            break;
-          }
-          scanned++;
-          last = slot;
-          const entity = this.#entities.get(meta.entity);
-          const isKept = !entity || entity.retention === 'full';
-          if (meta.strategy === 'versioned' && !isKept) ids.push(meta.id);
-        }
-      });
-      const result = { cursor: null, compacted: 0, removed: 0, deferred: 0 };
-      for (const id of ids) {
+      const isCompacted = (meta) => {
+        const entity = this.#entities.get(meta.entity);
+        return entity !== undefined && entity.retention !== 'full';
+      };
+      const after = cursor ?? '';
+      const page = await this.#observe(() =>
+        this.#versionedPage(after, stop, limit, isCompacted),
+      );
+      const counts = { compacted: 0, removed: 0, deferred: 0 };
+      const result = { cursor: page.cursor, ...counts };
+      for (const id of page.ids) {
         stop.throwIfAborted();
         const removed = await this.#write(() => this.#retainOne(id));
         if (removed === null) result.deferred++;
         if (removed > 0) result.compacted++;
         result.removed += removed ?? 0;
       }
-      if (more) result.cursor = last;
       return result;
     };
     return this.#admit(sweep());
@@ -27183,10 +26847,7 @@ class Storage {
     if (!isPlainObject(query)) {
       return Promise.reject(new TypeError('Invalid conflict query'));
     }
-    const readMeta = async (id) => {
-      const row = await this.#records.inspect(id);
-      return row?.meta ?? null;
-    };
+    const readMeta = (id) => this.#records.meta(id);
     return this.#observe(() => this.#annotations.list(readMeta, query));
   }
 
@@ -27223,15 +26884,11 @@ class Storage {
   async #analyzeRow(row, isResolving = false) {
     const meta = row?.meta;
     if (!meta) return null;
-    if (meta.strategy !== 'versioned') {
-      if (!isResolving) return null;
-      throw codedError('EVERSIONED', 'Versioned record is required');
-    }
+    if (isResolving) checkVersioned(meta);
+    if (meta.strategy !== 'versioned') return null;
     if (meta.heads.length < 2) return null;
     const entity = this.entity(meta.entity);
-    const load = memoLoad((hash) =>
-      this.#records.readNode(meta.id, hash, meta),
-    );
+    const load = this.#records.loader(meta.id, meta);
     const annotation = await this.#annotations.read(meta.id);
     const graph = conflictGraph(entity, load);
     return analyzeConflict(meta, annotation, graph);
@@ -27248,9 +26905,7 @@ class Storage {
   async #applyResolution(id, options, decision) {
     const before = await this.#records.read(id);
     const meta = before?.meta;
-    if (meta && meta.strategy !== 'versioned') {
-      throw codedError('EVERSIONED', 'Versioned record is required');
-    }
+    if (meta) checkVersioned(meta);
     const isConflict = meta?.heads.length > 1;
     const key = isConflict ? await conflictKey(meta, meta.heads) : null;
     if (key !== options.key) throw conflictChanged();
@@ -27261,7 +26916,7 @@ class Storage {
     }
     const entity = this.entity(meta.entity);
     const identity = { id, entity: meta.entity, scope: meta.scope };
-    const load = memoLoad((hash) => this.#records.readNode(id, hash, meta));
+    const load = this.#records.loader(id, meta);
     const version = { load, schema: entity.version };
     const node = await this.#reconciledNode(
       identity,
@@ -27286,9 +26941,7 @@ class Storage {
     const write = () =>
       this.#write(async () => {
         const before = await this.#records.read(id);
-        if (before?.meta.strategy !== 'versioned') {
-          throw codedError('EVERSIONED', 'Versioned record is required');
-        }
+        checkVersioned(before?.meta);
         if (!Array.isArray(retain)) {
           throw new TypeError('Invalid retained revisions');
         }
@@ -27361,15 +27014,15 @@ class Storage {
   // The base of a session is the record's heads, `[]` for a new versioned
   // record and null for a mutable one. Only headers are read: no key
   async #editTarget(id, options) {
-    const meta = (await this.#records.inspect(id))?.meta ?? null;
+    const meta = await this.#records.meta(id);
     const name = meta?.entity ?? options.entity ?? DEFAULT_ENTITY;
     if (options.entity !== undefined && options.entity !== name) {
-      throw codedError('EENTITY', `Record ${id} is another entity`);
+      throw anotherEntity(id);
     }
     const entity = this.entity(name);
     const scope = meta?.scope ?? options.scope ?? entity.scope;
     if (options.scope !== undefined && options.scope !== scope) {
-      throw codedError('ESCOPE', 'Record scope conflicts');
+      throw scopeConflict();
     }
     if (entity.strategy === 'immutable') {
       throw codedError('EIMMUTABLE', 'Immutable records cannot be edited');
@@ -27393,12 +27046,8 @@ class Storage {
 
   // Expired remote registrations and unheard releases; a failure leaves
   // them for the next sweep
-  async #purgeEdits() {
-    try {
-      await this.#edits.purge();
-    } catch (error) {
-      this.#emit('error', error);
-    }
+  #purgeEdits() {
+    return this.#attempt(() => this.#edits.purge());
   }
 
   describeHistory(id, options = {}) {
@@ -27524,7 +27173,7 @@ class Storage {
   // first, so only the walk queue and a few recent states stay in memory
   async #markVersionedBinaries(meta, namespace, marked, signal) {
     const { id, heads } = meta;
-    const read = memoLoad((hash) => this.#records.readNode(id, hash, meta));
+    const read = this.#records.loader(id, meta);
     const walk = new RevisionWalk(
       read,
       new Set(await this.#records.boundaries(id)),
@@ -27612,8 +27261,7 @@ class Storage {
   // go on during the scan. Encrypted nodes need their key: a locked store
   // waits for unlock
   async #verifyNodes(signal) {
-    const lifetime = this.#lifetime.signal;
-    const stop = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+    const stop = combinedSignal(signal, this.#lifetime.signal);
     let cursor = '';
     while (cursor !== null) {
       const after = cursor;
@@ -27634,18 +27282,23 @@ class Storage {
     return '';
   }
 
-  // Ids of versioned records among the next RETAIN_LIMIT slots after
-  // `after`; the cursor is null after the last slot
-  async #versionedPage(after, signal) {
+  // Ids of the versioned records that `accepts` takes among the next
+  // `limit` slots after `after`; the cursor is null after the last slot
+  async #versionedPage(
+    after,
+    signal,
+    limit = RETAIN_LIMIT,
+    accepts = () => true,
+  ) {
     const ids = [];
     let cursor = null;
     let scanned = 0;
     for await (const { slot, meta } of this.#records.scan(after)) {
       signal.throwIfAborted();
-      if (scanned === RETAIN_LIMIT) return { ids, cursor };
+      if (scanned === limit) return { ids, cursor };
       scanned++;
       cursor = slot;
-      if (meta.strategy === 'versioned') ids.push(meta.id);
+      if (meta.strategy === 'versioned' && accepts(meta)) ids.push(meta.id);
     }
     return { ids, cursor: null };
   }
@@ -27732,7 +27385,7 @@ class Storage {
       if (hasCallback) return `${this.#publication.sequence}`;
       const seqs = [];
       for (const [key] of observed) {
-        seqs.push((await this.#records.inspect(key))?.meta.seq ?? 0);
+        seqs.push((await this.#records.meta(key))?.seq ?? 0);
       }
       seqs.push(await this.#records.position(id));
       return seqs.join(':');
@@ -27742,13 +27395,7 @@ class Storage {
     let fence;
     let session = null;
     let isWatched = false;
-    const watch = () => {
-      if (isWatched) return;
-      this.#records.watch(id);
-      isWatched = true;
-    };
-    const signals = [signal, access?.signal].filter(Boolean);
-    const active = signals.length ? AbortSignal.any(signals) : undefined;
+    const active = combinedSignal(signal, access?.signal);
     try {
       if (access) {
         session = this.#keys.session;
@@ -27764,7 +27411,8 @@ class Storage {
             before && !before.meta.deleted
               ? await this.#materialize(before)
               : null;
-          watch();
+          this.#records.watch(id);
+          isWatched = true;
           const exists = !!before;
           return { reads, subject, previous, exists, fence: await position() };
         });
@@ -27880,14 +27528,13 @@ class Storage {
       // Edit registrations: the editing route and the uplink session only
       edits: () => this.#edits,
       // Unattended reconciliation of imported competing heads
-      reconcilePlan: (entity, record, load) => {
+      reconcile: (entity, record, load) => {
         const policy = this.#policies.get(entity.name);
-        return reconcilePlan(policy, record, conflictGraph(entity, load));
+        const onError = (error) =>
+          this.#emit('error', mergeRefusal(record, error));
+        const options = { resolvers: this.#resolvers, onError };
+        return reconcile(policy, record, conflictGraph(entity, load), options);
       },
-      runResolver: (planned, record) =>
-        runResolver(planned, this.#resolvers, (error) =>
-          this.#emit('error', mergeRefusal(record, error)),
-        ),
       reconciledNode: (identity, entity, decision, options) =>
         this.#reconciledNode(identity, entity, decision, {
           ...options,
@@ -28206,7 +27853,6 @@ class OwnerHost {
     this.active = new Map();
     this.opening = null;
     this.current = null;
-    this.isClosing = false;
     this.closing = null;
     this.receive = (event) => this.onMessage(event);
     if (isTab) this.channel.addEventListener('message', this.receive);
@@ -28251,7 +27897,7 @@ class OwnerHost {
   }
 
   start() {
-    if (this.isClosing) return Promise.reject(closedOwner());
+    if (this.closing !== null) return Promise.reject(closedOwner());
     this.opening ??= this.begin();
     return this.opening;
   }
@@ -28333,7 +27979,7 @@ class OwnerHost {
     const message = event.data;
     if (!isOwnerMessage(this.path, message)) return;
     const port = event.ports?.[0] ?? null;
-    if (this.isClosing) return void this.refuse(message, port);
+    if (this.closing !== null) return void this.refuse(message, port);
     const { channel } = this;
     const isExtendable = typeof event.waitUntil === 'function';
     if (!channel && (!port || !isExtendable)) return;
@@ -28386,7 +28032,6 @@ class OwnerHost {
     // finish starts after closing is set: an abort listener that calls
     // close again gets the same promise
     if (this.closing === null) {
-      this.isClosing = true;
       this.closing = Promise.resolve().then(() => this.finish(reason));
     }
     return this.closing;
