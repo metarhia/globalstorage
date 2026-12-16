@@ -255,6 +255,8 @@ because no migration or reader for earlier roots is provided.
   shows once it is read from disk again. Encrypted records are not cached
 - `Permissions.grant` and `Permissions.local` reject a `replica` label with
   a lone surrogate, which the `editing` route refused later
+- Admitting a child commitment after a child head file without its last
+  signed header fails with `ECORRUPT`; before, continuity went unchecked
 - Sync clients whose grant has a read filter are no longer missed for a
   wake when another commit lands during the filter check; rechecks follow
   commits, and each client keeps at most 1,024 pending checks

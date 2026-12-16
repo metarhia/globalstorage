@@ -136,6 +136,24 @@ test('child checkpoint receipts survive parent restart', async () => {
   assert.equal(await host.points.receipt(accepted.hash), null);
   const reopened = new Checkpoints(files, host.chain, host.options);
   assert.deepEqual(await reopened.admit(original, { publicKey }), accepted);
+  // Without the last admitted header, continuity cannot be checked
+  const heads = 'host/periods/children';
+  const name = `${original.chain}.json`;
+  const saved = await files.read(heads, name);
+  const { hash } = accepted;
+  for (const broken of [{}, { epoch: { hash, start: 0 } }]) {
+    await files.write(heads, name, JSON.stringify(broken));
+    const fresh = new Checkpoints(files, host.chain, host.options);
+    const later = await child.points.latest();
+    await files.remove('host/periods/pending', `${hash}.json`);
+    await assert.rejects(fresh.admit(later, { publicKey }), {
+      code: 'ECORRUPT',
+    });
+  }
+  await files.write(heads, name, saved);
+  await new Checkpoints(files, host.chain, host.options).admit(original, {
+    publicKey,
+  });
   time += 300000;
   await reopened.seal();
   const proof = await reopened.receipt(accepted.hash);
