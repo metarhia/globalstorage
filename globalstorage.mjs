@@ -10,6 +10,7 @@ const HEX = Array.from({ length: 256 }, (_, i) =>
   i.toString(16).padStart(2, '0'),
 );
 const MAX_RECORD_ID_BYTES = 1024;
+const MAX_REPLICA_BYTES = 256;
 const formatEncoder = new TextEncoder();
 
 const codedError = (code, message, options) => {
@@ -63,14 +64,19 @@ const isString = (value) => typeof value === 'string' && value.isWellFormed();
 // A counter, size or time: a safe integer from zero
 const isNatural = (value) => Number.isSafeInteger(value) && value >= 0;
 
-// A record id is any well-formed string of 1 to 1024 UTF-8 bytes, compared
-// exactly: no normalization, folding or trimming
-const isRecordId = (value) =>
+// A well-formed string of 1 to `max` UTF-8 bytes
+const isBoundedText = (value, max) =>
   typeof value === 'string' &&
   value.length > 0 &&
-  value.length <= MAX_RECORD_ID_BYTES &&
+  value.length <= max &&
   isString(value) &&
-  formatEncoder.encode(value).length <= MAX_RECORD_ID_BYTES;
+  formatEncoder.encode(value).length <= max;
+
+// Record ids are compared exactly: no normalization, folding or trimming
+const isRecordId = (value) => isBoundedText(value, MAX_RECORD_ID_BYTES);
+
+// The label an application attests for a replica that holds a grant
+const isReplicaLabel = (value) => isBoundedText(value, MAX_REPLICA_BYTES);
 
 const hasExactKeys = (object, names) => {
   if (!isPlainObject(object)) return false;
@@ -18095,19 +18101,12 @@ const anyRule = (rules, allows, operation, resource, data) => {
   return false;
 };
 
-const MAX_REPLICA_BYTES = 256;
-const replicaBytes = new TextEncoder();
-
 // The application attests which replica holds a grant (D11.3); the label
 // grants nothing and is never read from a message
 const replicaOf = (options) => {
   const { replica } = options;
   if (replica === undefined) return null;
-  const isLabel =
-    typeof replica === 'string' &&
-    replica.length > 0 &&
-    replicaBytes.encode(replica).length <= MAX_REPLICA_BYTES;
-  if (!isLabel) throw new TypeError('Invalid replica');
+  if (!isReplicaLabel(replica)) throw new TypeError('Invalid replica');
   return replica;
 };
 
@@ -18319,7 +18318,6 @@ const EDIT_BASE_LIMIT = 16;
 const EDIT_LIST_IDS = 64;
 const EDIT_LIST_ENTRIES = 64;
 const EDIT_KNOWN_LIMIT = 1024;
-const EDIT_REPLICA_BYTES = 256;
 const EDIT_SCOPE_LENGTH = 1024;
 const EDIT_ENTITY_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const EDIT_ORIGINS = ['local', 'remote'];
@@ -18364,7 +18362,6 @@ const EDIT_REQUEST_KEYS = {
   release: ['op', 'session'],
   list: ['op', 'ids'],
 };
-const editEncoder = new TextEncoder();
 
 const unknownEditSession = () => new TypeError('Unknown edit session');
 
@@ -18380,12 +18377,6 @@ const editBaseUnavailable = () =>
 
 const isEditDuration = (value) =>
   Number.isSafeInteger(value) && value > 0 && value <= EDIT_MAX_DURATION;
-
-const isReplicaLabel = (value) => {
-  if (typeof value !== 'string' || value === '') return false;
-  if (!isJson(value)) return false;
-  return editEncoder.encode(value).length <= EDIT_REPLICA_BYTES;
-};
 
 const isEditEntity = (value) =>
   typeof value === 'string' && EDIT_ENTITY_NAME.test(value);

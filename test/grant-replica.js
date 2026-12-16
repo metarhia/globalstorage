@@ -24,9 +24,9 @@ test('a grant carries the attested replica and nothing more', () => {
   );
 });
 
-test('a replica label is a short non-empty string', () => {
+test('a replica label is a short well-formed string', () => {
   const permissions = new Permissions();
-  const invalid = ['', 42, null, 'x'.repeat(257), 'é'.repeat(129)];
+  const invalid = ['', 42, null, 'a\ud800', 'x'.repeat(257), 'é'.repeat(129)];
   for (const replica of invalid) {
     assert.throws(() => permissions.grant(rules, { replica }), TypeError);
     assert.throws(() => Permissions.local(rules, { replica }), TypeError);

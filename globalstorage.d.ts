@@ -667,7 +667,7 @@ export interface GrantOptions {
   signal?: AbortSignal;
   /**
    * The replica that holds the grant, attested by the application from its
-   * own authentication (1 to 256 UTF-8 bytes). It grants no right; without
+   * own authentication (well-formed, 1 to 256 UTF-8 bytes). It grants no right; without
    * it the grant is anonymous and its progress is not recorded.
    */
   replica?: string;
