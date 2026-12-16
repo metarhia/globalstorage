@@ -250,6 +250,9 @@ because no migration or reader for earlier roots is provided.
 - A remote contract call rejects with `ECONFLICT` when any record changed
   while `authorizeContract` approved its commit; before, it could commit on
   an approval that no longer held
+- Versioned updates keep recently checked revisions with the cached record,
+  within `cacheBytes`, so they read far fewer files. Damage to such a file
+  shows once it is read from disk again. Encrypted records are not cached
 - Sync clients whose grant has a read filter are no longer missed for a
   wake when another commit lands during the filter check; rechecks follow
   commits, and each client keeps at most 1,024 pending checks

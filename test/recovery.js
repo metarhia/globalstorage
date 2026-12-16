@@ -11,6 +11,7 @@ const {
   openChain,
   verifyProof,
 } = require('..');
+const { SYNC_STORAGE } = require('../lib/sync.js');
 const { recordFolder, recordName, nodeFolder } = require('./utils/layout.js');
 const { crashed, crashable } = require('./utils/crash.js');
 
@@ -32,6 +33,54 @@ test('a single new revision does not list the full history', async (t) => {
   for (let n = 1; n <= 10; n++) await db.update('note', { n });
   assert.equal(scans, 0);
   assert.equal((await files.list(nodeFolder('note'))).length, 11);
+});
+
+// Counts reads of the record's revision files
+const countingFiles = (id) => {
+  const files = createMemoryFiles();
+  const state = { reads: 0 };
+  const read = (folder, name) => {
+    const isNode = folder === nodeFolder(id) && /^[0-9a-f]{64}/.test(name);
+    if (isNode) state.reads++;
+    return files.read(folder, name);
+  };
+  return { files: { ...files, read }, state };
+};
+
+test('updates reuse the revisions checked by earlier ones', async (t) => {
+  const schema = { entities: { Note: { strategy: 'versioned' } } };
+  const readsOf = async (options) => {
+    const { files, state } = countingFiles('note');
+    const db = await open({ files, schema, ...options });
+    t.after(() => db.close());
+    const text = 'long '.repeat(200);
+    await db.insert({ n: 0, text }, { entity: 'Note', id: 'note' });
+    for (let n = 1; n <= 40; n++) await db.update('note', { n });
+    assert.deepEqual(await db.get('note'), { n: 40, text });
+    return state.reads;
+  };
+  const cached = await readsOf({});
+  const uncached = await readsOf({ cacheEntries: 0 });
+  // Each update reads the head before it, and probes its own new file
+  assert.ok(cached <= 40 * 3, `${cached} reads`);
+  assert.ok(uncached > cached * 2, `${uncached} reads`);
+});
+
+test('a removed revision leaves the record cache', async (t) => {
+  const schema = { entities: { Note: { strategy: 'versioned' } } };
+  const db = await open({ memory: true, schema });
+  t.after(() => db.close());
+  const id = 'note';
+  await db.insert({ n: 0 }, { entity: 'Note', id });
+  const [first] = await db.heads(id);
+  const { records } = db[SYNC_STORAGE];
+  const meta = await records.meta(id);
+  const node = await records.recentNode(id, first, meta);
+  await db.update(id, { n: 1 });
+  assert.equal(await records.recentNode(id, first, meta), node);
+  assert.ok(Object.isFrozen(node));
+  await records.removeNode(id, first);
+  assert.equal(await records.recentNode(id, first, meta), null);
 });
 
 test('an audited update survives a crash after any write', async () => {

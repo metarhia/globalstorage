@@ -5401,6 +5401,8 @@ const COUNTER_FILE = 'counter.json';
 const RECORD_KEY_DOMAIN = 'gs:record:ciphertext:1';
 const NODE_KEY_DOMAIN = 'gs:revision:ciphertext:1';
 const RECORD_SCAN_BATCH = 8;
+// Kept per cached record: more than one full delta chain
+const RECENT_NODES = 32;
 
 const recordMetaOf = (fields) => {
   const proof =
@@ -5690,6 +5692,7 @@ class RecordFiles {
 
   #remember(envelope, bytes) {
     const { id } = envelope.meta;
+    const nodes = this.#cache.get(id)?.nodes ?? new Map();
     this.#forget(id);
     if (
       this.#cacheLimit === 0 ||
@@ -5698,8 +5701,10 @@ class RecordFiles {
     ) {
       return;
     }
-    this.#cache.set(id, { envelope, bytes, head: null });
-    this.#cacheBytes += bytes;
+    const entry = { envelope, bytes, head: null, nodes };
+    for (const kept of nodes.values()) entry.bytes += kept.bytes;
+    this.#cache.set(id, entry);
+    this.#cacheBytes += entry.bytes;
     this.#trim();
   }
 
@@ -5727,6 +5732,41 @@ class RecordFiles {
     this.#cacheBytes += bytes;
     this.#trim();
     return value;
+  }
+
+  // As readNode, but a node once read and checked stays with the cached
+  // record through its writes: each edit replays much the same few nodes.
+  // Encrypted records are never cached, and so neither are their nodes
+  async recentNode(id, hash, record) {
+    const entry = this.#cache.get(id);
+    const known = entry?.nodes.get(hash);
+    if (known) {
+      entry.nodes.delete(hash);
+      entry.nodes.set(hash, known);
+      return known.node;
+    }
+    const node = await this.readNode(id, hash, record);
+    if (node === null || !entry || this.#cache.get(id) !== entry) return node;
+    const bytes = jsonCost(node);
+    if (entry.bytes + bytes > this.#byteLimit) return node;
+    if (entry.nodes.size === RECENT_NODES) {
+      this.#dropNode(id, oldestKey(entry.nodes));
+    }
+    this.#dropNode(id, hash);
+    entry.nodes.set(hash, { node: freezeRecord(node), bytes });
+    entry.bytes += bytes;
+    this.#cacheBytes += bytes;
+    this.#trim();
+    return node;
+  }
+
+  #dropNode(id, hash) {
+    const entry = this.#cache.get(id);
+    const kept = entry?.nodes.get(hash);
+    if (!kept) return;
+    entry.nodes.delete(hash);
+    entry.bytes -= kept.bytes;
+    this.#cacheBytes -= kept.bytes;
   }
 
   forget() {
@@ -6084,6 +6124,7 @@ class RecordFiles {
     const slot = recordSlot(id);
     const watched = this.#watched.get(slot);
     if (watched) watched.removals++;
+    this.#dropNode(id, hash);
     await this.#files.remove(nodeFolder(slot), `${hash}.json`);
   }
 
@@ -6125,6 +6166,11 @@ class RecordFiles {
   // Loads the record's stored nodes, each of them once while it is cached
   loader(id, meta) {
     return memoLoad((hash) => this.readNode(id, hash, meta));
+  }
+
+  // The same for a write, through the nodes kept from the writes before it
+  recentLoader(id, meta) {
+    return memoLoad((hash) => this.recentNode(id, hash, meta));
   }
 
   async hasNode(id, hash) {
@@ -26012,7 +26058,7 @@ class Storage {
       throw codedError('EVERSIONED', `${op} is not supported for versions`);
     }
     const id = command.id;
-    const load = this.#records.loader(id, before?.meta);
+    const load = this.#records.recentLoader(id, before?.meta);
     const parents = await this.#parentsOf(command, before, load);
     if (parents.length > 1 && !options.parents && !options.edit) {
       throw codedError('ECONFLICT', 'Competing heads require explicit parents');
