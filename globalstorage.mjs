@@ -17879,6 +17879,8 @@ const remoteContract = async (
       }
       return access.canRead(current, data);
     },
+    // The approval may read any record, as a grant's own validator may
+    hasValidator: true,
     async validate(meta, data, previous) {
       await access.validate(meta, data, previous);
       await allow(meta);

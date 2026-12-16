@@ -247,6 +247,9 @@ because no migration or reader for earlier roots is provided.
   contracts and exports they authorize. A contract publishing after a
   schema validator rejects with `ECONFLICT` when an input changed. Schema
   validators must depend only on their arguments
+- A remote contract call rejects with `ECONFLICT` when any record changed
+  while `authorizeContract` approved its commit; before, it could commit on
+  an approval that no longer held
 - Sync clients whose grant has a read filter are no longer missed for a
   wake when another commit lands during the filter check; rechecks follow
   commits, and each client keeps at most 1,024 pending checks
