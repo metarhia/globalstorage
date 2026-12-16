@@ -31,6 +31,28 @@ const isPending = async (promise, ms = 20) => {
   return result === marker;
 };
 
+// A call that fails fast settles without waiting for anything; one that
+// waited for unlock would never settle. The deadline only bounds a broken
+// run, so a loaded machine cannot fail a correct one
+const SETTLE_DEADLINE = 10000;
+
+const isSettled = async (promise) => {
+  const marker = Symbol('pending');
+  const timer = new AbortController();
+  const late = sleep(SETTLE_DEADLINE, marker, { signal: timer.signal });
+  late.catch(() => {});
+  const settled = promise.then(
+    () => null,
+    () => null,
+  );
+  try {
+    const result = await Promise.race([settled, late]);
+    return result !== marker;
+  } finally {
+    timer.abort();
+  }
+};
+
 const startExecutor = (browser) => {
   const context = browser.context('');
   const server = serveIo(context.platform);
@@ -194,6 +216,7 @@ module.exports = {
   sleep,
   until,
   isPending,
+  isSettled,
   startExecutor,
   connectExecutor,
   blockSyncWrites,

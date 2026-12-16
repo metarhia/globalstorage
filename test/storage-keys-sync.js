@@ -2,14 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { setTimeout: sleep } = require('node:timers/promises');
 
 const { open, Permissions, registerStorage, generateKeys } = require('..');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { binaryIdentity } = require('../lib/binary.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { createUnlockKey } = require('./utils/keys.js');
-const { isPending } = require('./utils/owner.js');
+const { isPending, isSettled } = require('./utils/owner.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const media = [{ namespace: 'secret', read: true, write: true }];
@@ -21,28 +20,6 @@ const schema = {
   },
 };
 const binary = { encryption: { secret: 'media' }, chunkSize: 4 };
-
-// A route that fails fast settles without anything being unlocked; one
-// that waited for unlock would never settle here. The deadline only bounds
-// a broken run, so a loaded machine cannot fail a correct one
-const SETTLE_DEADLINE = 10000;
-
-const isPrompt = async (promise) => {
-  const marker = Symbol('late');
-  const timer = new AbortController();
-  const late = sleep(SETTLE_DEADLINE, marker, { signal: timer.signal });
-  late.catch(() => {});
-  const settled = promise.then(
-    () => null,
-    () => null,
-  );
-  try {
-    const result = await Promise.race([settled, late]);
-    return result !== marker;
-  } finally {
-    timer.abort();
-  }
-};
 
 const serve = (storage) => {
   const units = {};
@@ -108,11 +85,11 @@ test('routes answer 423 at once while locked', async (t) => {
   ];
   for (const call of calls) {
     const calling = call();
-    assert.equal(await isPrompt(calling), true);
+    assert.equal(await isSettled(calling), true);
     await assert.rejects(calling, locked);
   }
   const closing = server.close();
-  assert.equal(await isPrompt(closing), true);
+  assert.equal(await isSettled(closing), true);
   await closing;
 });
 

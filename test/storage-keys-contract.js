@@ -2,12 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { setTimeout: sleep } = require('node:timers/promises');
 
 const { open, Permissions, registerStorage, generateKeys } = require('..');
 const { SmartContract } = require('..');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { createUnlockKey } = require('./utils/keys.js');
+const { isSettled } = require('./utils/owner.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const schema = {
@@ -18,17 +18,6 @@ const schema = {
 };
 const methods = { ...ROUTES, invokeContract: 'public' };
 methods.contractEvidence = 'public';
-
-// Settles within the time a route takes without waiting for anything
-const isPrompt = async (promise) => {
-  const marker = Symbol('late');
-  const settled = promise.then(
-    () => null,
-    () => null,
-  );
-  const result = await Promise.race([settled, sleep(50).then(() => marker)]);
-  return result !== marker;
-};
 
 const increment = async (reader, input, context) => {
   const { count } = await reader.get(context.target);
@@ -65,7 +54,7 @@ test('contract routes answer 423 at once while locked', async (t) => {
   await remote.keys.lock();
   const locked = { code: 423, message: 'Storage is locked' };
   const invoking = local.sync.invokeContract({ contract, target, input: 1 });
-  assert.equal(await isPrompt(invoking), true);
+  assert.equal(await isSettled(invoking), true);
   await assert.rejects(invoking, locked);
   const evidence = local.sync.contractEvidence({
     contract,
@@ -74,7 +63,7 @@ test('contract routes answer 423 at once while locked', async (t) => {
     block: contract,
     revision: contract,
   });
-  assert.equal(await isPrompt(evidence), true);
+  assert.equal(await isSettled(evidence), true);
   await assert.rejects(evidence, locked);
   await remote.keys.unlock(unlockKey);
   const done = await local.sync.invokeContract({ contract, target, input: 1 });
@@ -84,7 +73,7 @@ test('contract routes answer 423 at once while locked', async (t) => {
   const waiting = local.sync.invokeContract({ contract, target, input: 1 });
   waiting.catch(() => {});
   const closing = service.close();
-  assert.equal(await isPrompt(closing), true);
+  assert.equal(await isSettled(closing), true);
   await closing;
   await local.sync.detach();
 });

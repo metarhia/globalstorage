@@ -2,7 +2,6 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { setTimeout: sleep } = require('node:timers/promises');
 
 const { createMemoryFiles, KeyStore, generateKeys } = require('..');
 const { openChain, Checkpoints } = require('..');
@@ -16,6 +15,7 @@ const { digest } = require('../lib/format.js');
 const { plantVersion } = require('./utils/keys.js');
 const { hashBlock } = require('../lib/chain.js');
 const { createUnlockKey } = require('./utils/keys.js');
+const { isSettled } = require('./utils/owner.js');
 
 const LOCKED = { code: 'ELOCKED' };
 const EPOCH_MS = 300000;
@@ -23,27 +23,6 @@ const DAY_MS = 86400000;
 const BLOCK = 'gs:block:2';
 const ROTATION = 'gs:key-rotation:1';
 const CHECKPOINT = 'gs:checkpoint:1';
-
-// A locked append fails without waiting for unlock; one that waited would
-// never settle here. The deadline only bounds a broken run
-const SETTLE_DEADLINE = 10000;
-
-const isSettled = async (promise) => {
-  const marker = Symbol('pending');
-  const timer = new AbortController();
-  const late = sleep(SETTLE_DEADLINE, marker, { signal: timer.signal });
-  late.catch(() => {});
-  const settled = promise.then(
-    () => true,
-    () => true,
-  );
-  try {
-    const result = await Promise.race([settled, late]);
-    return result !== marker;
-  } finally {
-    timer.abort();
-  }
-};
 
 test('a chain signs with a key store key per block', async () => {
   const files = createMemoryFiles();
