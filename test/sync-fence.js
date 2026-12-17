@@ -27,7 +27,7 @@ const pair = async (t, options = {}) => {
   return { a, b };
 };
 
-test('a filter that reads another record fences its export page', async (t) => {
+test('a filter that reads another record reads its page again', async (t) => {
   const { a } = await pair(t);
   const marker = await a.insert(
     { open: true },
@@ -42,11 +42,8 @@ test('a filter that reads another record fences its export page', async (t) => {
     return isOpen;
   };
   const access = Permissions.local(rules, { filter });
-  await assert.rejects(a.sync.exportPage(null, { access }), {
-    code: 'ECONFLICT',
-    message: 'Permissions require a fresh export',
-  });
   const page = await a.sync.exportPage(null, { access });
+  assert.equal(calls, 2);
   assert.equal(
     page.records.some((record) => record.id === id),
     false,

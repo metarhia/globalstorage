@@ -99,7 +99,8 @@ test('filtered export permits reentrant reads', async (t) => {
   await entered.promise;
   await storage.update(id, { text: 'changed' });
   gate.resolve();
-  await assert.rejects(waiting, { code: 'ECONFLICT' });
+  // The write during the page makes the exporter read it again
+  assert.equal((await waiting).records[0].id, id);
   gate = null;
   assert.equal((await read()).records[0].id, id);
   const revoked = new AbortController();

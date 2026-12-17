@@ -105,6 +105,50 @@ test('a missing, damaged or stale slot resets the journal', async (t) => {
   }
 });
 
+// Memory files that refuse a write raising the bytes they hold above
+// `quota`, as a full disk does; a removal frees its bytes
+const withQuota = (files) => {
+  const sizes = new Map();
+  const state = { quota: Infinity, used: 0 };
+  const { write, remove } = files;
+  files.write = async (dir, name, text, options) => {
+    const entry = `${dir}/${name}`;
+    const size = Buffer.byteLength(text);
+    const used = state.used - (sizes.get(entry) ?? 0) + size;
+    if (used > state.quota) {
+      throw Object.assign(new Error('No space left'), { code: 'ENOSPC' });
+    }
+    await write(dir, name, text, options);
+    sizes.set(entry, size);
+    state.used = used;
+  };
+  files.remove = async (dir, name, options) => {
+    const entry = `${dir}/${name}`;
+    await remove(dir, name, options);
+    state.used -= sizes.get(entry) ?? 0;
+    sizes.delete(entry);
+  };
+  return state;
+};
+
+test('a journal on a full disk resets by freeing space first', async (t) => {
+  const files = createMemoryFiles();
+  t.after(() => files.close());
+  const quota = withQuota(files);
+  const journal = new Journal(files);
+  await journal.load(0);
+  const initial = await journal.cursor();
+  for (let seq = 1; seq <= 67; seq++) await journal.append(change(seq));
+  await files.remove('journal', 'changes-tail-1.json');
+  quota.quota = quota.used - 1;
+  await journal.reload(67);
+  assert.equal((await readAll(journal, initial)).reset, true);
+  assert.deepEqual(await files.list('journal'), ['epoch.json']);
+  const reopened = new Journal(files);
+  await reopened.load(67);
+  assert.deepEqual(await reopened.cursor(), await journal.cursor());
+});
+
 test('a failed slot read leaves the journal available for retry', async (t) => {
   const { files, journal, initial } = await setup(t);
   await journal.append(change(1));

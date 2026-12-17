@@ -460,3 +460,19 @@ test('a field given as undefined is absent in every strategy', async (t) => {
     assert.deepEqual(await storage.get(id), { e: 5 }, entity);
   }
 });
+
+test('fields named like Object methods are plain fields', async (t) => {
+  const storage = await open({ memory: true });
+  t.after(() => storage.close());
+  const id = await storage.insert({ a: 1, toString: 'x' });
+  await storage.set(id, { a: 2 });
+  assert.deepEqual(await storage.get(id), { a: 2 });
+  const view = await storage.record(id);
+  const changes = [];
+  view.on('change', (event) => changes.push(event));
+  await storage.update(id, { valueOf: undefined, hasOwnProperty: 3, a: 5 });
+  assert.deepEqual(await storage.get(id), { a: 5, hasOwnProperty: 3 });
+  await storage.update(id, { toString: 'y', hasOwnProperty: undefined });
+  assert.deepEqual(await storage.get(id), { a: 5, toString: 'y' });
+  assert.equal(changes.length, 2);
+});

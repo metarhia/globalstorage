@@ -74,6 +74,51 @@ export interface ConflictPage {
   cursor: string | null;
 }
 
+export type RefusalDirection = 'pull' | 'push';
+
+/**
+ * A record a pull did not apply, or a pushed one the uplink did not, because
+ * of what it carries; its content is not kept. One entry per record id and
+ * direction: a later refusal replaces it.
+ */
+export interface RefusedRecord {
+  id: string;
+  entity: string;
+  scope: string;
+  /** The refused revision, or null when the message named none. */
+  revision: string | null;
+  /**
+   * `EACCESS`, `EPROTOCOL`, `ESCHEMA`, `EIMMUTABLE`, `EUNIQUE`, `ESCOPE`,
+   * `EENTITY`, `ELIMIT` or `ECLOCK`.
+   */
+  code: string;
+  message: string;
+  /** The uplink's `peer` option, else its URL. */
+  peer: string;
+  /** The uplink session's key, as `sync.replicas()` lists it. */
+  source: string;
+  /** `pull`: refused here; `push`: refused by the uplink. */
+  direction: RefusalDirection;
+  /** When it was refused, ms since the epoch. */
+  time: number;
+}
+
+export interface RefusedQuery {
+  entity?: string;
+  scope?: string;
+  source?: string;
+  direction?: RefusalDirection;
+  /** Opaque: pass `RefusedPage.cursor` unchanged. */
+  cursor?: string | null;
+  /** Entries read, 1 to 1024, default 100; filters apply after. */
+  limit?: number;
+}
+
+export interface RefusedPage {
+  items: RefusedRecord[];
+  cursor: string | null;
+}
+
 export interface ResolveOptions {
   key: string;
   strategy: ConflictStrategy;

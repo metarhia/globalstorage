@@ -20,7 +20,15 @@ import type {
   ChainValidation,
 } from './lib/chain';
 import type { KeyStore } from './lib/keys';
+import type { EntryLog } from './lib/entries';
+import type { EntryCopy } from './lib/entry-copies';
 import type { Checkpoint, Checkpoints } from './lib/checkpoints';
+import type {
+  PeriodChain,
+  PeriodClock,
+  PeriodOptions,
+  PeriodRecord,
+} from './lib/periods';
 
 export * from './lib/views';
 export type * from './lib/schema';
@@ -40,8 +48,21 @@ export {
 export type * from './lib/checkpoints';
 export { SmartContract, DataReader } from './lib/contract';
 export type * from './lib/contract';
-export { KeyStore } from './lib/keys';
+export { KeyStore, verifyKeyHistory } from './lib/keys';
 export type * from './lib/keys';
+export { verifyEntries, entryPath, skipOf } from './lib/entries';
+export type * from './lib/entries';
+export type * from './lib/entry-copies';
+export {
+  PERIOD_TABLE,
+  periodStart,
+  periodEnd,
+  periodHash,
+  verifyPeriodRecord,
+  verifyEntryProof,
+  comparePeriodRecords,
+} from './lib/periods';
+export type * from './lib/periods';
 export {
   generateKeys,
   importKey,
@@ -137,6 +158,7 @@ export type FileMeasure =
 export type StorageUsageArea =
   | 'records'
   | 'revisions'
+  | 'entries'
   | 'binaries'
   | 'drafts'
   | 'audit'
@@ -152,7 +174,10 @@ export interface StorageUsageFigures {
   medium: 'files' | 'memory' | 'indexeddb';
   /** Files counted, or 0 for indexes. */
   files: number;
-  /** Index rows, only for the `indexes` area. */
+  /**
+   * Index rows, only for the `indexes` area. A file index counts the rows
+   * of its page tree: key, record and order rows.
+   */
   entries?: number;
   /** Stored content bytes, `null` when unavailable. */
   logical: number | null;
@@ -185,13 +210,22 @@ export interface FileSystem {
   estimate(): Promise<import('./lib/binary').BinaryStorageEstimate | null>;
   readonly indexedDB?: boolean;
   read(folder: string, name: string): Promise<string | undefined>;
+  /**
+   * `durable: false` asks a durable root not to flush the file and its
+   * folder: derived data that a later durable write commits. Backends
+   * without flushing ignore it.
+   */
   write(
     folder: string,
     name: string,
     text: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; durable?: boolean },
   ): Promise<void>;
-  remove(folder: string, name: string): Promise<void>;
+  remove(
+    folder: string,
+    name: string,
+    options?: { durable?: boolean },
+  ): Promise<void>;
   /**
    * Moves text files from one folder to another, each `[from, to]` entry on
    * its own. An entry moves atomically where the platform has a native move
@@ -317,10 +351,30 @@ export interface StorageOptions {
   journalAgeMs?: number;
   journalBytes?: number;
   /**
+   * Clock of entry periods in ms (default `Date.now`): an entry is
+   * accepted into the 5-minute UTC period of this time (the base level of
+   * `periods`), or of the newest period accepted before when the clock
+   * went back or is held.
+   */
+  now?: () => number;
+  /**
+   * Signed hashes of periods over every entry log. A storage that has
+   * them opens only with this option; one with entries and without them
+   * cannot start them (`ECONFLICT`).
+   */
+  periods?: PeriodOptions;
+  /**
    * How long a replica may go without acknowledging progress before it is
    * absent (ms, default 30 days): retention stops keeping history for it.
    */
   absence?: number;
+  /**
+   * Pass `true` at the first open of a copy restored from a backup: it
+   * takes a new replica id, so its edits never reuse stamps, version dots
+   * or counters that the original issued after the backup. Its persisted
+   * indexes are rebuilt and its peers reconcile with a new replica.
+   */
+  restored?: boolean;
   /**
    * Local conflict resolvers that an entity names with
    * `conflicts: { custom: name }`, or `resolve()` with `resolver`. Never
@@ -424,10 +478,17 @@ export class Storage {
     'id' | 'head' | 'readBlock' | 'validate'
   > | null;
   readonly checkpoints: Checkpoints | null;
+  /** Null unless opened with `periods`. */
+  readonly periods: PeriodChain | null;
   readonly sync: Synchronization;
+  /** Refuses a `log` entity with `ESCHEMA`. */
   collection<T extends RecordFields = RecordFields>(
     name: string,
   ): Collection<T>;
+  /** The entries of a `log` entity in a scope, by default the entity's. */
+  entryLog(entity: string, scope?: string): EntryLog;
+  /** A copy of a list of a `log` entity that another storage owns. */
+  entryCopy(entity: string, scope?: string): EntryCopy;
   entity(name: string): Entity;
   /**
    * Record ids are well-formed strings of 1 to 1,024 UTF-8 bytes, compared
@@ -506,6 +567,14 @@ export class Storage {
   on(name: 'recovered', listener: (event: RecoveredEvent) => void): this;
   on(name: 'editing', listener: (event: EditingEvent) => void): this;
   on(name: 'conflict', listener: (event: ConflictEvent) => void): this;
+  on(
+    name: 'refused',
+    listener: (event: import('./lib/conflicts').RefusedRecord) => void,
+  ): this;
+  /** Records made by a pass that closed or merged periods. */
+  on(name: 'periods', listener: (records: PeriodRecord[]) => void): this;
+  /** The clock jumped more than a day ahead: periods wait for confirm. */
+  on(name: 'clock', listener: (state: PeriodClock) => void): this;
   on(name: 'error', listener: (error: Error | MergeRefusal) => void): this;
   on(name: string, listener: (event: any) => void): this;
   off(name: string, listener: (event: any) => void): this;
@@ -741,6 +810,7 @@ export type FetchRevisionNodes = (
   request: RevisionRequest,
 ) => Promise<RevisionBatch>;
 export interface SyncPage {
+  /** Can be empty while `more` is true: a page reads at most 256 headers. */
   records: unknown[];
   cursor: object;
   more: boolean;
@@ -793,6 +863,11 @@ export interface SyncState {
 export interface PeerSession extends SyncState {
   readonly signal: AbortSignal;
   run(): Promise<void>;
+  /**
+   * Asks again for what this session refused, offers again what the
+   * uplink refused, then synchronizes.
+   */
+  retry(): Promise<void>;
   close(): Promise<void>;
 }
 type BinaryTransferConnection =
@@ -879,6 +954,24 @@ export interface Synchronization {
   replicas(): ReplicaProgressEntry[];
   /** Drops an entry, so retention stops keeping history for it. */
   forget(key: string): Promise<boolean>;
+  /** Records a pull or a push did not apply; reads the entries only. */
+  refused(
+    query?: import('./lib/conflicts').RefusedQuery,
+  ): Promise<import('./lib/conflicts').RefusedPage>;
+  /**
+   * Removes an entry: the record stays as this replica has it, or absent.
+   * A dismissed push refusal lets retention compact the record's history.
+   */
+  dismiss(
+    id: string,
+    direction: import('./lib/conflicts').RefusalDirection,
+  ): Promise<void>;
+  /**
+   * Asks the uplink again for the records this replica refused, offers it
+   * again those it refused, then synchronizes. A new session does that by
+   * itself. `EDETACHED` without an uplink.
+   */
+  retry(): Promise<void>;
   anchor(): Promise<import('./lib/checkpoints').AnchorReceipt | null>;
   invokeContract(
     request: import('./lib/contract').InvokeContract,
@@ -927,6 +1020,11 @@ export interface Synchronization {
       signal?: AbortSignal;
       selection?: Selection;
       revisionNodes?: FetchRevisionNodes;
+      /**
+       * Called for a record refused for what it carries (the codes of
+       * `RefusedRecord`); the page goes on. Without it the page rejects.
+       */
+      refuse?: (record: unknown, error: Error) => Awaitable<void>;
     },
   ): Promise<boolean>;
   confirmed(

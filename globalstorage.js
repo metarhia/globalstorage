@@ -13,10 +13,15 @@ const {
   verifyReceipt,
 } = require('./lib/checkpoints.js');
 const { SmartContract, DataReader } = require('./lib/contract.js');
-const { KeyStore } = require('./lib/keys.js');
+const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');
 const { BinaryStore } = require('./lib/binary.js');
 const { serveMedia } = require('./lib/media.js');
 const { Permissions } = require('./lib/permissions.js');
+const { verifyEntries, entryPath, skipOf } = require('./lib/entries.js');
+const periods = require('./lib/periods.js');
+const { PERIOD_TABLE, periodStart, periodEnd, periodHash } = periods;
+const { verifyPeriodRecord, verifyEntryProof } = periods;
+const { comparePeriodRecords } = periods;
 const { registerStorage } = require('./lib/sync.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { compoundId } = require('./lib/format.js');
@@ -52,9 +57,20 @@ module.exports = {
   SmartContract,
   DataReader,
   KeyStore,
+  verifyKeyHistory,
   BinaryStore,
   serveMedia,
   Permissions,
+  verifyEntries,
+  entryPath,
+  skipOf,
+  PERIOD_TABLE,
+  periodStart,
+  periodEnd,
+  periodHash,
+  verifyPeriodRecord,
+  verifyEntryProof,
+  comparePeriodRecords,
   registerStorage,
   canonical,
   compoundId,

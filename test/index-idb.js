@@ -80,11 +80,18 @@ const prepare = async (t, ids = IDS) => {
   return { idb, memory };
 };
 
+// A lookup gives the slot of each id it found, so a query need not hash
+const assertSlots = ({ ids, slots }) => {
+  for (const id of ids) assert.equal(slots.get(id), recordSlot(id));
+};
+
 const same = async (idb, memory, name, query) => {
   const [found, expected] = await Promise.all([
     idb.lookup(name, query),
     memory.lookup(name, query),
   ]);
+  if (found.ids.length > 0) assertSlots(found);
+  if (expected.ids.length > 0) assertSlots(expected);
   assert.equal(found.truncated, expected.truncated, JSON.stringify(query));
   assert.deepEqual(
     found.ids.toSorted(bySlot),

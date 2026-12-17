@@ -16,11 +16,14 @@ const writeKeyRecord = (files, record) =>
 const spkiOf = async (publicKey) =>
   cryptoBase64Url(await exportKey(publicKey, 'spki'));
 
+const sideOf = (entry) => {
+  const { version, created, publicKey } = entry;
+  return { version, created, publicKey };
+};
+
 const linkOf = (record, from, to) => {
   const { id, purpose, algorithm } = record;
-  const source = { version: from.version, publicKey: from.publicKey };
-  const target = { version: to.version, publicKey: to.publicKey };
-  return { id, purpose, algorithm, from: source, to: target };
+  return { id, purpose, algorithm, from: sideOf(from), to: sideOf(to) };
 };
 
 // A file writer appends a version of its own key after the current one.

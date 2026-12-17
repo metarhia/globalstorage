@@ -296,6 +296,41 @@ const untilAborted = (task, signal) => {
   });
 };
 
+// A turn of the event loop: memory files answer without one, so a long
+// run of tasks gives way to the work beside it
+const nextTurn = () =>
+  new Promise((resolve) => {
+    const schedule = globalThis.setImmediate ?? globalThis.setTimeout;
+    schedule(resolve);
+  });
+
+// Tasks that do not depend on each other, at most `limit` at once (each
+// file one holds a descriptor), each after a turn of the event loop. The
+// first failure is thrown after all have settled, so nothing runs on
+// after it; otherwise their values in order
+const runAll = async (tasks, limit = 64) => {
+  const values = new Array(tasks.length);
+  let failure = null;
+  let next = 0;
+  const work = async () => {
+    while (next < tasks.length) {
+      const at = next++;
+      await nextTurn();
+      try {
+        values[at] = await tasks[at]();
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  };
+  const workers = [];
+  const count = Math.min(limit, tasks.length);
+  for (let i = 0; i < count; i++) workers.push(work());
+  await Promise.all(workers);
+  if (failure !== null) throw failure.error;
+  return values;
+};
+
 // Either signal may be absent; the first wins when both are aborted
 const combinedSignal = (first, second) => {
   if (!second || first === second) return first;
@@ -691,7 +726,9 @@ const createMemoryFiles = () => {
       const name = rest.slice(0, slash);
       if (!found.has(name)) found.set(name, { name, kind: 'folder' });
     };
+    // Names hold no slash: only folders under the prefix have its files
     for (const [path, names] of folders) {
+      if (!`${path}/`.startsWith(prefix)) continue;
       for (const [name, text] of names) {
         note(`${path}/${name}`, encoder.encode(text).length);
       }
@@ -5136,6 +5173,11 @@ class Journal {
     return first.done ? this.sequence + 1 : first.value;
   }
 
+  // Entries kept: a reader behind by more of them has to start again
+  get retained() {
+    return this.sequence - this.#earliest + 1;
+  }
+
   #clear() {
     this.#items.clear();
     this.#lastSegment = [];
@@ -5255,12 +5297,14 @@ class Journal {
     else await this.#discard(segments);
   }
 
+  // The old marker goes first and the new one last: on a full disk only the
+  // last step needs space, after the old segments freed it, and a crash
+  // between the steps leaves no marker, so the next open resets again
   async #reset(sequence) {
     this.epoch = createUuid();
     this.sequence = sequence;
     this.#clear();
-    const marker = { epoch: this.epoch, start: sequence };
-    await writeJsonState(this.#files, JOURNAL_FOLDER, 'epoch.json', marker);
+    await this.#files.remove(JOURNAL_FOLDER, 'epoch.json');
     const names = await this.#files.list(JOURNAL_FOLDER);
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
@@ -5268,6 +5312,8 @@ class Journal {
         await this.#files.remove(JOURNAL_FOLDER, name);
       }
     }
+    const marker = { epoch: this.epoch, start: sequence };
+    await writeJsonState(this.#files, JOURNAL_FOLDER, 'epoch.json', marker);
   }
 
   async #discard(segments) {
@@ -5357,6 +5403,19 @@ class Journal {
     if (seq < this.#earliest - 1) return true;
     const first = this.#items.get(seq + 1)?.entry;
     return Boolean(first && first.time < Date.now() - this.#ageMs);
+  }
+
+  // Every entry after `seq` in the journal of `epoch`, or null when the
+  // journal no longer keeps all of them
+  async since(epoch, seq) {
+    await this.#loading;
+    if (epoch !== this.epoch || !isNatural(seq)) return null;
+    if (seq > this.sequence || seq < this.#earliest - 1) return null;
+    const entries = [];
+    for (let next = seq + 1; next <= this.sequence; next++) {
+      entries.push(this.#items.get(next).entry);
+    }
+    return entries;
   }
 
   async changes(cursor, select, limit) {
@@ -6299,7 +6358,7 @@ class RecordFiles {
 
 const DEFAULT_ENTITY = 'record';
 const SCALAR_TYPES = ['string', 'number', 'boolean', 'json', 'object', 'array'];
-const ENTITY_STRATEGIES = ['mutable', 'immutable', 'versioned'];
+const ENTITY_STRATEGIES = ['mutable', 'immutable', 'versioned', 'log'];
 const SIGN_POLICIES = [false, 'optional', 'required'];
 const SYNC_POLICIES = ['local', 'snapshot', 'history'];
 const ARRAY_CRDTS = ['g-set', 'or-set', 'rw-set', 'mv', 'rga'];
@@ -6489,7 +6548,9 @@ class EntityDefinition {
     this.encrypt = options.encrypt ?? '';
     this.authority = options.authority ?? null;
     const isVersioned = this.strategy === 'versioned';
-    this.sync = options.sync ?? (isVersioned ? 'history' : 'snapshot');
+    const isLog = this.strategy === 'log';
+    const sync = isVersioned ? 'history' : 'snapshot';
+    this.sync = options.sync ?? (isLog ? 'local' : sync);
     this.retention = options.retention ?? (isVersioned ? 'full' : 'state');
     this.bounds = options.bounds ?? null;
     // Checked at open against the registered resolvers (conflicts.js)
@@ -6544,10 +6605,28 @@ const checkRetention = (entity) => {
   if (bounds) entity.bounds = Object.freeze({ ...bounds });
 };
 
+// Log entries are opaque contents in lists of their own: encryption is
+// the only option they take, and they stay on this storage
+const checkLog = (entity) => {
+  const isPlain =
+    entity.fields.size === 0 &&
+    entity.indexes.length === 0 &&
+    !entity.isAudited &&
+    !entity.isStrict &&
+    entity.sign === false &&
+    entity.authority === null &&
+    entity.conflicts === null &&
+    entity.sync === 'local' &&
+    entity.retention === 'state';
+  if (isPlain) return;
+  throw schemaError(`A log takes only encryption: ${entity.name}`);
+};
+
 const checkEntity = (entity, names) => {
   if (!ENTITY_STRATEGIES.includes(entity.strategy)) {
     throw schemaError(`Unknown strategy of ${entity.name}`);
   }
+  if (entity.strategy === 'log') checkLog(entity);
   const isVersion = Number.isSafeInteger(entity.version) && entity.version > 0;
   if (!isVersion) throw schemaError(`Invalid version of ${entity.name}`);
   if (!SIGN_POLICIES.includes(entity.sign)) {
@@ -6719,7 +6798,9 @@ const changedPaths = (before, after, place = [], found = []) => {
   }
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
   for (const key of keys) {
-    changedPaths(before[key], after[key], place.concat(key), found);
+    const from = readField(before, [key]);
+    const to = readField(after, [key]);
+    changedPaths(from, to, place.concat(key), found);
   }
   return found;
 };
@@ -6733,15 +6814,13 @@ const overlaps = (a, b) =>
 const assignPaths = (target, source, paths) => {
   for (const path of paths) {
     let to = target;
-    let from = source;
     const last = path.length - 1;
     for (let i = 0; i < last; i++) {
       const key = path[i];
       if (!isPlainObject(to[key])) to[key] = {};
       to = to[key];
-      from = from?.[key];
     }
-    const value = from?.[path[last]];
+    const value = readField(source, path);
     if (value === undefined) delete to[path[last]];
     else to[path[last]] = copyJson(value);
   }
@@ -7409,6 +7488,7 @@ const MAX_KEYS_PER_RECORD = 1000;
 const MAX_FIELDS = 8;
 const MAX_TOKEN_LENGTH = 64;
 const MAX_TOKENS = 1000;
+const CATCH_UP_BATCH = 64;
 const SEPARATOR = /[^\p{L}\p{N}]+/u;
 const CLASS_BOUNDS = {
   null: [TAG_NULL, TAG_FALSE],
@@ -7555,7 +7635,7 @@ const elementKeys = (value, isUnique) => {
     if (item !== undefined && !isScalar(item)) continue;
     keys.add(encodeElement(item));
     if (keys.size > MAX_KEYS_PER_RECORD) {
-      throw new RangeError('Too many index keys for one record');
+      throw codedError('ELIMIT', 'Too many index keys for one record');
     }
   }
   if (keys.size === 0 && Array.isArray(value)) keys.add(TAG_MISSING);
@@ -7572,7 +7652,7 @@ const expandKeys = (definition, data, isUnique) => {
     const value = readField(data, definition.fields[i]);
     const parts = elementKeys(value, isUnique);
     if (keys.length * parts.length > MAX_KEYS_PER_RECORD) {
-      throw new RangeError('Too many index keys for one record');
+      throw codedError('ELIMIT', 'Too many index keys for one record');
     }
     const next = [];
     for (let j = 0; j < keys.length; j++) {
@@ -7592,7 +7672,7 @@ const referenceKeys = (definition, data) => {
   for (let i = 0; i < items.length; i++) {
     if (typeof items[i] === 'string') ids.add(items[i]);
     if (ids.size > MAX_KEYS_PER_RECORD) {
-      throw new RangeError('Too many reference keys for one record');
+      throw codedError('ELIMIT', 'Too many reference keys for one record');
     }
   }
   return [...ids].map((id) => encodeKey([id]));
@@ -7949,9 +8029,10 @@ class MemoryIndex {
     const table = this.tables.get(name) ?? new MemoryTable();
     if (query.bounds) return table.page(query, this.owned);
     const { limit = Infinity, after } = query;
-    const ids = collectIds(matchedSets(table, query), after, limit, this.slots);
+    const { slots } = this;
+    const ids = collectIds(matchedSets(table, query), after, limit, slots);
     const truncated = ids.length > limit;
-    return { ids: truncated ? ids.slice(0, limit) : ids, truncated };
+    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
   }
 
   // One candidate per record even when several of its keys match.
@@ -8000,7 +8081,8 @@ class MemoryIndex {
 }
 
 // Definitions and record keys over a backend: a memory index, or a persisted
-// IndexedDB index that falls back to memory. Records come from `source`.
+// IndexedDB or file index that falls back to memory. Records come from
+// `source`, and the commits a file index missed come from its journal
 class IndexSet {
   constructor(definitions, backend, source) {
     this.backend = backend;
@@ -8043,17 +8125,62 @@ class IndexSet {
     this.backend.generation = -1;
   }
 
-  // A persisted index matching the storage sequence follows commits from
-  // open; any other one is rebuilt on first use
+  // A persisted index matching the storage sequence, or catching up with
+  // it, follows commits from open; any other one is rebuilt on first use.
+  // A store without commits is built at once, from records that are
+  // normally absent, and then follows every write: no first query has to
+  // read what was written before it. One ahead of the files, which lost a
+  // commit it kept, forgets its generation: commits before that use would
+  // otherwise reach it again. The backend learns the generation it opens
+  // against: a file index behind it removes what a crash left
   async adopt() {
-    try {
-      await this.backend.open();
-    } catch {
-      return;
+    const adopt = async () => {
+      const target = this.source.generation();
+      await this.backend.open(target);
+      if (await this.#catchUp()) return true;
+      if (target !== 0) return false;
+      await this.backend.build(this.records(), target);
+      return true;
+    };
+    const isCurrent = await adopt().catch(() => false);
+    if (isCurrent) this.ready ??= Promise.resolve();
+    else this.backend.generation = -1;
+  }
+
+  // The current value of each record changed after the saved generation,
+  // in the order of their last change: a crash after any of them leaves a
+  // generation the journal can catch up from again. True when current
+  async #catchUp() {
+    const { backend, source } = this;
+    const target = source.generation();
+    const { generation } = backend;
+    if (generation === target) return true;
+    const isBehind = generation >= 0 && generation < target;
+    if (!isBehind || !backend.epoch) return false;
+    const entries = await source.since(backend.epoch, generation);
+    if (entries === null) return false;
+    const latest = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!this.byEntity.has(entry.entity)) continue;
+      latest.delete(entry.id);
+      latest.set(entry.id, entry);
     }
-    if (this.backend.generation === this.source.generation()) {
-      this.ready ??= Promise.resolve();
+    const changes = [...latest.values()];
+    for (let i = 0; i < changes.length; i += CATCH_UP_BATCH) {
+      const batch = changes.slice(i, i + CATCH_UP_BATCH);
+      const items = await source.getMany(batch.map((entry) => entry.id));
+      for (let j = 0; j < batch.length; j++) {
+        const entry = batch[j];
+        const item = items[j];
+        const data = item ? item.data : null;
+        const scope = item ? item.meta.scope : entry.scope;
+        const keys = this.keysOf(entry.entity, data);
+        await backend.apply(entry.id, keys, entry.seq, scope);
+      }
     }
+    backend.generation = target;
+    return true;
   }
 
   // All callers hold the owner's record lock. Concurrent readers share an
@@ -8069,10 +8196,9 @@ class IndexSet {
   async open() {
     const target = this.source.generation();
     try {
-      await this.backend.open();
-      if (this.backend.generation !== target) {
-        await this.backend.build(this.records(), target);
-      }
+      await this.backend.open(target);
+      const isCurrent = await this.#catchUp().catch(() => false);
+      if (!isCurrent) await this.backend.build(this.records(), target);
     } catch (error) {
       if (this.backend instanceof MemoryIndex) throw error;
       this.backend.close();
@@ -8081,10 +8207,25 @@ class IndexSet {
     }
   }
 
-  async lookup(name, query) {
+  // A damaged persisted index is never trusted: it is rebuilt and read
+  // again once
+  async #read(read) {
     await this.ensure();
-    if (query.bounds && this.backend.unordered.has(name)) return null;
-    return this.backend.lookup(name, query);
+    try {
+      return await read();
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      this.invalidate();
+      await this.ensure();
+      return read();
+    }
+  }
+
+  lookup(name, query) {
+    return this.#read(() => {
+      if (query.bounds && this.backend.unordered.has(name)) return null;
+      return this.backend.lookup(name, query);
+    });
   }
 
   async apply({ id, entity, after, generation, scope }) {
@@ -8102,20 +8243,27 @@ class IndexSet {
   }
 
   // Other records holding a unique key of data, as [index, id] pairs. The
-  // index is current, so the caller only has to compare scopes.
+  // index is current, so the caller only has to compare scopes. A record
+  // with more keys than an index takes is refused here, before its commit:
+  // after it, the failure would disable the index for every collection
   async conflicts(entity, data, id) {
-    const unique = this.definitionsOf(entity).filter((item) => item.unique);
-    const found = [];
-    if (unique.length === 0) return found;
-    await this.ensure();
-    for (const definition of unique) {
-      const { name } = definition;
-      for (const key of uniqueEntries(definition, data)) {
-        const ids = await this.backend.conflicts(name, key, id);
-        for (const other of ids) found.push([name, other]);
-      }
+    const definitions = this.definitionsOf(entity);
+    for (const definition of definitions) {
+      if (definition.kind !== 'text') indexEntries(definition, data);
     }
-    return found;
+    const unique = definitions.filter((item) => item.unique);
+    if (unique.length === 0) return [];
+    return this.#read(async () => {
+      const found = [];
+      for (const definition of unique) {
+        const { name } = definition;
+        for (const key of uniqueEntries(definition, data)) {
+          const ids = await this.backend.conflicts(name, key, id);
+          for (const other of ids) found.push([name, other]);
+        }
+      }
+      return found;
+    });
   }
 
   usage() {
@@ -8259,14 +8407,15 @@ const idbWalk = (request, visit) =>
     };
   });
 
+// Id to slot, read from the row key, so no reader hashes an id again
 const distinctIdbIds = async (request, limit, after) => {
-  const ids = new Set();
+  const slots = new Map();
   await idbWalk(request, (cursor) => {
     const [, , slot, id] = cursor.key;
-    if (after === undefined || slot > after) ids.add(id);
-    return ids.size <= limit;
+    if (after === undefined || slot > after) slots.set(id, slot);
+    return slots.size <= limit;
   });
-  return [...ids];
+  return slots;
 };
 
 const rowsOf = (id, keys, scope, ordered) => {
@@ -8305,33 +8454,36 @@ const idbTextLookup = async (store, name, query, limit) => {
     idbExact(name, encodeKey([token]), query.after),
   );
   if (query.mode === 'or') {
-    const found = new Set();
+    const found = new Map();
     for (let i = 0; i < ranges.length && found.size <= limit; i++) {
-      const ids = await distinctIdbIds(store.openKeyCursor(ranges[i]), limit);
-      for (const id of ids) found.add(id);
+      const cursor = store.openKeyCursor(ranges[i]);
+      const slots = await distinctIdbIds(cursor, limit);
+      for (const id of slots.keys()) found.set(id, slots.get(id));
     }
-    return { ids: [...found], truncated: found.size > limit };
+    const ids = [...found.keys()];
+    return { ids, truncated: found.size > limit, slots: found };
   }
-  if (ranges.length === 0) return { ids: [], truncated: false };
+  if (ranges.length === 0) return { ids: [], truncated: false, slots: null };
   const counts = await Promise.all(
     ranges.map((range) => idbRequest(store.count(range))),
   );
   const smallest = counts.indexOf(Math.min(...counts));
-  const sample = await distinctIdbIds(
+  const slots = await distinctIdbIds(
     store.openKeyCursor(ranges[smallest]),
     limit,
   );
+  const sample = [...slots.keys()];
   const ids = [];
   for (let i = 0; i < sample.length && i < limit; i++) {
     const id = sample[i];
-    const slot = recordSlot(id);
+    const slot = slots.get(id);
     const checks = query.tokens.map((token) =>
       idbRequest(store.getKey([name, encodeKey([token]), slot, id])),
     );
     const present = await Promise.all(checks);
     if (present.every(Boolean)) ids.push(id);
   }
-  return { ids, truncated: sample.length > limit };
+  return { ids, truncated: sample.length > limit, slots };
 };
 
 const idbRangeFor = (name, query) => {
@@ -8500,20 +8652,21 @@ class IdbIndex {
     const result = await this.read(async (store) => {
       if (query.tokens) return idbTextLookup(store, name, query, limit);
       const range = idbRangeFor(name, query);
-      const ids = range
-        ? await distinctIdbIds(store.openKeyCursor(range), limit, query.after)
-        : [];
-      return { ids, truncated: ids.length > limit };
+      if (!range) return { ids: [], truncated: false, slots: null };
+      const cursor = store.openKeyCursor(range);
+      const slots = await distinctIdbIds(cursor, limit, query.after);
+      const ids = [...slots.keys()];
+      return { ids, truncated: ids.length > limit, slots };
     });
-    const { ids, truncated } = result;
-    return { ids: truncated ? ids.slice(0, limit) : ids, truncated };
+    const { ids, truncated, slots } = result;
+    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
   }
 
   async conflicts(name, key, id) {
     const read = (store) =>
       distinctIdbIds(store.openKeyCursor(idbExact(name, key)), Infinity);
-    const ids = await this.read(read);
-    return ids.filter((item) => item !== id);
+    const slots = await this.read(read);
+    return [...slots.keys()].filter((item) => item !== id);
   }
 
   // IndexedDB exposes no physical size: only rows and an estimated logical
@@ -8534,6 +8687,1187 @@ class IdbIndex {
   }
 }
 
+// index-disk.js
+
+const DISK_INDEX_FOLDER = 'indexes';
+const DISK_INDEX_STATE = 'state.json';
+// Sorted runs of an unfinished build; the shards of pages are hexadecimal
+const DISK_INDEX_RUNS = 'indexes/runs';
+// A new domain when the page layout changes: an older index is rebuilt
+const DISK_INDEX_DOMAIN = 'gs:index:disk:1';
+// Memory holds at most the changed and the cached pages, whatever the
+// number of records: about 64 rows a page
+const PAGE_ENTRIES = 64;
+const PAGE_FOLDERS = 256;
+// Page folders listed at once when an open looks for pages no state names
+const PAGE_LISTS = 32;
+const CACHED_PAGES = 256;
+// Changed pages stay in memory until one of these limits is reached, the
+// storage closes or a build saves its progress. A checkpoint writes every
+// changed page once, so with keys spread over the tree it writes about one
+// page per changed row, unless it waits: up to 1,024 pages (about 7 MB),
+// 2,048 commits (catching up at open applies them again, about 0.2 ms
+// each), half of the journal (a gap it no longer holds means a rebuild)
+// or a minute
+const DIRTY_PAGES = 1024;
+const CHECKPOINT_GAP = 2048;
+const CHECKPOINT_MS = 60000;
+// A build sorts every row before it writes a page, each once: up to
+// BUILD_ROWS rows in memory, more in sorted runs of files, merged
+// BUILD_FAN_IN at a time and read RUN_CHUNK rows at once
+const BUILD_ROWS = 32768;
+const RUN_CHUNK = 2048;
+const BUILD_FAN_IN = 16;
+// Built pages are 7/8 full, so the first inserts into one do not split it
+const BUILD_FILL = 56;
+// A crash can leave pages of an unfinished checkpoint at ids from the saved
+// `next` on. A session starts above them, so one id never names two
+// contents, even when a power cut keeps some of them and loses others
+const PAGE_ID_RESERVE = 2 ** 24;
+const SCAN_BATCH = 200;
+// Above every string in a tuple: bounds all extensions of a prefix. Only
+// searches use it; it is never stored
+const TUPLE_TOP = Symbol('top');
+const STATE_FIELDS = [
+  'hash',
+  'generation',
+  'epoch',
+  'root',
+  'next',
+  'pages',
+  'obsolete',
+  'unordered',
+];
+const PAGE_FIELDS = ['id', 'leaf', 'keys', 'values', 'children', 'counts'];
+
+const compareParts = (a, b) => {
+  if (a === b) return 0;
+  if (a === TUPLE_TOP) return 1;
+  if (b === TUPLE_TOP) return -1;
+  return a < b ? -1 : 1;
+};
+
+// Element by element; a tuple sorts before its extensions
+const compareTuples = (a, b) => {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i++) {
+    const order = compareParts(a[i], b[i]);
+    if (order !== 0) return order;
+  }
+  return a.length - b.length;
+};
+
+const firstAtOrAfter = (keys, key) =>
+  partitionPoint(keys, (item) => compareTuples(item, key) < 0);
+
+// An inner page keeps one separator between each two children
+const childIndex = (page, key) =>
+  partitionPoint(page.keys, (item) => compareTuples(item, key) <= 0);
+
+const pageWidth = (page) =>
+  page.leaf ? page.keys.length : page.children.length;
+
+const countOf = (page) => {
+  if (page.leaf) return page.keys.length;
+  let count = 0;
+  for (let i = 0; i < page.counts.length; i++) count += page.counts[i];
+  return count;
+};
+
+const pageFolder = (id) => {
+  const shard = (id % PAGE_FOLDERS).toString(16).padStart(2, '0');
+  return `${DISK_INDEX_FOLDER}/${shard}`;
+};
+
+const pageName = (id) => `${id}.json`;
+
+const isPageId = (value) => isNatural(value) && value > 0;
+
+const isTuple = (value) =>
+  Array.isArray(value) && value.every((part) => typeof part === 'string');
+
+const isLeafValue = (value) => value === null || typeof value === 'string';
+
+const isPage = (page, id) => {
+  if (!hasExactKeys(page, PAGE_FIELDS) || page.id !== id) return false;
+  const { keys, values, children, counts } = page;
+  const isLists = [keys, values, children, counts].every(Array.isArray);
+  if (!isLists || !keys.every(isTuple)) return false;
+  if (page.leaf === true) {
+    const isEntries = keys.length > 0 && values.length === keys.length;
+    return isEntries && values.every(isLeafValue) && children.length === 0;
+  }
+  if (page.leaf !== false || values.length > 0) return false;
+  const width = children.length;
+  const isShape = width > 0 && counts.length === width;
+  if (!isShape || keys.length !== width - 1) return false;
+  return children.every(isPageId) && counts.every(isPageId);
+};
+
+const isDiskState = (state) =>
+  hasExactKeys(state, STATE_FIELDS) &&
+  typeof state.hash === 'string' &&
+  Number.isSafeInteger(state.generation) &&
+  state.generation >= -1 &&
+  typeof state.epoch === 'string' &&
+  isNatural(state.root) &&
+  isPageId(state.next) &&
+  state.next > state.root &&
+  isNatural(state.pages) &&
+  Array.isArray(state.obsolete) &&
+  state.obsolete.every(isPageId) &&
+  Array.isArray(state.unordered) &&
+  state.unordered.every((name) => typeof name === 'string');
+
+const damagedIndex = (what) =>
+  codedError('ECORRUPT', `Index ${what} is damaged`);
+
+const removeChild = (parent, index) => {
+  parent.children.splice(index, 1);
+  parent.counts.splice(index, 1);
+  parent.keys.splice(index > 0 ? index - 1 : 0, 1);
+};
+
+const insertChild = (parent, index, split) => {
+  parent.children.splice(index, 0, split.page.id);
+  parent.counts.splice(index, 0, countOf(split.page));
+  parent.keys.splice(index - 1, 0, split.key);
+};
+
+// Tuples of one index row of a record, with the value each one keeps:
+//   k: index, key, slot, id - lookups by key and slot
+//   r: slot, id, index, key - the rows of a record, in slot order
+//   o: index, key, id and s: index, scope, key, id - ordered pages
+const indexRows = (row, isOrdered) => {
+  const { name, key, slot, id, scope } = row;
+  const rows = [
+    { tuple: ['k', name, key, slot, id], value: null },
+    { tuple: ['r', slot, id, name, key], value: scope },
+  ];
+  if (!isOrdered) return rows;
+  rows.push({ tuple: ['o', name, key, id], value: null });
+  rows.push({ tuple: ['s', name, scope, key, id], value: null });
+  return rows;
+};
+
+const rowKey = (name, key) => `${name}\u0000${key}`;
+
+const sortRows = (rows) => rows.sort((a, b) => compareTuples(a.tuple, b.tuple));
+
+const runName = (run, chunk) => `${run}-${chunk}.json`;
+
+const isRunChunk = (chunk) =>
+  chunk !== null &&
+  typeof chunk === 'object' &&
+  Array.isArray(chunk.keys) &&
+  Array.isArray(chunk.values) &&
+  chunk.keys.length === chunk.values.length &&
+  chunk.keys.length > 0;
+
+const removeRuns = async (files) => {
+  const names = await files.list(DISK_INDEX_RUNS);
+  const options = { durable: false };
+  for (let i = 0; i < names.length; i++) {
+    await files.remove(DISK_INDEX_RUNS, names[i], options);
+  }
+};
+
+// The next row of a run, read a chunk at a time
+class RunCursor {
+  #files = null;
+  #run = null;
+  #chunk = 0;
+  #keys = [];
+  #values = [];
+  #at = 0;
+
+  constructor(files, run) {
+    this.#files = files;
+    this.#run = run;
+  }
+
+  get tuple() {
+    return this.#keys[this.#at];
+  }
+
+  get value() {
+    return this.#values[this.#at];
+  }
+
+  // False after the last row
+  async next() {
+    this.#at++;
+    if (this.#at < this.#keys.length) return true;
+    if (this.#chunk === this.#run.chunks) return false;
+    const name = runName(this.#run.id, this.#chunk++);
+    const chunk = await readJsonState(this.#files, DISK_INDEX_RUNS, name);
+    if (!isRunChunk(chunk)) throw damagedIndex(`run ${name}`);
+    this.#keys = chunk.keys;
+    this.#values = chunk.values;
+    this.#at = 0;
+    return true;
+  }
+}
+
+// Rows in key order: sorted in memory up to `rows` of them, otherwise in
+// sorted runs of chunk files merged `fanIn` at a time. Every row comes out
+// once; equal rows come out side by side
+class RowSorter {
+  #files = null;
+  #protect = null;
+  #limits = null;
+  #rows = [];
+  #runs = [];
+  #next = 0;
+
+  constructor(files, protect, limits) {
+    this.#files = files;
+    this.#protect = protect;
+    this.#limits = limits;
+  }
+
+  async add(tuple, value) {
+    this.#rows.push({ tuple, value });
+    if (this.#rows.length >= this.#limits.rows) await this.#spill();
+  }
+
+  async #spill() {
+    const rows = sortRows(this.#rows);
+    this.#rows = [];
+    const writer = this.#writer();
+    for (let i = 0; i < rows.length; i++) {
+      await writer.add(rows[i].tuple, rows[i].value);
+    }
+    this.#runs.push(await writer.end());
+  }
+
+  #writer() {
+    const files = this.#files;
+    const protect = this.#protect;
+    const size = this.#limits.chunk;
+    const run = { id: this.#next++, chunks: 0 };
+    let keys = [];
+    let values = [];
+    const flush = async () => {
+      if (keys.length === 0) return;
+      const chunk = { keys, values };
+      const name = runName(run.id, run.chunks++);
+      const options = { durable: false };
+      const folder = DISK_INDEX_RUNS;
+      await protect(() => writeJsonState(files, folder, name, chunk, options));
+      keys = [];
+      values = [];
+    };
+    const add = async (tuple, value) => {
+      keys.push(tuple);
+      values.push(value);
+      if (keys.length >= size) await flush();
+    };
+    const end = async () => {
+      await flush();
+      return run;
+    };
+    return { add, end };
+  }
+
+  async #merge(runs, emit) {
+    const cursors = [];
+    for (let i = 0; i < runs.length; i++) {
+      const cursor = new RunCursor(this.#files, runs[i]);
+      if (await cursor.next()) cursors.push(cursor);
+    }
+    while (cursors.length > 0) {
+      let least = 0;
+      for (let i = 1; i < cursors.length; i++) {
+        const order = compareTuples(cursors[i].tuple, cursors[least].tuple);
+        if (order < 0) least = i;
+      }
+      const cursor = cursors[least];
+      await emit(cursor.tuple, cursor.value);
+      const isLeft = await cursor.next();
+      if (!isLeft) cursors.splice(least, 1);
+    }
+  }
+
+  async #remove(runs) {
+    const files = this.#files;
+    const options = { durable: false };
+    for (let i = 0; i < runs.length; i++) {
+      const { id, chunks } = runs[i];
+      for (let chunk = 0; chunk < chunks; chunk++) {
+        const name = runName(id, chunk);
+        await this.#protect(() => files.remove(DISK_INDEX_RUNS, name, options));
+      }
+    }
+  }
+
+  // Every row to `emit(tuple, value)` in key order
+  async drain(emit) {
+    if (this.#runs.length === 0) {
+      const rows = sortRows(this.#rows);
+      this.#rows = [];
+      for (let i = 0; i < rows.length; i++) {
+        await emit(rows[i].tuple, rows[i].value);
+      }
+      return;
+    }
+    if (this.#rows.length > 0) await this.#spill();
+    const { fanIn } = this.#limits;
+    while (this.#runs.length > fanIn) {
+      const runs = this.#runs.splice(0, fanIn);
+      const writer = this.#writer();
+      await this.#merge(runs, writer.add);
+      this.#runs.push(await writer.end());
+      await this.#remove(runs);
+    }
+    const runs = this.#runs;
+    this.#runs = [];
+    await this.#merge(runs, emit);
+    await this.#remove(runs);
+  }
+}
+
+// A counted B+ tree of JSON pages, one file each. A saved page never
+// changes: a change copies it to a new id up to the root, and the old one
+// is removed once a checkpoint saves the state that no longer names it.
+// `pages` counts the pages the tree names
+class PageTree {
+  #files = null;
+  #cache = new Map();
+  #dirty = new Map();
+  obsolete = [];
+  root = 0;
+  next = 1;
+  pages = 0;
+
+  constructor(files, root, next, pages = 0) {
+    this.#files = files;
+    this.root = root;
+    this.next = next;
+    this.pages = pages;
+  }
+
+  get dirtyCount() {
+    return this.#dirty.size;
+  }
+
+  async page(id) {
+    const dirty = this.#dirty.get(id);
+    if (dirty) return dirty;
+    const cached = this.#cache.get(id);
+    if (cached) {
+      this.#cache.delete(id);
+      this.#cache.set(id, cached);
+      return cached;
+    }
+    const files = this.#files;
+    const page = await readJsonState(files, pageFolder(id), pageName(id));
+    if (!isPage(page, id)) throw damagedIndex(`page ${id}`);
+    this.#remember(page);
+    return page;
+  }
+
+  #remember(page) {
+    this.#cache.set(page.id, page);
+    if (this.#cache.size <= CACHED_PAGES) return;
+    this.#cache.delete(this.#cache.keys().next().value);
+  }
+
+  create(leaf) {
+    const id = this.next++;
+    const page = { id, leaf, keys: [], values: [], children: [], counts: [] };
+    this.#dirty.set(id, page);
+    this.pages++;
+    return page;
+  }
+
+  #touch(page) {
+    if (this.#dirty.get(page.id) === page) return page;
+    this.#cache.delete(page.id);
+    this.obsolete.push(page.id);
+    this.pages--;
+    const copy = this.create(page.leaf);
+    copy.keys = page.keys.slice();
+    copy.values = page.values.slice();
+    copy.children = page.children.slice();
+    copy.counts = page.counts.slice();
+    return copy;
+  }
+
+  #drop(page) {
+    this.#dirty.delete(page.id);
+    this.pages--;
+  }
+
+  async #descend(key) {
+    const path = [];
+    let page = await this.page(this.root);
+    while (!page.leaf) {
+      const index = childIndex(page, key);
+      path.push({ page, index });
+      page = await this.page(page.children[index]);
+    }
+    return { path, leaf: page };
+  }
+
+  async has(key) {
+    if (this.root === 0) return false;
+    const { leaf } = await this.#descend(key);
+    const at = firstAtOrAfter(leaf.keys, key);
+    const found = leaf.keys[at];
+    return found !== undefined && compareTuples(found, key) === 0;
+  }
+
+  // Inserts or replaces an entry, or removes it when value is undefined;
+  // true when the tree changed
+  async set(key, value) {
+    const isRemove = value === undefined;
+    if (this.root === 0) {
+      if (isRemove) return false;
+      const leaf = this.create(true);
+      leaf.keys.push(key);
+      leaf.values.push(value);
+      this.root = leaf.id;
+      return true;
+    }
+    const { path, leaf } = await this.#descend(key);
+    const at = firstAtOrAfter(leaf.keys, key);
+    const found = leaf.keys[at];
+    const isFound = found !== undefined && compareTuples(found, key) === 0;
+    if (isRemove && !isFound) return false;
+    if (!isRemove && isFound && leaf.values[at] === value) return false;
+    const page = this.#touch(leaf);
+    if (isRemove) {
+      page.keys.splice(at, 1);
+      page.values.splice(at, 1);
+    } else if (isFound) {
+      page.values[at] = value;
+    } else {
+      page.keys.splice(at, 0, key);
+      page.values.splice(at, 0, value);
+    }
+    this.#rise(path, page);
+    return true;
+  }
+
+  // Pages over the limit split and empty ones leave their parents; pages
+  // never merge, so a page may stay small after removals
+  #rise(path, changed) {
+    let child = changed;
+    let split = this.#split(child);
+    for (let level = path.length - 1; level >= 0; level--) {
+      const { page, index } = path[level];
+      const parent = this.#touch(page);
+      if (pageWidth(child) === 0) {
+        this.#drop(child);
+        removeChild(parent, index);
+      } else {
+        parent.children[index] = child.id;
+        parent.counts[index] = countOf(child);
+        if (split) insertChild(parent, index + 1, split);
+      }
+      child = parent;
+      split = this.#split(child);
+    }
+    if (split) {
+      const root = this.create(false);
+      root.children = [child.id, split.page.id];
+      root.counts = [countOf(child), countOf(split.page)];
+      root.keys = [split.key];
+      this.root = root.id;
+    } else if (pageWidth(child) === 0) {
+      this.#drop(child);
+      this.root = 0;
+    } else if (!child.leaf && child.children.length === 1) {
+      this.#drop(child);
+      this.root = child.children[0];
+    } else {
+      this.root = child.id;
+    }
+  }
+
+  #split(page) {
+    const width = pageWidth(page);
+    if (width <= PAGE_ENTRIES) return null;
+    const right = this.create(page.leaf);
+    const middle = Math.floor(width / 2);
+    if (page.leaf) {
+      right.keys = page.keys.splice(middle);
+      right.values = page.values.splice(middle);
+      return { page: right, key: right.keys[0] };
+    }
+    right.children = page.children.splice(middle);
+    right.counts = page.counts.splice(middle);
+    const separators = page.keys.splice(middle - 1);
+    right.keys = separators.slice(1);
+    return { page: right, key: separators[0] };
+  }
+
+  // Entries before `key`
+  async rank(key) {
+    if (this.root === 0) return 0;
+    let rank = 0;
+    let page = await this.page(this.root);
+    while (!page.leaf) {
+      const index = childIndex(page, key);
+      for (let i = 0; i < index; i++) rank += page.counts[i];
+      page = await this.page(page.children[index]);
+    }
+    return rank + firstAtOrAfter(page.keys, key);
+  }
+
+  async count() {
+    if (this.root === 0) return 0;
+    return countOf(await this.page(this.root));
+  }
+
+  // Leaves in key order from the first entry at or after `key`, each with
+  // the position of its first entry to read
+  async *leaves(key) {
+    if (this.root === 0) return;
+    const stack = [];
+    let page = await this.page(this.root);
+    while (!page.leaf) {
+      const index = childIndex(page, key);
+      stack.push({ page, index });
+      page = await this.page(page.children[index]);
+    }
+    yield* this.#follow(stack, page, firstAtOrAfter(page.keys, key));
+  }
+
+  // The same from the entry at a rank
+  async *leavesAt(rank) {
+    if (this.root === 0) return;
+    const stack = [];
+    let page = await this.page(this.root);
+    let rest = rank;
+    while (!page.leaf) {
+      let index = 0;
+      const last = page.counts.length - 1;
+      while (index < last && rest >= page.counts[index]) {
+        rest -= page.counts[index];
+        index++;
+      }
+      stack.push({ page, index });
+      page = await this.page(page.children[index]);
+    }
+    yield* this.#follow(stack, page, rest);
+  }
+
+  async *#follow(stack, leaf, start) {
+    yield { page: leaf, start };
+    for (;;) {
+      let top = stack.at(-1);
+      while (top && top.index + 1 >= top.page.children.length) {
+        stack.pop();
+        top = stack.at(-1);
+      }
+      if (!top) return;
+      top.index++;
+      let page = await this.page(top.page.children[top.index]);
+      while (!page.leaf) {
+        stack.push({ page, index: 0 });
+        page = await this.page(page.children[0]);
+      }
+      yield { page, start: 0 };
+    }
+  }
+
+  // Unflushed: the state written next is flushed and names them. A power
+  // cut may keep that state and lose some of them, and a query that
+  // misses one rebuilds the index
+  async writePages() {
+    const files = this.#files;
+    const options = { durable: false };
+    for (const page of this.#dirty.values()) {
+      const { id } = page;
+      await writeJsonState(files, pageFolder(id), pageName(id), page, options);
+    }
+  }
+
+  // After the state naming them is saved, changed pages are saved pages
+  settle() {
+    for (const page of this.#dirty.values()) this.#remember(page);
+    this.#dirty.clear();
+  }
+
+  async removePages(ids) {
+    const files = this.#files;
+    const options = { durable: false };
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      this.#cache.delete(id);
+      await files.remove(pageFolder(id), pageName(id), options);
+    }
+  }
+
+  // Ids of every page file; the folders are listed side by side
+  async pageIds() {
+    const files = this.#files;
+    const lists = [];
+    for (let shard = 0; shard < PAGE_FOLDERS; shard++) {
+      lists.push(() => files.list(pageFolder(shard)));
+    }
+    const found = await runAll(lists, PAGE_LISTS);
+    const ids = [];
+    for (let shard = 0; shard < found.length; shard++) {
+      const names = found[shard];
+      for (let i = 0; i < names.length; i++) {
+        const id = Number(names[i].slice(0, -5));
+        if (isPageId(id) && names[i] === pageName(id)) ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  // Ids of the pages the tree names; fails on a damaged page
+  async named() {
+    const ids = new Set();
+    if (this.root === 0) return ids;
+    const pending = [this.root];
+    while (pending.length > 0) {
+      const id = pending.pop();
+      ids.add(id);
+      const page = await this.page(id);
+      for (let i = 0; i < page.children.length; i++) {
+        pending.push(page.children[i]);
+      }
+    }
+    return ids;
+  }
+
+  // Every page file; returns the next free id above them
+  async removeAll() {
+    const files = this.#files;
+    const options = { durable: false };
+    let next = this.next;
+    for (let shard = 0; shard < PAGE_FOLDERS; shard++) {
+      const folder = pageFolder(shard);
+      const names = await files.list(folder);
+      for (let i = 0; i < names.length; i++) {
+        const id = Number(names[i].slice(0, -5));
+        if (isPageId(id)) next = Math.max(next, id + 1);
+        await files.remove(folder, names[i], options);
+      }
+    }
+    this.#cache.clear();
+    return next;
+  }
+}
+
+const openPage = () => ({
+  keys: [],
+  values: [],
+  children: [],
+  counts: [],
+  first: null,
+});
+
+// Pages of a tree written bottom up from rows in key order. Each level
+// keeps one open page; a full page is saved and becomes a child of the
+// open page above. The first row of a child separates it from the one
+// before, as a split leaves it. `saved()` runs after each page
+class PageBuilder {
+  #tree = null;
+  #saved = null;
+  #levels = [openPage()];
+  #last = null;
+
+  constructor(tree, saved) {
+    this.#tree = tree;
+    this.#saved = saved;
+  }
+
+  // A row equal to the one before replaces its value
+  async add(tuple, value) {
+    const last = this.#last;
+    if (last !== null && compareTuples(last, tuple) === 0) {
+      const leaf = this.#levels[0];
+      leaf.values[leaf.values.length - 1] = value;
+      return;
+    }
+    if (this.#levels[0].keys.length >= BUILD_FILL) await this.#close(0);
+    const leaf = this.#levels[0];
+    leaf.keys.push(tuple);
+    leaf.values.push(value);
+    this.#last = tuple;
+  }
+
+  #save(level) {
+    const open = this.#levels[level];
+    const page = this.#tree.create(level === 0);
+    page.keys = open.keys;
+    page.values = open.values;
+    page.children = open.children;
+    page.counts = open.counts;
+    this.#levels[level] = openPage();
+    const first = level === 0 ? open.keys[0] : open.first;
+    return { id: page.id, count: countOf(page), first };
+  }
+
+  async #close(level) {
+    const { id, count, first } = this.#save(level);
+    await this.#saved();
+    await this.#adopt(level + 1, id, count, first);
+  }
+
+  async #adopt(level, id, count, first) {
+    if (level === this.#levels.length) this.#levels.push(openPage());
+    if (this.#levels[level].children.length >= BUILD_FILL) {
+      await this.#close(level);
+    }
+    const open = this.#levels[level];
+    if (open.children.length === 0) open.first = first;
+    else open.keys.push(first);
+    open.children.push(id);
+    open.counts.push(count);
+  }
+
+  // The root: the open page of the top level, or its only child; 0 for no
+  // rows
+  async finish() {
+    const levels = this.#levels;
+    if (levels[0].keys.length === 0) return 0;
+    for (let level = 0; ; level++) {
+      const isTop = level === levels.length - 1;
+      const width = levels[level].children.length;
+      if (isTop && level > 0 && width === 1) return levels[level].children[0];
+      if (isTop) return this.#save(level).id;
+      await this.#close(level);
+    }
+  }
+}
+
+// Index rows in a page tree under `indexes/` of the storage files, with the
+// methods of the memory and IndexedDB indexes. Changes stay in memory and
+// are saved by checkpoints: pages unflushed, then the flushed state that
+// names them. The state keeps the journal epoch and generation it reached,
+// so after a crash the index catches up from the journal; a state from
+// another layout, replica or schema, or a damaged or missing page, means a
+// rebuild. A power cut may lose pages the state names, so it may mean a
+// rebuild too: the answers stay right, and pages are not flushed one by one
+class DiskIndex {
+  #files = null;
+  #tree = null;
+  #hash = '';
+  #saved = -1;
+  #savedAt = 0;
+  #journalEpoch = null;
+  #retained = null;
+  #limits = null;
+
+  constructor(definitions, files, options = {}) {
+    this.definitions = definitions;
+    this.ordered = new Set(
+      definitions.filter((item) => item.ordered).map((item) => item.name),
+    );
+    this.unordered = new Set();
+    this.replica = null;
+    this.generation = -1;
+    this.epoch = '';
+    this.protect = options.protect ?? ((task) => task());
+    this.#files = files;
+    this.#journalEpoch = options.epoch ?? (() => '');
+    this.#retained = options.retained ?? (() => Infinity);
+    this.#limits = {
+      rows: options.buildRows ?? BUILD_ROWS,
+      chunk: options.runChunk ?? RUN_CHUNK,
+      fanIn: options.fanIn ?? BUILD_FAN_IN,
+    };
+  }
+
+  // IndexSet serializes opening and gives the journal's generation
+  async open(target) {
+    if (this.#tree) return;
+    const definitions = this.definitions;
+    this.#hash = await digest(DISK_INDEX_DOMAIN, [this.replica, definitions]);
+    const files = this.#files;
+    const folder = DISK_INDEX_FOLDER;
+    const state = await readJsonOrNull(files, folder, DISK_INDEX_STATE);
+    const isValid = isDiskState(state) && state.hash === this.#hash;
+    const next = isPageId(state?.next) ? state.next : 1;
+    const root = isValid ? state.root : 0;
+    const pages = isValid ? state.pages : 0;
+    this.#tree = new PageTree(files, root, next + PAGE_ID_RESERVE, pages);
+    this.generation = isValid ? state.generation : -1;
+    this.epoch = isValid ? state.epoch : '';
+    this.unordered = new Set(isValid ? state.unordered : []);
+    this.#saved = this.generation;
+    this.#savedAt = Date.now();
+    const isBehind = this.generation >= 0 && this.generation < target;
+    if (!isValid || !isBehind) return;
+    const isSwept = await this.protect(() => this.#sweep(state));
+    if (isSwept) return;
+    this.#tree = new PageTree(files, 0, next + PAGE_ID_RESERVE);
+    this.generation = -1;
+    this.#saved = -1;
+    this.epoch = '';
+  }
+
+  // Removes the pages the state does not name, only when the index opens
+  // behind the journal, so the last end was not clean (a close saves the
+  // generation it reached): those the state made obsolete, those of a
+  // checkpoint whose state was lost (at or above its `next`) and, when
+  // more pages remain than the state counts, those whose removal a power
+  // cut undid, found by reading the tree. One listing of the page folders
+  // when nothing else is left over, and only listed files are removed (the
+  // checkpoint has usually removed its obsolete pages); false when the
+  // tree cannot be read. A cut right after a checkpoint that reached the
+  // journal may leave such pages until the next open behind it or a build:
+  // no state names them, so they are never read, and a session takes ids
+  // above them
+  async #sweep(state) {
+    const tree = this.#tree;
+    const obsolete = new Set(state.obsolete);
+    const ids = await tree.pageIds();
+    const stray = [];
+    const kept = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const isStray = id >= state.next || obsolete.has(id);
+      if (isStray) stray.push(id);
+      else kept.push(id);
+    }
+    await tree.removePages(stray);
+    if (kept.length === state.pages) return true;
+    try {
+      const named = await tree.named();
+      await tree.removePages(kept.filter((id) => !named.has(id)));
+      return true;
+    } catch (error) {
+      if (error?.code === 'ECORRUPT') return false;
+      throw error;
+    }
+  }
+
+  #state(generation, obsolete) {
+    const tree = this.#tree;
+    return {
+      hash: this.#hash,
+      generation,
+      epoch: this.#journalEpoch(),
+      root: tree.root,
+      next: tree.next,
+      pages: tree.pages,
+      obsolete,
+      unordered: [...this.unordered],
+    };
+  }
+
+  // A failed checkpoint fails the apply or build that started it, and the
+  // index set rebuilds: pages it wrote are never written again under the
+  // same ids with other contents
+  async #checkpoint(generation) {
+    const tree = this.#tree;
+    const files = this.#files;
+    await this.protect(async () => {
+      await tree.writePages();
+      const obsolete = tree.obsolete;
+      tree.obsolete = [];
+      const state = this.#state(generation, obsolete);
+      await writeJsonState(files, DISK_INDEX_FOLDER, DISK_INDEX_STATE, state);
+      tree.settle();
+      this.#saved = generation;
+      this.epoch = state.epoch;
+      this.#savedAt = Date.now();
+      await tree.removePages(obsolete);
+    });
+  }
+
+  #isDue() {
+    if (this.#tree.dirtyCount >= DIRTY_PAGES) return true;
+    const gap = this.generation - this.#saved;
+    if (gap === 0) return false;
+    if (gap >= CHECKPOINT_GAP || 2 * gap >= this.#retained()) return true;
+    return Date.now() - this.#savedAt >= CHECKPOINT_MS;
+  }
+
+  async #insert(row) {
+    const isOrdered = this.ordered.has(row.name);
+    const rows = indexRows(row, isOrdered);
+    for (let i = 0; i < rows.length; i++) {
+      await this.#tree.set(rows[i].tuple, rows[i].value);
+    }
+  }
+
+  async #remove(row) {
+    const isOrdered = this.ordered.has(row.name);
+    const rows = indexRows(row, isOrdered);
+    for (let i = 0; i < rows.length; i++) {
+      await this.#tree.set(rows[i].tuple, undefined);
+    }
+  }
+
+  // Rows of a record as `{ name, key, slot, id, scope }`
+  async #owned(slot, id) {
+    const rows = [];
+    const owner = ['r', slot, id];
+    for await (const { page, start } of this.#tree.leaves(owner)) {
+      for (let i = start; i < page.keys.length; i++) {
+        const tuple = page.keys[i];
+        const isOwned = tuple[0] === 'r' && tuple[1] === slot;
+        if (!isOwned || tuple[2] !== id) return rows;
+        const scope = page.values[i];
+        rows.push({ name: tuple[3], key: tuple[4], slot, id, scope });
+      }
+    }
+    return rows;
+  }
+
+  // Sorts the rows of every record, then writes each page once, bottom up.
+  // Until the state that names the root, the saved state says -1: a crash
+  // means a new build, which removes the pages and runs left
+  async build(records, generation) {
+    this.generation = -1;
+    this.unordered.clear();
+    const files = this.#files;
+    this.#tree = new PageTree(files, 0, this.#tree.next);
+    const tree = this.#tree;
+    const reset = async () => {
+      const state = this.#state(-1, []);
+      await writeJsonState(files, DISK_INDEX_FOLDER, DISK_INDEX_STATE, state);
+      tree.next = await tree.removeAll();
+      await removeRuns(files);
+    };
+    await this.protect(reset);
+    this.#saved = -1;
+    const sorter = new RowSorter(files, this.protect, this.#limits);
+    for await (const record of records) {
+      const id = record[0];
+      const slot = recordSlot(id);
+      const scope = record[2];
+      for (const entry of record[1]) {
+        const name = entry[0];
+        const keys = entry[1];
+        const isOrdered = this.ordered.has(name);
+        for (let i = 0; i < keys.length; i++) {
+          const row = { name, key: keys[i], slot, id, scope };
+          const rows = indexRows(row, isOrdered);
+          for (let j = 0; j < rows.length; j++) {
+            await sorter.add(rows[j].tuple, rows[j].value);
+          }
+        }
+      }
+    }
+    const saved = async () => {
+      if (tree.dirtyCount >= DIRTY_PAGES) await this.#checkpoint(-1);
+    };
+    const builder = new PageBuilder(tree, saved);
+    await sorter.drain((tuple, value) => builder.add(tuple, value));
+    tree.root = await builder.finish();
+    await this.protect(() => removeRuns(files));
+    await this.#checkpoint(generation);
+    this.generation = generation;
+  }
+
+  // Touches only the rows that changed; a changed scope moves every row
+  async apply(id, keys, generation, scope) {
+    const slot = recordSlot(id);
+    const wanted = new Map();
+    for (const entry of keys) {
+      const name = entry[0];
+      const list = entry[1];
+      for (let i = 0; i < list.length; i++) {
+        const key = list[i];
+        wanted.set(rowKey(name, key), { name, key, slot, id, scope });
+      }
+    }
+    const owned = await this.#owned(slot, id);
+    for (let i = 0; i < owned.length; i++) {
+      const row = owned[i];
+      const name = rowKey(row.name, row.key);
+      if (row.scope === scope && wanted.delete(name)) continue;
+      await this.#remove(row);
+    }
+    for (const row of wanted.values()) await this.#insert(row);
+    this.generation = generation;
+    if (this.#isDue()) await this.#checkpoint(generation);
+  }
+
+  // Distinct ids of `k` rows from `from` while `isInside` holds, with a
+  // slot after `after`, until more than `limit` are found: id to slot, so
+  // no reader hashes an id again
+  async #collect(from, isInside, after, limit, found = new Map()) {
+    for await (const { page, start } of this.#tree.leaves(from)) {
+      const { keys } = page;
+      for (let i = start; i < keys.length; i++) {
+        const tuple = keys[i];
+        if (!isInside(tuple)) return found;
+        if (after === undefined || tuple[3] > after) {
+          found.set(tuple[4], tuple[3]);
+        }
+        if (found.size > limit) return found;
+      }
+    }
+    return found;
+  }
+
+  #exact(name, key, after, limit, found) {
+    const from = ['k', name, key];
+    if (after !== undefined) from.push(after, TUPLE_TOP);
+    const isInside = (tuple) =>
+      tuple[0] === 'k' && tuple[1] === name && tuple[2] === key;
+    return this.#collect(from, isInside, after, limit, found);
+  }
+
+  // Rows of one key with a slot after `after`
+  async #width(name, key, after) {
+    const tree = this.#tree;
+    const from = ['k', name, key];
+    if (after !== undefined) from.push(after, TUPLE_TOP);
+    const end = await tree.rank(['k', name, key, TUPLE_TOP]);
+    const start = await tree.rank(from);
+    return end - start;
+  }
+
+  async #textLookup(name, query, limit) {
+    const { after } = query;
+    const keys = query.tokens.map((token) => encodeKey([token]));
+    if (query.mode === 'or') {
+      const found = new Map();
+      for (let i = 0; i < keys.length && found.size <= limit; i++) {
+        await this.#exact(name, keys[i], after, limit, found);
+      }
+      const ids = [...found.keys()];
+      return { ids, truncated: found.size > limit, slots: found };
+    }
+    if (keys.length === 0) return { ids: [], truncated: false, slots: null };
+    const widths = [];
+    for (let i = 0; i < keys.length; i++) {
+      widths.push(await this.#width(name, keys[i], after));
+    }
+    const smallest = keys[widths.indexOf(Math.min(...widths))];
+    const slots = await this.#exact(name, smallest, after, limit);
+    const sample = [...slots.keys()];
+    const ids = [];
+    for (let i = 0; i < sample.length && i < limit; i++) {
+      const id = sample[i];
+      const slot = slots.get(id);
+      let isMatch = true;
+      for (let j = 0; j < keys.length && isMatch; j++) {
+        isMatch = await this.#tree.has(['k', name, keys[j], slot, id]);
+      }
+      if (isMatch) ids.push(id);
+    }
+    return { ids, truncated: sample.length > limit, slots };
+  }
+
+  #rangeLookup(name, query, limit) {
+    const { prefix = [], range, startsWith } = query;
+    const bounds = keyBounds(prefix, range, startsWith);
+    const from = ['k', name, bounds.lower];
+    if (bounds.isLowerOpen) from.push(TUPLE_TOP);
+    const isInside = (tuple) =>
+      tuple[0] === 'k' && tuple[1] === name && inBounds(tuple[2], bounds);
+    return this.#collect(from, isInside, query.after, limit);
+  }
+
+  async #orderedPage(name, query) {
+    const { scope, bounds, offset, limit } = query;
+    const prefix = scope === null ? ['o', name] : ['s', name, scope];
+    const lower = prefix.concat([bounds.lower]);
+    const upper = prefix.concat([bounds.upper]);
+    if (bounds.isLowerOpen) lower.push(TUPLE_TOP);
+    if (!bounds.isUpperOpen) upper.push(TUPLE_TOP);
+    const tree = this.#tree;
+    const first = await tree.rank(lower);
+    const last = await tree.rank(upper);
+    const total = Math.max(0, last - first);
+    const count = Math.min(limit, total - offset);
+    const ids = [];
+    if (count <= 0) return { ids, total };
+    for await (const { page, start } of tree.leavesAt(first + offset)) {
+      const { keys } = page;
+      for (let i = start; i < keys.length && ids.length < count; i++) {
+        ids.push(keys[i].at(-1));
+      }
+      if (ids.length >= count) break;
+    }
+    return { ids, total };
+  }
+
+  async lookup(name, query) {
+    if (query.bounds) return this.#orderedPage(name, query);
+    const limit = query.limit ?? Infinity;
+    if (query.tokens) {
+      const result = await this.#textLookup(name, query, limit);
+      const { ids, truncated, slots } = result;
+      return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+    }
+    const slots = query.eq
+      ? await this.#exact(name, encodeKey(query.eq), query.after, limit)
+      : await this.#rangeLookup(name, query, limit);
+    const ids = [...slots.keys()];
+    const truncated = ids.length > limit;
+    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+  }
+
+  // Up to SCAN_BATCH distinct ids in slot order after the `r` tuple `from`
+  async #slotPage(from, name, matches) {
+    const ids = [];
+    let last = '';
+    for await (const { page, start } of this.#tree.leaves(from)) {
+      const { keys } = page;
+      for (let i = start; i < keys.length; i++) {
+        const tuple = keys[i];
+        if (tuple[0] !== 'r') return { ids, last };
+        const isMatch = tuple[3] === name && matches(tuple[4]);
+        if (isMatch && tuple[2] !== ids.at(-1)) {
+          ids.push(tuple[2]);
+          last = tuple[1];
+        }
+        if (ids.length >= SCAN_BATCH) return { ids, last };
+      }
+    }
+    return { ids, last };
+  }
+
+  async *scanIds(name, query, observe = (read) => read()) {
+    const matches = indexKeyFilter(query);
+    let after = query.after;
+    for (;;) {
+      const from = after === undefined ? ['r'] : ['r', after, TUPLE_TOP];
+      const page = await observe(() => this.#slotPage(from, name, matches));
+      yield* page.ids;
+      if (page.ids.length < SCAN_BATCH) return;
+      after = page.last;
+    }
+  }
+
+  // Ids of other records with the key: `#exact` maps ids to slots
+  async conflicts(name, key, id) {
+    const found = await this.#exact(name, key, undefined, Infinity);
+    return [...found.keys()].filter((item) => item !== id);
+  }
+
+  // Rows of every kind; the files themselves are measured with the storage
+  async usage() {
+    const entries = this.#tree ? await this.#tree.count() : 0;
+    return {
+      medium: 'files',
+      entries,
+      logical: null,
+      observable: null,
+      allocated: null,
+    };
+  }
+
+  // Saves what the last checkpoint left out. Never fails: an unsaved index
+  // catches up from the journal or rebuilds at the next open
+  async close() {
+    const tree = this.#tree;
+    if (tree === null) return;
+    const isUnsaved = this.generation >= 0 && this.generation !== this.#saved;
+    try {
+      if (isUnsaved) await this.#checkpoint(this.generation);
+    } catch {
+      // derived data: the next open repairs it
+    }
+    this.#tree = null;
+    this.generation = -1;
+  }
+}
+
 // usage.js
 
 // Storage consumption by area over the common filesystem interface
@@ -8541,6 +9875,9 @@ class IdbIndex {
 const TOP_AREAS = new Map([
   ['records', 'records'],
   ['revisions', 'revisions'],
+  ['entries', 'entries'],
+  ['periods', 'checkpoints'],
+  ['indexes', 'indexes'],
   ['staging', 'temporary'],
   ['journal', 'journals'],
   ['keys', 'keys'],
@@ -8573,6 +9910,7 @@ const emptyArea = (medium = 'files') => ({
 const usageAreas = () => ({
   records: emptyArea(),
   revisions: emptyArea(),
+  entries: emptyArea(),
   binaries: emptyArea(),
   drafts: emptyArea(),
   audit: emptyArea(),
@@ -9071,9 +10409,11 @@ const orderedLookup = (indexSet, query) => {
   return { name: definition.name, lookup: { scope, bounds, offset, limit } };
 };
 
-// One hash per candidate, at most QUERY_MAX_CANDIDATES
-const idsBySlot = (ids) => {
-  const pairs = ids.map((id) => ({ id, slot: recordSlot(id) }));
+// Slots the index read with its ids; a hash per candidate otherwise, at
+// most QUERY_MAX_CANDIDATES
+const idsBySlot = (ids, slots) => {
+  const slotOf = (id) => slots?.get(id) ?? recordSlot(id);
+  const pairs = ids.map((id) => ({ id, slot: slotOf(id) }));
   return pairs.sort(compareSlots).map(({ id }) => id);
 };
 
@@ -9194,7 +10534,7 @@ class QueryRun {
       this.truncated = found.truncated;
       return found.ids;
     }
-    if (!found.truncated) return idsBySlot(found.ids);
+    if (!found.truncated) return idsBySlot(found.ids, found.slots);
     // Key order can omit earlier slots. Stream distinct matching ids in slot
     // order and let the bounded result window select the requested page.
     const { backend } = indexSet;
@@ -9742,6 +11082,14 @@ const KEYS_SEAL_DOMAIN = 'gs:key:2';
 const KEYS_ENDORSEMENT_DOMAIN = 'gs:key-endorsement:1';
 const UNUSABLE_PUBLIC = ['ENOTFOUND', 'EINVALID', 'EUNTRUSTED'];
 const UNENDORSED = Object.freeze({ endorsement: null, proof: null });
+const PUBLIC_HISTORY_FIELDS = ['id', 'purpose', 'algorithm', 'versions'];
+const PUBLIC_VERSION_FIELDS = [
+  'version',
+  'created',
+  'publicKey',
+  'endorsement',
+  'proof',
+];
 const PROTECTION_FILE = 'protection.state';
 const PROTECTION_FORMAT = 1;
 const PROTECTION_LOCK = 'keys:protection';
@@ -9977,6 +11325,13 @@ const entryOf = (record) => {
   return { version, created, ...material, sealed, endorsement, proof };
 };
 
+// Public, so nothing sealed or private: a link is checked with the two
+// public keys it names
+const publicVersion = (entry) => {
+  const { version, created, publicKey, endorsement, proof } = entry;
+  return { version, created, publicKey, endorsement, proof };
+};
+
 const recordOf = (id, purpose, epoch, entry, history) => {
   const algorithm = KEY_PROFILES[purpose];
   const fields = { id, purpose, algorithm, epoch, ...entryOf(entry) };
@@ -10006,11 +11361,31 @@ const cacheKeyOf = (record, entry) => {
 };
 
 // What a version's endorsement and proof sign: the keys of both versions
+// and when each was created, so the end of the older one is fixed too
+const linkSide = (entry) => {
+  const { version, created, publicKey } = entry;
+  return { version, created, publicKey };
+};
+
 const endorsedLink = (record, from, to) => {
   const { id, purpose, algorithm } = record;
-  const source = { version: from.version, publicKey: from.publicKey };
-  const target = { version: to.version, publicKey: to.publicKey };
+  const source = linkSide(from);
+  const target = linkSide(to);
   return { id, purpose, algorithm, from: source, to: target };
+};
+
+// A time a version is created at: an exact ISO string, never before the
+// version it follows
+const isCreatedTime = (value) => {
+  if (typeof value !== 'string') return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+};
+
+const createdAfter = (time, previous) => {
+  const before = previous === null ? 0 : Date.parse(previous.created);
+  const created = Math.max(time, Number.isFinite(before) ? before : 0);
+  return new Date(created).toISOString();
 };
 
 // The version before endorses the new one with its private key, already
@@ -10095,8 +11470,7 @@ const shadowOf = async (record, fromKey, target, toKey) => {
 
 // A new entry, sealed for the protection it is created under
 const createEntry = async (id, purpose, version, keys, target) => {
-  const created = new Date().toISOString();
-  const { epoch, sealed, key } = target;
+  const { epoch, sealed, key, created } = target;
   const record = { id, purpose, epoch };
   if (sealed && key === null) throw lockedError();
   if (purpose === 'data') {
@@ -10202,6 +11576,7 @@ class KeyStore {
   #trusted = new Map();
   #readKeys = new WeakMap();
   #access = null;
+  #now = Date.now;
 
   static {
     keyAccess = (store) => {
@@ -10217,9 +11592,12 @@ class KeyStore {
     if (validateUnlock !== null && typeof validateUnlock !== 'function') {
       throw new TypeError('validateUnlock must be a function');
     }
+    const now = options.now ?? Date.now;
+    if (typeof now !== 'function') throw new TypeError('Invalid clock');
     this.#files = files;
     this.#initialKey = unlockKey;
     this.#validateUnlock = validateUnlock;
+    this.#now = now;
     this.#session.controller.abort(lockedError());
     this.#unlocked.promise.catch(() => {});
     this.#access = Object.freeze({
@@ -10358,6 +11736,20 @@ class KeyStore {
     const publicKey = await this.#publicKeyOf(record, entry);
     const { purpose } = record;
     return Object.freeze({ id, purpose, version: entry.version, publicKey });
+  }
+
+  // Every version of a `sign` key with only what a client needs to follow
+  // its rotations, oldest first; null for no such key
+  async publicHistory(id) {
+    await this.#ready();
+    const record = await this.#read(id);
+    if (record === null) return null;
+    if (record.purpose !== 'sign') {
+      throw codedError('EINVALID', `Key ${id} is not a signing key`);
+    }
+    const versions = record.history.concat([record]).map(publicVersion);
+    const { purpose, algorithm } = record;
+    return { id, purpose, algorithm, versions };
   }
 
   loadOrCreate(id, purpose, options = {}) {
@@ -10986,10 +12378,12 @@ class KeyStore {
     // The protection and its key are taken together, once
     const { epoch, sealed } = this.#protection;
     const key = this.#unlockKey;
-    const target = { epoch, sealed, key };
-    const created = await createEntry(id, purpose, version, keys, target);
-    const signatures = await endorse(previous, created, endorser, keys);
-    const entry = { ...created, ...signatures };
+    // The clock of the storage dates the version, never before the last
+    const created = createdAfter(this.#now(), previous);
+    const target = { epoch, sealed, key, created };
+    const made = await createEntry(id, purpose, version, keys, target);
+    const signatures = await endorse(previous, made, endorser, keys);
+    const entry = { ...made, ...signatures };
     const record = recordOf(id, purpose, epoch, entry, history);
     const loaded = await this.#importEntry(record, entry, key);
     this.#checkSession(session);
@@ -11266,10 +12660,2367 @@ const keySigner = (signer, store = null) => {
   return normalized;
 };
 
+const isPublicVersion = (value) =>
+  hasExactKeys(value, PUBLIC_VERSION_FIELDS) &&
+  isKeyVersion(value.version) &&
+  isCreatedTime(value.created) &&
+  isMaterial(value.publicKey) &&
+  isEndorsement(value.endorsement) &&
+  isEndorsement(value.proof);
+
+// Versions in order, none created before the one it follows
+const isPublicHistory = (history) => {
+  if (!hasExactKeys(history, PUBLIC_HISTORY_FIELDS)) return false;
+  const { id, purpose, algorithm, versions } = history;
+  if (!isSegment(id) || purpose !== 'sign') return false;
+  if (algorithm !== KEY_PROFILES.sign || !Array.isArray(versions)) return false;
+  let previous = 0;
+  let time = 0;
+  for (let i = 0; i < versions.length; i++) {
+    const item = versions[i];
+    if (!isPublicVersion(item) || item.version <= previous) return false;
+    const created = Date.parse(item.created);
+    if (created < time) return false;
+    previous = item.version;
+    time = created;
+  }
+  return versions.length > 0;
+};
+
+const isTrustedVersion = (value) =>
+  isPlainObject(value) &&
+  isKeyVersion(value.version) &&
+  isMaterial(value.publicKey);
+
+// One import per public key of a history; a key that does not import
+// signs nothing
+const publicKeyCache = () => {
+  const imported = new Map();
+  return (text) => {
+    let key = imported.get(text);
+    if (key === undefined) {
+      const spki = cryptoFromBase64Url(text);
+      key = importKey(spki, 'sign', 'public').catch(() => null);
+      imported.set(text, key);
+    }
+    return key;
+  };
+};
+
+const isLinkSigned = async (key, link, signature) => {
+  if (key === null || signature === null) return false;
+  const domain = KEYS_ENDORSEMENT_DOMAIN;
+  return verify(key, domain, link, signature).catch(() => false);
+};
+
+// The earlier version endorses the later one and the later one proves it
+// holds its key: both sign the link of their public keys
+const isLinked = async (history, from, to, keyOf) => {
+  const link = endorsedLink(history, from, to);
+  const endorser = await keyOf(from.publicKey);
+  const isEndorsed = await isLinkSigned(endorser, link, to.endorsement);
+  if (!isEndorsed) return false;
+  return isLinkSigned(await keyOf(to.publicKey), link, to.proof);
+};
+
+const historyResult = (reason, versions, endorsed, keyOf) => {
+  const list = versions.map((item, i) => {
+    const { version, created, publicKey } = item;
+    return { version, created, publicKey, endorsed: endorsed[i] === true };
+  });
+  // A version signs the periods that end, at `end`, by the time the next
+  // one was created, as every period the node closed with it does; a later
+  // version may sign an earlier period, of a close that waited. False for
+  // a version replaced before the period ended, or without an end
+  const publicKey = async (record, end) => {
+    const version = record?.signerVersion;
+    const at = list.findIndex((item) => item.version === version);
+    if (at < 0 || !list[at].endorsed) return null;
+    const next = list[at + 1];
+    const limit = next === undefined ? Infinity : Date.parse(next.created);
+    if (!Number.isFinite(end) || end > limit) return false;
+    return keyOf(list[at].publicKey);
+  };
+  const broken = list.find((item) => !item.endorsed);
+  const problem = broken ? `Version ${broken.version} is not endorsed` : '';
+  const valid = reason === '' && broken === undefined;
+  return { valid, reason: reason || problem, versions: list, publicKey };
+};
+
+// A history a node gives, checked from `trusted`, a version the client
+// kept with its public key, in both directions: a later version counts
+// when every link from the trusted one up to it is signed by both sides,
+// an earlier one when every link down to it is. Each version says whether
+// it is endorsed, and `publicKey(record)` finds the key of a period
+// record's `signerVersion` among the endorsed ones
+const verifyKeyHistory = async (history, trusted) => {
+  if (!isTrustedVersion(trusted)) {
+    throw new TypeError('Invalid trusted key version');
+  }
+  const keyOf = publicKeyCache();
+  if (!isPublicHistory(history)) {
+    return historyResult('Invalid key history', [], [], keyOf);
+  }
+  const { versions } = history;
+  const at = versions.findIndex((item) => item.version === trusted.version);
+  const endorsed = versions.map(() => false);
+  if (at < 0) {
+    const reason = 'The trusted version is missing';
+    return historyResult(reason, versions, endorsed, keyOf);
+  }
+  if (versions[at].publicKey !== trusted.publicKey) {
+    const reason = 'Another key under the trusted version';
+    return historyResult(reason, versions, endorsed, keyOf);
+  }
+  endorsed[at] = true;
+  for (let i = at + 1; i < versions.length && endorsed[i - 1]; i++) {
+    endorsed[i] = await isLinked(history, versions[i - 1], versions[i], keyOf);
+  }
+  for (let i = at - 1; i >= 0 && endorsed[i + 1]; i--) {
+    endorsed[i] = await isLinked(history, versions[i], versions[i + 1], keyOf);
+  }
+  return historyResult('', versions, endorsed, keyOf);
+};
+
 // A resolver of a key id and version to that version's public key, in any
 // lock state; a missing or unknown version resolves to null
 const publicKeysOf = (store) => (id, version) =>
   storedPublic(store, id, version);
+
+// entry-index.js
+
+// About 128 operations per bucket file on average, up to about 256 in a
+// bucket the current round of splits has not reached yet
+const BUCKET_LOAD = 128;
+const OPERATION_INDEX_DOMAIN = 'gs:entry:operation:3';
+const OPERATION_INDEX_FIELDS = [
+  'entity',
+  'scope',
+  'bucket',
+  'operations',
+  'seqs',
+];
+
+// Buckets for a list with `count` operations
+const bucketCount = (count) => Math.max(1, Math.ceil(count / BUCKET_LOAD));
+
+const highestPower = (value) => {
+  let power = 1;
+  while (power * 2 <= value) power *= 2;
+  return power;
+};
+
+// Linear hashing over 52 bits of the operation's digest: buckets before
+// the split point use one more bit. The salt is the list's own random one
+// on this storage, so ids chosen elsewhere cannot fill one bucket
+const operationBucket = (salt, operation, buckets) => {
+  const text = `${OPERATION_INDEX_DOMAIN}\n${salt}\n${operation}`;
+  const hex = createHash('sha256').update(text).digest('hex');
+  const hash = parseInt(hex.slice(0, 13), 16);
+  const level = highestPower(buckets);
+  const low = hash % level;
+  return low < buckets - level ? hash % (level * 2) : low;
+};
+
+// The bucket among the first `buckets` that a newer one splits from
+const ancestorOf = (bucket, buckets) => {
+  let source = bucket;
+  while (source >= buckets) source -= highestPower(source);
+  return source;
+};
+
+const indexName = (bucket) => `operations-${bucket}.json`;
+
+// Waits for every write before it fails: a write left running could land
+// after a later one under the next holder of the lock
+const isIndexFile = (stored, list, bucket) => {
+  if (!hasExactKeys(stored, OPERATION_INDEX_FIELDS)) return false;
+  const { operations, seqs } = stored;
+  const isFile =
+    stored.entity === list.entity &&
+    stored.scope === list.scope &&
+    stored.bucket === bucket &&
+    Array.isArray(operations) &&
+    Array.isArray(seqs) &&
+    operations.length === seqs.length;
+  if (!isFile) return false;
+  for (let i = 0; i < seqs.length; i++) {
+    if (!isRecordId(operations[i])) return false;
+    if (!isNatural(seqs[i]) || seqs[i] < 1) return false;
+  }
+  return true;
+};
+
+// The operation index of a list under its salt: bucket files of operation
+// ids with the positions of their entries, addressed by linear hashing
+// over the count of operations, so it keeps no state of its own. A bucket
+// only names a position: the entry there proves the operation. Every
+// bucket of a non-empty index is written when it appears, so a missing or
+// damaged one is rebuilt from the list by the caller's `rebuild(bucket,
+// buckets)`. A split writes the new bucket before the count that uses it
+// is committed; operations left in the old bucket are ignored and go when
+// it is next written
+class OperationIndex {
+  #files = null;
+  #list = null;
+  #salt = '';
+
+  constructor(files, list, salt) {
+    this.#files = files;
+    this.#list = list;
+    this.#salt = salt;
+  }
+
+  // `loaded` keeps the buckets one call has read under one count
+  async #bucket(bucket, buckets, rebuild, loaded = null) {
+    const known = loaded?.get(bucket);
+    if (known !== undefined) return known;
+    const found = await this.#read(bucket, buckets, rebuild);
+    loaded?.set(bucket, found);
+    return found;
+  }
+
+  async #read(bucket, buckets, rebuild) {
+    const list = this.#list;
+    const name = indexName(bucket);
+    const stored = await readJsonOrNull(this.#files, list.folder, name);
+    if (!isIndexFile(stored, list, bucket)) return rebuild(bucket, buckets);
+    const found = new Map();
+    const { operations, seqs } = stored;
+    for (let i = 0; i < seqs.length; i++) found.set(operations[i], seqs[i]);
+    return found;
+  }
+
+  // The position the index names for an operation, 0 when none. Lookups
+  // and the plan of one call may share `loaded`, buckets by number
+  async lookup(count, operation, rebuild, loaded = null) {
+    if (count === 0) return 0;
+    const buckets = bucketCount(count);
+    const bucket = operationBucket(this.#salt, operation, buckets);
+    const found = await this.#bucket(bucket, buckets, rebuild, loaded);
+    return found.get(operation) ?? 0;
+  }
+
+  // Buckets to write when `count` operations become `next` with `added`
+  // ones (`{ operation, seq }`): the buckets they go to, every new bucket
+  // and the `repairs`, rebuilt buckets by number. Buckets in `loaded`
+  // were read under `count` and are not changed
+  async plan(count, next, added, rebuild, repairs, loaded = null) {
+    const salt = this.#salt;
+    const before = count === 0 ? 0 : bucketCount(count);
+    const after = next === 0 ? 0 : bucketCount(next);
+    const known = new Map(loaded ?? []);
+    for (const bucket of repairs?.keys() ?? []) {
+      known.set(bucket, repairs.get(bucket));
+    }
+    const load = (bucket) => this.#bucket(bucket, before, rebuild, known);
+    const writes = new Map();
+    // An old bucket keeps what it holds under the committed count, so a
+    // crash before the commit loses nothing
+    const keep = async (bucket) => {
+      const found = await load(bucket);
+      const kept = new Map();
+      for (const operation of found.keys()) {
+        if (operationBucket(salt, operation, before) !== bucket) continue;
+        kept.set(operation, found.get(operation));
+      }
+      writes.set(bucket, kept);
+    };
+    for (const bucket of repairs?.keys() ?? []) await keep(bucket);
+    for (let bucket = before; bucket < after; bucket++) {
+      const moved = new Map();
+      if (before > 0) {
+        const found = await load(ancestorOf(bucket, before));
+        for (const operation of found.keys()) {
+          if (operationBucket(salt, operation, after) !== bucket) continue;
+          moved.set(operation, found.get(operation));
+        }
+      }
+      writes.set(bucket, moved);
+    }
+    for (const { operation, seq } of added) {
+      const bucket = operationBucket(salt, operation, after);
+      if (!writes.has(bucket)) await keep(bucket);
+      writes.get(bucket).set(operation, seq);
+    }
+    return writes;
+  }
+
+  // One write of a bucket file each, to start when the caller chooses
+  tasks(writes) {
+    const list = this.#list;
+    const { entity, scope } = list;
+    const files = this.#files;
+    const tasks = [];
+    for (const bucket of writes.keys()) {
+      const found = writes.get(bucket);
+      const operations = [...found.keys()];
+      const seqs = [...found.values()];
+      const value = { entity, scope, bucket, operations, seqs };
+      const name = indexName(bucket);
+      tasks.push(() => writeJsonState(files, list.folder, name, value));
+    }
+    return tasks;
+  }
+
+  // Buckets are written together; none is read before the commit that
+  // follows, so any of them may land without the others
+  async write(writes) {
+    const tasks = this.tasks(writes);
+    await runAll(tasks);
+  }
+}
+
+// entries.js
+
+const ENTRIES_FOLDER = 'entries';
+const ENTRY_STATE_FOLDER = 'state';
+const ENTRY_HEAD = 'head.json';
+const ENTRY_PERIOD = 'period.json';
+const ENTRY_DOMAIN = 'gs:entry:1';
+const ENTRY_CONTENT_DOMAIN = 'gs:entry:content:1';
+const ENTRY_GENESIS_DOMAIN = 'gs:entry:genesis:1';
+const ENTRY_LIST_DOMAIN = 'gs:entry:list:1';
+const ENTRY_KEY_DOMAIN = 'gs:entry:ciphertext:1';
+// Entries are accepted into 5-minute periods of UTC time
+const PERIOD_MS = 300000;
+// A list keeps its newest entries in its head and seals every 16 of them
+// into a block file of their own
+const BLOCK_ENTRIES = 16;
+const MAX_APPEND = 1024;
+// Lists of one shared commit: its callers wait for all of them
+const MAX_GROUP_LISTS = 256;
+// Files a shared commit writes side by side: each holds a descriptor and
+// a thread of the pool while it flushes, and a process may have only
+// 1,024 descriptors
+const MAX_WRITES = 64;
+const MAX_PAGE = 1024;
+const DEFAULT_PAGE = 50;
+// Canonical content of one entry. The head keeps the up to 15 newest
+// entries, so each append writes them again until their block is sealed
+const MAX_CONTENT_BYTES = 512 * 1024;
+// Entries hashed side by side: a WebCrypto digest is a round trip to the
+// thread pool, so one after another a path of 40 waits for 80 of them
+const HASHES_AT_ONCE = 16;
+const SALT_BYTES = 16;
+const SALT = /^[0-9a-f]{32}$/;
+const STORED_ENTRY = [
+  'seq',
+  'period',
+  'prev',
+  'skip',
+  'digest',
+  'hash',
+  'operation',
+  'body',
+];
+const HEAD_FIELDS = [
+  'entity',
+  'scope',
+  'seq',
+  'hash',
+  'period',
+  'tail',
+  'salt',
+];
+const BLOCK_FIELDS = ['entity', 'scope', 'block', 'entries'];
+
+// The position the second link of entry n names; 0 is the list's start.
+// Skew binary jumps (Myers, 1983): n splits into the largest 2^k - 1
+// below it and the rest, and a jump of a whole 2^k - 1 goes back to the
+// start of that part. A path between any two entries then takes at most
+// about 3 log2(n) steps, where clearing low bits takes about log2(n)^2 / 4
+const skipOf = (n) => {
+  let base = 0;
+  let rest = n;
+  while (rest > 0) {
+    let part = 1;
+    while (part * 2 + 1 <= rest) part = part * 2 + 1;
+    if (part === rest) return base;
+    base += part;
+    rest -= part;
+  }
+  return 0;
+};
+
+// Positions from `from` down to `to`, each named by a link of the one
+// before it: at most about 3 log2(from) steps through the skip links
+const entryPath = (from, to) => {
+  const isRange = isNatural(to) && to >= 1 && isNatural(from) && from >= to;
+  if (!isRange) throw new RangeError('Invalid entry path');
+  const path = [from];
+  let at = from;
+  while (at > to) {
+    const skip = skipOf(at);
+    at = skip >= to ? skip : at - 1;
+    path.push(at);
+  }
+  return path;
+};
+
+const entryPeriod = (timeMs) => {
+  if (!Number.isFinite(timeMs) || timeMs < 0) {
+    throw new TypeError('Invalid clock time');
+  }
+  return Math.floor(timeMs / PERIOD_MS) * PERIOD_MS;
+};
+
+const slotOf = (domain, parts) =>
+  createHash('sha256')
+    .update(`${domain}\n${canonical(parts)}`)
+    .digest('hex');
+
+const listFolder = (slot) => `${ENTRIES_FOLDER}/${slot.slice(0, 2)}/${slot}`;
+
+const blockOf = (seq) => Math.floor((seq - 1) / BLOCK_ENTRIES);
+
+const blockName = (block) => `${block}.json`;
+
+const createSalt = () =>
+  toHex(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
+
+// The value of entry 0: the start of the list, bound to its identity
+const entryGenesis = (entity, scope) =>
+  digest(ENTRY_GENESIS_DOMAIN, [entity, scope]);
+
+// The salt is erased with the content, so the digest of an erased entry
+// cannot be matched against guessed contents
+const contentDigest = (salt, content) =>
+  digest(ENTRY_CONTENT_DOMAIN, [salt, content]);
+
+// The operation is covered, so nobody who forwards entries can exchange
+// the operations of two of them; an erased entry keeps it
+const entryHash = (entry) => {
+  const { seq, period, operation, prev, skip } = entry;
+  const parts = [seq, period, operation, entry.digest, prev, skip];
+  return digest(ENTRY_DOMAIN, parts);
+};
+
+const corruptedLog = (list, reason) => {
+  const message = `Entry log ${list.entity} ${list.scope} is corrupted`;
+  return codedError('ECORRUPT', `${message}: ${reason}`);
+};
+
+const isEntryLinks = (entry) =>
+  isNatural(entry.seq) &&
+  entry.seq >= 1 &&
+  isNatural(entry.period) &&
+  isRecordId(entry.operation) &&
+  isDigest(entry.prev) &&
+  isDigest(entry.skip) &&
+  isDigest(entry.digest) &&
+  isDigest(entry.hash);
+
+const isStoredEntry = (entry) =>
+  hasExactKeys(entry, STORED_ENTRY) &&
+  isEntryLinks(entry) &&
+  (entry.body === null || isPlainObject(entry.body));
+
+// An erased body keeps only `mark`: the later entry that asked for it
+const isErased = (entry) =>
+  entry.body === null || hasExactKeys(entry.body, ['mark']);
+
+const isEntryView = (entry) => {
+  if (!isPlainObject(entry) || !isEntryLinks(entry)) return false;
+  if (entry.erased === true) return true;
+  return entry.erased === false && SALT.test(entry.salt);
+};
+
+// Stored entries of consecutive positions from `first`
+const isEntryRun = (entries, first) => {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!isStoredEntry(entry) || entry.seq !== first + i) return false;
+  }
+  return true;
+};
+
+const isListFile = (value, fields, list) =>
+  hasExactKeys(value, fields) &&
+  value.entity === list.entity &&
+  value.scope === list.scope;
+
+// `salt` is the list's own for its operation index on this storage
+const isHead = (head, list) => {
+  if (!isListFile(head, HEAD_FIELDS, list)) return false;
+  if (typeof head.salt !== 'string' || !SALT.test(head.salt)) return false;
+  const { seq, hash, period, tail } = head;
+  const isTip = isNatural(seq) && seq >= 1 && isDigest(hash);
+  if (!isTip || !isNatural(period) || !Array.isArray(tail)) return false;
+  if (tail.length !== seq % BLOCK_ENTRIES) return false;
+  if (!isEntryRun(tail, seq - tail.length + 1)) return false;
+  return tail.length === 0 || tail.at(-1).hash === hash;
+};
+
+const isBlock = (stored, list, block) =>
+  isListFile(stored, BLOCK_FIELDS, list) &&
+  stored.block === block &&
+  Array.isArray(stored.entries) &&
+  stored.entries.length === BLOCK_ENTRIES &&
+  isEntryRun(stored.entries, block * BLOCK_ENTRIES + 1);
+
+const invalidEntry = (seq, reason) => ({ valid: false, seq, reason });
+
+// The hash a newer entry links an older one with, '' when it links none
+const linkTo = (newer, older) => {
+  if (older.seq === newer.seq - 1) return newer.prev;
+  if (older.seq === skipOf(newer.seq)) return newer.skip;
+  return '';
+};
+
+const entryProblem = async (entry, genesis) => {
+  const hash = await entryHash(entry);
+  if (hash !== entry.hash) return 'Entry hash mismatch';
+  if (!entry.erased) {
+    const expected = await contentDigest(entry.salt, entry.content);
+    if (expected !== entry.digest) return 'Content digest mismatch';
+  }
+  if (genesis === '') return '';
+  if (entry.seq === 1 && entry.prev !== genesis) return 'Wrong list start';
+  const isStart = skipOf(entry.seq) === 0;
+  return isStart && entry.skip !== genesis ? 'Wrong list start' : '';
+};
+
+// Entries, each named by a link of the next newer one: a contiguous page
+// or a path through skip links. The newest one must have the trusted
+// `hash` when it is given; `entity` and `scope` check the list's start
+const verifyEntries = async (entries, options = {}) => {
+  const isList = Array.isArray(entries) && entries.every(isEntryView);
+  if (!isList) return invalidEntry(0, 'Invalid entries');
+  const newest = entries.toSorted((a, b) => b.seq - a.seq);
+  const { hash, entity, scope } = options;
+  const hasList = entity !== undefined && scope !== undefined;
+  const genesis = hasList ? await entryGenesis(entity, scope) : '';
+  const checks = newest.map((entry) => () => entryProblem(entry, genesis));
+  const problems = await runAll(checks, HASHES_AT_ONCE);
+  for (let i = 0; i < newest.length; i++) {
+    const entry = newest[i];
+    const problem = problems[i];
+    if (problem !== '') return invalidEntry(entry.seq, problem);
+    const isTrusted = i > 0 || hash === undefined || entry.hash === hash;
+    if (!isTrusted) return invalidEntry(entry.seq, 'Untrusted newest entry');
+    const isLinked = i === 0 || linkTo(newest[i - 1], entry) === entry.hash;
+    if (!isLinked) return invalidEntry(entry.seq, 'Entry is not linked');
+    if (i > 0 && entry.period > newest[i - 1].period) {
+      return invalidEntry(entry.seq, 'Period goes back');
+    }
+  }
+  return { valid: true, seq: 0, reason: '' };
+};
+
+// Three bytes at most per UTF-16 unit: most contents need no encoding
+const checkContentSize = (content) => {
+  const text = canonical(content);
+  if (text.length * 3 <= MAX_CONTENT_BYTES) return;
+  if (canonicalBytes(content).length <= MAX_CONTENT_BYTES) return;
+  throw codedError('ELIMIT', 'Entry content is larger than 512 KiB');
+};
+
+// One entry or a list of them, as `{ operation, content }`: a well-formed
+// id for duplicates and any JSON value, copied before the caller can
+// change it
+const appendItems = (items) => {
+  const list = Array.isArray(items) ? items : [items];
+  if (list.length === 0 || list.length > MAX_APPEND) {
+    throw new RangeError(`Append 1 to ${MAX_APPEND} entries`);
+  }
+  return list.map((item) => {
+    if (!isPlainObject(item) || !isRecordId(item.operation)) {
+      throw new TypeError('Invalid entry operation');
+    }
+    if (item.content === undefined || !isJson(item.content)) {
+      throw new TypeError('Invalid entry content');
+    }
+    checkContentSize(item.content);
+    return { operation: item.operation, content: copyJson(item.content) };
+  });
+};
+
+// Appends that wait for the record lock together share one commit: the
+// files of every list first, then every head. By the storage's run: the
+// group open to new calls, and lists parked while their key store is
+// locked, each with the calls that wait for it in order
+const appendStates = new WeakMap();
+
+const appendState = (run) => {
+  let state = appendStates.get(run);
+  if (state === undefined) {
+    state = { open: null, parked: new Map() };
+    appendStates.set(run, state);
+  }
+  return state;
+};
+
+const isWaiting = (call) => !call.settled;
+
+const settleCall = (call, error, value) => {
+  if (call.settled) return;
+  call.settled = true;
+  call.signal?.removeEventListener('abort', call.abort);
+  if (error) call.reject(error);
+  else call.resolve(value);
+};
+
+// A call may leave only before an attempt starts or between attempts
+const watchAbort = (call) => {
+  const { signal } = call;
+  if (!signal) return;
+  call.abort = () => {
+    if (call.started) return;
+    settleCall(call, signal.reason);
+  };
+  signal.addEventListener('abort', call.abort, { once: true });
+};
+
+const failCalls = (calls, error) => {
+  for (const call of calls) settleCall(call, error);
+};
+
+// Calls of a list whose key store is locked wait for an unlock outside
+// any group, so they hold no other list; later calls of the list queue
+// behind them. An attempt unparks the list while it holds the lock, and a
+// locked store parks it again for the next attempt
+const parkCalls = (run, state, list, calls) => {
+  const known = state.parked.get(list.folder);
+  if (known) {
+    for (const call of calls) known.calls.push(call);
+    return;
+  }
+  const parked = { list, calls: calls.slice() };
+  state.parked.set(list.folder, parked);
+  const attempt = async (files) => {
+    if (state.parked.get(list.folder) === parked) {
+      state.parked.delete(list.folder);
+    }
+    const waiting = parked.calls.filter(isWaiting);
+    parked.calls = waiting;
+    if (waiting.length === 0) return;
+    for (const call of waiting) call.started = true;
+    const batches = waiting.map((call) => call.batch);
+    const outcomes = await files.appendLists([{ list, batches }]);
+    const { results, error } = outcomes[0];
+    if (error?.code === 'ELOCKED') {
+      for (const call of waiting) call.started = false;
+      state.parked.set(list.folder, parked);
+      throw error;
+    }
+    for (let i = 0; i < waiting.length; i++) {
+      settleCall(waiting[i], error, results?.[i]);
+    }
+  };
+  run.write(undefined, attempt).catch((error) => {
+    if (state.parked.get(list.folder) === parked) {
+      state.parked.delete(list.folder);
+    }
+    failCalls(parked.calls, error);
+  });
+};
+
+// One attempt of a shared group: lists apart from each other, each with
+// its own result or error
+const startGroup = (run, state, group) => {
+  const attempt = async (files) => {
+    if (state.open === group) state.open = null;
+    const parts = [];
+    for (const part of group.lists.values()) {
+      const calls = part.calls.filter(isWaiting);
+      part.calls = [];
+      if (calls.length === 0) continue;
+      if (state.parked.has(part.list.folder)) {
+        parkCalls(run, state, part.list, calls);
+        continue;
+      }
+      part.calls = calls;
+      parts.push(part);
+    }
+    if (parts.length === 0) return;
+    for (const part of parts) {
+      for (const call of part.calls) call.started = true;
+    }
+    const batches = parts.map((part) => ({
+      list: part.list,
+      batches: part.calls.map((call) => call.batch),
+    }));
+    const outcomes = await files.appendLists(batches);
+    for (let i = 0; i < parts.length; i++) {
+      const { list, calls } = parts[i];
+      const { results, error } = outcomes[i];
+      if (error?.code === 'ELOCKED') {
+        for (const call of calls) call.started = false;
+        parts[i].calls = [];
+        parkCalls(run, state, list, calls);
+        continue;
+      }
+      for (let j = 0; j < calls.length; j++) {
+        settleCall(calls[j], error, results?.[j]);
+      }
+    }
+  };
+  run.write(undefined, attempt).catch((error) => {
+    for (const part of group.lists.values()) failCalls(part.calls, error);
+  });
+};
+
+// Joins the open group, or opens one that starts at once when the lock is
+// free: calls that queue meanwhile form the next group. A group holds up
+// to MAX_GROUP_LISTS lists and MAX_APPEND new entries a list
+const appendTogether = (run, list, batch, signal) =>
+  new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const call = {
+      batch,
+      signal,
+      abort: null,
+      started: false,
+      settled: false,
+      resolve,
+      reject,
+    };
+    const state = appendState(run);
+    const parked = state.parked.get(list.folder);
+    if (parked) {
+      parked.calls.push(call);
+      watchAbort(call);
+      return;
+    }
+    let group = state.open;
+    let part = group?.lists.get(list.folder);
+    const isFull = part
+      ? part.size + batch.length > MAX_APPEND
+      : group === null || group.lists.size >= MAX_GROUP_LISTS;
+    if (isFull) {
+      group = { lists: new Map() };
+      state.open = group;
+      part = undefined;
+    }
+    if (part === undefined) {
+      part = { list, size: 0, calls: [] };
+      group.lists.set(list.folder, part);
+    }
+    part.size += batch.length;
+    part.calls.push(call);
+    watchAbort(call);
+    if (isFull) startGroup(run, state, group);
+  });
+
+// A task that gives its error instead of throwing it, null when it is done
+const caught = (task) => () =>
+  task().then(
+    () => null,
+    (error) => error,
+  );
+
+const isEntryPosition = (value) =>
+  value === undefined || (Number.isSafeInteger(value) && value >= 0);
+
+const pageRange = (options) => {
+  const { before, after, limit = DEFAULT_PAGE } = options;
+  const isLimit = Number.isSafeInteger(limit) && limit > 0;
+  if (!isLimit || limit > MAX_PAGE) {
+    throw new RangeError(`Read 1 to ${MAX_PAGE} entries`);
+  }
+  if (!isEntryPosition(before) || !isEntryPosition(after)) {
+    throw new TypeError('Invalid entry position');
+  }
+  if (before !== undefined && after !== undefined) {
+    throw new TypeError('Read before or after a position, not both');
+  }
+  return { before, after, limit };
+};
+
+// Positions `read` returns from a list whose newest entry is `last`
+const pageWindow = (range, last) => {
+  const { before, after, limit } = range;
+  if (after !== undefined) {
+    return { from: after + 1, to: Math.min(last, after + limit) };
+  }
+  const to = Math.min(last, (before ?? last + 1) - 1);
+  return { from: Math.max(1, to - limit + 1), to };
+};
+
+const checkSeq = (seq) => {
+  if (!Number.isSafeInteger(seq) || seq < 1) {
+    throw new TypeError('Invalid entry position');
+  }
+};
+
+const missingEntry = (seq) =>
+  codedError('ENOTFOUND', `Entry ${seq} is not in the log`);
+
+const entryContext = (list, seq, version) => ({
+  domain: ENTRY_KEY_DOMAIN,
+  entity: list.entity,
+  scope: list.scope,
+  seq,
+  version,
+});
+
+const headView = (head, genesis) =>
+  head === null
+    ? { seq: 0, hash: genesis, period: 0 }
+    : { seq: head.seq, hash: head.hash, period: head.period };
+
+const entryView = (entry, salt, content, erased) => ({
+  seq: entry.seq,
+  period: entry.period,
+  prev: entry.prev,
+  skip: entry.skip,
+  digest: entry.digest,
+  hash: entry.hash,
+  operation: entry.operation,
+  salt,
+  content,
+  erased,
+});
+
+// Identity and folder of the list of an entity in a scope
+const entryList = (entity, scope) => {
+  if (typeof scope !== 'string' || !isJson(scope)) {
+    throw new TypeError('Invalid log scope');
+  }
+  const slot = slotOf(ENTRY_LIST_DOMAIN, [entity.name, scope]);
+  const folder = listFolder(slot);
+  return { entity: entity.name, scope, encrypt: entity.encrypt, folder };
+};
+
+const kindError = (list, kind) =>
+  codedError('EINVALID', `Entry log ${list.entity} ${list.scope} is ${kind}`);
+
+const sealEntry = async (keys, list, seq, plain) => {
+  const key = await loadRecordKey(keys, list.encrypt);
+  const { version } = key;
+  const context = entryContext(list, seq, version);
+  const seal = (named) => sealText(named.secretKey, plain, context);
+  const frame = await keys.use(key, seal);
+  return { version, frame };
+};
+
+const unsealEntry = async (keys, list, entry) => {
+  const { version, frame } = entry.body;
+  const isSealed = Number.isSafeInteger(version) && version > 0;
+  if (!isSealed || typeof frame !== 'string') {
+    throw corruptedLog(list, `entry ${entry.seq} body`);
+  }
+  const key = await loadRecordKey(keys, list.encrypt, version);
+  const context = entryContext(list, entry.seq, version);
+  const open = (named) => openText(named.secretKey, frame, context);
+  try {
+    return await keys.use(key, open);
+  } catch (cause) {
+    if (cause?.code === 'ELOCKED' || cause?.code === 'EKEY') throw cause;
+    throw corruptedLog(list, `entry ${entry.seq} encryption tag`);
+  }
+};
+
+// The view of a stored entry, its body opened with the list's key
+const openEntry = async (keys, list, entry) => {
+  if (isErased(entry)) return entryView(entry, '', null, true);
+  const plain = list.encrypt
+    ? await unsealEntry(keys, list, entry)
+    : entry.body;
+  const isPlain =
+    hasExactKeys(plain, ['salt', 'content']) &&
+    typeof plain.salt === 'string' &&
+    SALT.test(plain.salt) &&
+    isJson(plain.content);
+  if (!isPlain) throw corruptedLog(list, `entry ${entry.seq} body`);
+  return entryView(entry, plain.salt, plain.content, false);
+};
+
+// Every entry the caller reads is checked by its own hash and content,
+// and by the link of the entry after it
+const checkedViews = async (list, views, hash) => {
+  const { entity, scope } = list;
+  const result = await verifyEntries(views, { hash, entity, scope });
+  if (!result.valid) {
+    throw corruptedLog(list, `entry ${result.seq}: ${result.reason}`);
+  }
+  return views;
+};
+
+// The blocks of a path read side by side, one entry of each: the other
+// entries come from the blocks these reads keep. A failed read is left to
+// the walk in path order, which meets it again
+const pathViews = async (seqs, viewAt) => {
+  const views = new Map();
+  const blocks = new Set();
+  const reads = [];
+  for (let i = 0; i < seqs.length; i++) {
+    const seq = seqs[i];
+    const block = blockOf(seq);
+    if (blocks.has(block)) continue;
+    blocks.add(block);
+    const read = async () => views.set(seq, await viewAt(seq));
+    reads.push(() => read().catch(() => {}));
+  }
+  await runAll(reads);
+  return views;
+};
+
+// The skip path from `from` (the head by default) down to `to` (1 by
+// default) of an own list or a copy, against the head's hash or the given
+// one. `viewAt(seq)` opens the entry of a position; a damaged one makes
+// the path invalid at that position
+const verifyPath = async (list, head, options, viewAt) => {
+  const last = head?.seq ?? 0;
+  const from = options.from ?? last;
+  const to = options.to ?? 1;
+  if (from === 0) return { valid: true, entries: [], seq: 0, reason: '' };
+  if (from > last) throw missingEntry(from);
+  if (to > from) throw new RangeError('Invalid entry path');
+  const hash = options.from === undefined ? head.hash : options.hash;
+  const seqs = entryPath(from, to);
+  const known = await pathViews(seqs, viewAt);
+  const views = [];
+  for (const seq of seqs) {
+    try {
+      const view = known.get(seq) ?? viewAt(seq);
+      views.push(await view);
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      return { valid: false, entries: [], seq, reason: error.message };
+    }
+  }
+  const { entity, scope } = list;
+  const result = await verifyEntries(views, { hash, entity, scope });
+  return { ...result, entries: result.valid ? views : [] };
+};
+
+// Entry lists of one storage: files, links and encryption. Callers hold
+// the storage's records lock: shared for reads, exclusive for writes
+class EntryFiles {
+  #files = null;
+  #keys = null;
+  #now = null;
+  #periods = null;
+  // The newest period any entry was accepted in: periods never go back
+  #floor = -1;
+
+  // `periods` gives the period of new entries, is told of each list that
+  // enters a period, and may hold an erasure until its period is closed
+  constructor(files, keys, now, periods = null) {
+    this.#files = files;
+    this.#keys = keys;
+    this.#now = now;
+    this.#periods = periods;
+  }
+
+  #indexOf(list, salt) {
+    return new OperationIndex(this.#files, list, salt);
+  }
+
+  async #head(list) {
+    const files = this.#files;
+    const head = await readJsonState(files, list.folder, ENTRY_HEAD);
+    if (head === undefined) return null;
+    if (head?.copy === true) throw kindError(list, 'a copy');
+    if (!isHead(head, list)) throw corruptedLog(list, 'head');
+    return head;
+  }
+
+  async #block(list, block, blocks) {
+    const known = blocks.get(block);
+    if (known) return known;
+    const name = blockName(block);
+    const stored = await readJsonState(this.#files, list.folder, name);
+    if (!isBlock(stored, list, block)) {
+      throw corruptedLog(list, `block ${block}`);
+    }
+    blocks.set(block, stored.entries);
+    return stored.entries;
+  }
+
+  // A stored entry of a committed position; `blocks` keeps the blocks one
+  // call reads
+  async #entryAt(list, head, seq, blocks) {
+    const sealed = head.seq - head.tail.length;
+    if (seq > sealed) return head.tail[seq - sealed - 1];
+    const block = blockOf(seq);
+    const entries = await this.#block(list, block, blocks);
+    return entries[seq - block * BLOCK_ENTRIES - 1];
+  }
+
+  #seal(list, seq, plain) {
+    return sealEntry(this.#keys, list, seq, plain);
+  }
+
+  #view(list, entry) {
+    return openEntry(this.#keys, list, entry);
+  }
+
+  // The operation index names a position; only an entry there with the
+  // same operation counts. The index counts one operation per entry
+  async #lookup(list, head, operation, blocks, reads = null) {
+    if (head === null) return null;
+    const repairs = reads?.repairs ?? null;
+    const rebuild = (bucket, buckets) =>
+      this.#rebuild(list, head, bucket, buckets, repairs);
+    const index = this.#indexOf(list, head.salt);
+    const loaded = reads?.loaded ?? null;
+    const seq = await index.lookup(head.seq, operation, rebuild, loaded);
+    if (seq === 0 || seq > head.seq) return null;
+    const entry = await this.#entryAt(list, head, seq, blocks);
+    return entry.operation === operation ? entry : null;
+  }
+
+  // A missing or damaged bucket of the operation index, read again from
+  // the whole list; `repairs` keeps it to be written by the next append
+  async #rebuild(list, head, bucket, buckets, repairs) {
+    const known = repairs?.get(bucket);
+    if (known) return known;
+    const found = new Map();
+    let blocks = new Map();
+    for (let seq = 1; seq <= head.seq; seq++) {
+      if (seq % BLOCK_ENTRIES === 1) blocks = new Map();
+      const entry = await this.#entryAt(list, head, seq, blocks);
+      const at = operationBucket(head.salt, entry.operation, buckets);
+      if (at !== bucket) continue;
+      found.set(entry.operation, seq);
+    }
+    repairs?.set(bucket, found);
+    return found;
+  }
+
+  async #acceptedPeriod(head) {
+    if (this.#floor < 0) {
+      const files = this.#files;
+      const folder = ENTRY_STATE_FOLDER;
+      const stored = await readJsonState(files, folder, ENTRY_PERIOD);
+      const floor = stored === undefined ? 0 : stored?.period;
+      if (!isNatural(floor)) {
+        throw codedError('ECORRUPT', 'Invalid accepted period');
+      }
+      this.#floor = floor;
+    }
+    const periods = this.#periods;
+    const now = periods ? periods.period() : entryPeriod(this.#now());
+    return Math.max(now, this.#floor, head?.period ?? 0);
+  }
+
+  async #hashAt(list, head, seq, created, blocks) {
+    const stored = head?.seq ?? 0;
+    if (seq > stored) return created[seq - stored - 1].hash;
+    return (await this.#entryAt(list, head, seq, blocks)).hash;
+  }
+
+  async #create(list, head, items, period) {
+    const created = [];
+    const plains = [];
+    const blocks = new Map();
+    const genesis = await entryGenesis(list.entity, list.scope);
+    let seq = head?.seq ?? 0;
+    let prev = head?.hash ?? genesis;
+    for (const item of items) {
+      seq++;
+      const plain = { salt: createSalt(), content: item.content };
+      const digestValue = await contentDigest(plain.salt, plain.content);
+      const body = list.encrypt ? await this.#seal(list, seq, plain) : plain;
+      const position = skipOf(seq);
+      const skip =
+        position === 0
+          ? genesis
+          : await this.#hashAt(list, head, position, created, blocks);
+      const entry = {
+        seq,
+        period,
+        prev,
+        skip,
+        digest: digestValue,
+        hash: '',
+        operation: item.operation,
+        body,
+      };
+      entry.hash = await entryHash(entry);
+      created.push(entry);
+      plains.push(plain);
+      prev = entry.hash;
+    }
+    return { created, plains };
+  }
+
+  // The head after `created` and the files that go before it: completed
+  // blocks, the buckets of the operation index and the marker of a list
+  // that enters a period. A file past the head is never read and is
+  // written again later
+  async #plan(list, head, created, period, reads) {
+    const files = this.#files;
+    const open = (head?.tail ?? []).concat(created);
+    const last = created.at(-1);
+    const first = last.seq - open.length + 1;
+    const sealedCount = open.length - (last.seq % BLOCK_ENTRIES);
+    const { entity, scope } = list;
+    const salt = head?.salt ?? createSalt();
+    const next = {
+      entity,
+      scope,
+      seq: last.seq,
+      hash: last.hash,
+      period,
+      tail: open.slice(sealedCount),
+      salt,
+    };
+    const { repairs, loaded } = reads;
+    const rebuild = (bucket, buckets) =>
+      this.#rebuild(list, head, bucket, buckets, repairs);
+    const count = head?.seq ?? 0;
+    const index = this.#indexOf(list, salt);
+    const writes = await index.plan(
+      count,
+      last.seq,
+      created,
+      rebuild,
+      repairs,
+      loaded,
+    );
+    const tasks = index.tasks(writes);
+    for (let i = 0; i < sealedCount; i += BLOCK_ENTRIES) {
+      const block = blockOf(first + i);
+      const entries = open.slice(i, i + BLOCK_ENTRIES);
+      const stored = { entity, scope, block, entries };
+      const name = blockName(block);
+      tasks.push(() => writeJsonState(files, list.folder, name, stored));
+    }
+    const periods = this.#periods;
+    if (periods && head?.period !== period) {
+      tasks.push(async () => periods.changed(list, period));
+    }
+    return { list, next, tasks };
+  }
+
+  // The files before the heads of every list and the period floor go
+  // together, then the heads together. A list whose files fail keeps its
+  // head and gets its error; null for a list committed
+  async #commitAll(commits) {
+    const files = this.#files;
+    const failures = commits.map(() => null);
+    const write = async () => {
+      const floor = this.#floor;
+      let period = floor;
+      for (let i = 0; i < commits.length; i++) {
+        period = Math.max(period, commits[i].next.period);
+      }
+      const isRaised = period > floor;
+      const tasks = [];
+      const owners = [];
+      if (isRaised) {
+        const value = { period };
+        const folder = ENTRY_STATE_FOLDER;
+        tasks.push(() => writeJsonState(files, folder, ENTRY_PERIOD, value));
+        owners.push(-1);
+      }
+      for (let i = 0; i < commits.length; i++) {
+        const listTasks = commits[i].tasks;
+        for (let j = 0; j < listTasks.length; j++) {
+          tasks.push(listTasks[j]);
+          owners.push(i);
+        }
+      }
+      const errors = await runAll(tasks.map(caught), MAX_WRITES);
+      const lost = isRaised ? errors[0] : null;
+      const isFloorLost = lost !== null;
+      if (isRaised && !isFloorLost) this.#floor = period;
+      for (let i = 0; i < errors.length; i++) {
+        const owner = owners[i];
+        if (owner >= 0 && errors[i] !== null) failures[owner] ??= errors[i];
+      }
+      const heads = [];
+      const writers = [];
+      for (let i = 0; i < commits.length; i++) {
+        const { list, next } = commits[i];
+        if (failures[i] !== null) continue;
+        if (isFloorLost && next.period > floor) {
+          failures[i] = lost;
+          continue;
+        }
+        heads.push(() => writeJsonState(files, list.folder, ENTRY_HEAD, next));
+        writers.push(i);
+      }
+      const written = await runAll(heads.map(caught), MAX_WRITES);
+      for (let i = 0; i < written.length; i++) {
+        if (written[i] !== null) failures[writers[i]] = written[i];
+      }
+    };
+    await files.protect(write);
+    return failures;
+  }
+
+  // Calls to several lists in one commit. Each list gets the results of
+  // its calls, or the error that failed them all and left it as it was.
+  // The calls of one list come in their order, each with the result it
+  // would have alone: its entries, how many it appended and the head
+  // after it. An operation the list holds, or one of an earlier call, is
+  // not appended again: its stored entry is returned in its place
+  async appendLists(parts) {
+    const outcomes = [];
+    const commits = [];
+    const owners = [];
+    for (let i = 0; i < parts.length; i++) {
+      const { list, batches } = parts[i];
+      try {
+        const prepared = await this.#prepare(list, batches);
+        outcomes.push({ results: prepared.results, error: null });
+        if (prepared.commit === null) continue;
+        commits.push(prepared.commit);
+        owners.push(i);
+      } catch (error) {
+        outcomes.push({ results: null, error });
+      }
+    }
+    if (commits.length === 0) return outcomes;
+    const failures = await this.#commitAll(commits);
+    for (let i = 0; i < failures.length; i++) {
+      if (failures[i] === null) continue;
+      outcomes[owners[i]] = { results: null, error: failures[i] };
+    }
+    return outcomes;
+  }
+
+  // Reads one list, creates its new entries and plans their commit: the
+  // results of its calls, and the commit or null when nothing is new
+  async #prepare(list, batches) {
+    const head = await this.#head(list);
+    const blocks = new Map();
+    const reads = { repairs: new Map(), loaded: new Map() };
+    const known = new Map();
+    const fresh = new Map();
+    const owners = new Map();
+    for (let call = 0; call < batches.length; call++) {
+      const items = batches[call];
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const { operation } = item;
+        if (known.has(operation) || fresh.has(operation)) continue;
+        const stored = await this.#lookup(list, head, operation, blocks, reads);
+        if (stored) {
+          known.set(operation, await this.#view(list, stored));
+          continue;
+        }
+        fresh.set(operation, item);
+        owners.set(operation, call);
+      }
+    }
+    const genesis = await entryGenesis(list.entity, list.scope);
+    let last = headView(head, genesis);
+    let created = [];
+    let commit = null;
+    if (fresh.size > 0) {
+      const period = await this.#acceptedPeriod(head);
+      const pending = [...fresh.values()];
+      const made = await this.#create(list, head, pending, period);
+      created = made.created;
+      commit = await this.#plan(list, head, created, period, reads);
+      for (let i = 0; i < created.length; i++) {
+        const entry = created[i];
+        const { salt, content } = made.plains[i];
+        known.set(entry.operation, entryView(entry, salt, content, false));
+      }
+    }
+    const results = [];
+    let at = 0;
+    for (let call = 0; call < batches.length; call++) {
+      const start = at;
+      while (
+        at < created.length &&
+        owners.get(created[at].operation) === call
+      ) {
+        last = headView(created[at], '');
+        at++;
+      }
+      const entries = batches[call].map((item) => known.get(item.operation));
+      results.push({ entries, appended: at - start, head: last });
+    }
+    return { results, commit };
+  }
+
+  async head(list) {
+    const head = await this.#head(list);
+    const genesis = head ? '' : await entryGenesis(list.entity, list.scope);
+    return headView(head, genesis);
+  }
+
+  // Entries in ascending order: the newest page, the page before a
+  // position or the page after one
+  async read(list, range) {
+    const head = await this.#head(list);
+    const genesis = await entryGenesis(list.entity, list.scope);
+    const view = headView(head, genesis);
+    const { from, to } = pageWindow(range, view.seq);
+    if (from > to) return { entries: [], head: view };
+    const blocks = new Map();
+    const views = [];
+    for (let seq = from; seq <= to; seq++) {
+      const entry = await this.#entryAt(list, head, seq, blocks);
+      views.push(await this.#view(list, entry));
+    }
+    const anchor =
+      to === view.seq
+        ? head.hash
+        : (await this.#entryAt(list, head, to + 1, blocks)).prev;
+    const entries = await checkedViews(list, views, anchor);
+    return { entries, head: view };
+  }
+
+  async find(list, operation) {
+    const head = await this.#head(list);
+    const entry = await this.#lookup(list, head, operation, new Map());
+    if (entry === null) return null;
+    const views = await checkedViews(list, [await this.#view(list, entry)]);
+    return views[0];
+  }
+
+  // The body goes; position, period, operation, digests and links stay,
+  // so the entries around it still verify. The body keeps `mark`, the
+  // later entry that asked for the erasure; the periods may hold the
+  // erasure until the period of the entry is closed
+  async erase(list, seq, mark) {
+    const head = await this.#head(list);
+    if (head === null || seq > head.seq) throw missingEntry(seq);
+    if (mark > head.seq) throw missingEntry(mark);
+    const files = this.#files;
+    const sealed = head.seq - head.tail.length;
+    if (seq > sealed) {
+      const entry = head.tail[seq - sealed - 1];
+      if (isErased(entry)) return 'erased';
+      if (await this.#periods?.hold(list, entry, mark)) return 'marked';
+      entry.body = { mark };
+      const write = () => writeJsonState(files, list.folder, ENTRY_HEAD, head);
+      await files.protect(write);
+      return 'erased';
+    }
+    const block = blockOf(seq);
+    const entries = await this.#block(list, block, new Map());
+    const entry = entries[seq - block * BLOCK_ENTRIES - 1];
+    if (isErased(entry)) return 'erased';
+    if (await this.#periods?.hold(list, entry, mark)) return 'marked';
+    entry.body = { mark };
+    const { entity, scope } = list;
+    const stored = { entity, scope, block, entries };
+    const name = blockName(block);
+    await files.protect(() => writeJsonState(files, list.folder, name, stored));
+    return 'erased';
+  }
+
+  // Takes back an erasure the periods hold; false when there is none
+  async restore(list, seq) {
+    const head = await this.#head(list);
+    if (head === null || seq > head.seq) throw missingEntry(seq);
+    const entry = await this.#entryAt(list, head, seq, new Map());
+    if (isErased(entry) || this.#periods === null) return false;
+    return this.#periods.release(list, entry);
+  }
+
+  // The path from the newest entry, or from `from` with its trusted
+  // `hash`, down to `to` through skip links. A damaged file is reported
+  // as an invalid entry
+  async verify(list, options) {
+    const head = await this.#head(list);
+    const blocks = new Map();
+    const viewAt = async (seq) => {
+      const entry = await this.#entryAt(list, head, seq, blocks);
+      return this.#view(list, entry);
+    };
+    return verifyPath(list, head, options, viewAt);
+  }
+}
+
+// The entries of one log entity in one scope. A grant given as `access`
+// selects the log by entity and scope: appends need `write`, erasure
+// `delete`, everything else `read`
+class EntryLog {
+  #run = null;
+  #list = null;
+
+  constructor(run, entity, scope) {
+    this.#run = run;
+    this.#list = entryList(entity, scope);
+  }
+
+  get entity() {
+    return this.#list.entity;
+  }
+
+  get scope() {
+    return this.#list.scope;
+  }
+
+  #allow(right, access) {
+    if (access === undefined) return;
+    const { entity, scope } = this.#list;
+    access.assert(right, { entity, scope, id: '' });
+  }
+
+  #read(options, operation) {
+    this.#allow('read', options.access);
+    const isProtected = this.#list.encrypt !== '';
+    return this.#run.read(options.signal, operation, isProtected);
+  }
+
+  async append(items, options = {}) {
+    const batch = appendItems(items);
+    this.#allow('write', options.access);
+    const list = this.#list;
+    return appendTogether(this.#run, list, batch, options.signal);
+  }
+
+  async head(options = {}) {
+    const list = this.#list;
+    return this.#read(options, (files) => files.head(list));
+  }
+
+  async read(options = {}) {
+    const range = pageRange(options);
+    const list = this.#list;
+    return this.#read(options, (files) => files.read(list, range));
+  }
+
+  async find(operation, options = {}) {
+    if (!isRecordId(operation)) throw new TypeError('Invalid entry operation');
+    const list = this.#list;
+    return this.#read(options, (files) => files.find(list, operation));
+  }
+
+  // `mark` is the position of the later entry that asks for the erasure
+  async erase(seq, options = {}) {
+    const { mark } = options;
+    checkSeq(seq);
+    checkSeq(mark);
+    if (mark <= seq) throw new RangeError('A mark is a later entry');
+    this.#allow('delete', options.access);
+    const list = this.#list;
+    const erase = (files) => files.erase(list, seq, mark);
+    return this.#run.write(options.signal, erase);
+  }
+
+  async restore(seq, options = {}) {
+    checkSeq(seq);
+    this.#allow('delete', options.access);
+    const list = this.#list;
+    const restore = (files) => files.restore(list, seq);
+    return this.#run.write(options.signal, restore);
+  }
+
+  // A proof of the entry in the newest closed period
+  async prove(seq, options = {}) {
+    checkSeq(seq);
+    this.#allow('read', options.access);
+    return this.#run.prove(options.signal, this.#list, seq);
+  }
+
+  async verify(options = {}) {
+    const { from, to, hash } = options;
+    if (from !== undefined) checkSeq(from);
+    if (to !== undefined) checkSeq(to);
+    if (from !== undefined && !isDigest(hash)) {
+      throw new TypeError('A path from an entry needs its trusted hash');
+    }
+    const list = this.#list;
+    const settings = { from, to, hash };
+    return this.#read(options, (files) => files.verify(list, settings));
+  }
+}
+
+// entry-copies.js
+
+const COPY_HEAD_FIELDS = [
+  'entity',
+  'scope',
+  'copy',
+  'seq',
+  'hash',
+  'period',
+  'bitmaps',
+  'indexed',
+  'salt',
+];
+const COPY_BLOCK_FIELDS = ['entity', 'scope', 'block', 'entries'];
+// The copy's own salt for its operation index on this storage
+const INDEX_SALT = /^[0-9a-f]{32}$/;
+const BITMAP_FIELDS = ['entity', 'scope', 'bitmap', 'mask'];
+// A bitmap marks which of 4,096 blocks (65,536 positions) hold entries, so
+// a scan or a drop skips a hole of any size in a few reads
+const BITMAP_BLOCKS = 4096;
+const BITMAP_DIGITS = BITMAP_BLOCKS / 4;
+const BITMAP = /^[0-9a-f]{1024}$/;
+// A page of up to 1,024 entries with the skip paths that link it
+const MAX_STORE = 2048;
+
+const bitmapOf = (block) => Math.floor(block / BITMAP_BLOCKS);
+
+const bitmapName = (bitmap) => `bitmap-${bitmap}.json`;
+
+const readMask = (text) => {
+  const mask = new Uint8Array(BITMAP_DIGITS);
+  for (let i = 0; i < BITMAP_DIGITS; i++) mask[i] = parseInt(text[i], 16);
+  return mask;
+};
+
+const maskText = (mask) => {
+  let text = '';
+  for (let i = 0; i < BITMAP_DIGITS; i++) text += mask[i].toString(16);
+  return text;
+};
+
+const markBlock = (mask, index, isStored) => {
+  const bit = 1 << (index & 3);
+  const digit = index >> 2;
+  mask[digit] = isStored ? mask[digit] | bit : mask[digit] & ~bit;
+};
+
+// The highest marked index at or below `index`, -1 when none
+const markedBelow = (mask, index) => {
+  for (let i = index; i >= 0; i--) {
+    if ((mask[i >> 2] & (1 << (i & 3))) !== 0) return i;
+  }
+  return -1;
+};
+
+const isEmptyMask = (mask) => mask.every((digit) => digit === 0);
+
+const isCopyHead = (head, list) =>
+  isListFile(head, COPY_HEAD_FIELDS, list) &&
+  head.copy === true &&
+  isNatural(head.seq) &&
+  head.seq >= 1 &&
+  isDigest(head.hash) &&
+  isNatural(head.period) &&
+  isSortedList(head.bitmaps, isNatural) &&
+  isNatural(head.indexed) &&
+  typeof head.salt === 'string' &&
+  INDEX_SALT.test(head.salt);
+
+// Any positions of the block, ascending
+const isCopyBlock = (stored, list, block) => {
+  if (!isListFile(stored, COPY_BLOCK_FIELDS, list)) return false;
+  const items = stored.entries;
+  const isSize = Array.isArray(items) && items.length > 0;
+  if (stored.block !== block || !isSize || items.length > BLOCK_ENTRIES) {
+    return false;
+  }
+  let previous = block * BLOCK_ENTRIES;
+  for (let i = 0; i < items.length; i++) {
+    const entry = items[i];
+    if (!isStoredEntry(entry) || entry.seq <= previous) return false;
+    if (blockOf(entry.seq) !== block) return false;
+    previous = entry.seq;
+  }
+  return true;
+};
+
+const isBitmapFile = (stored, list, bitmap) =>
+  isListFile(stored, BITMAP_FIELDS, list) &&
+  stored.bitmap === bitmap &&
+  typeof stored.mask === 'string' &&
+  BITMAP.test(stored.mask);
+
+const isTrustedHead = (head) =>
+  isPlainObject(head) &&
+  isNatural(head.seq) &&
+  isDigest(head.hash) &&
+  isNatural(head.period);
+
+const isIncoming = (entry) =>
+  isEntryView(entry) &&
+  isRecordId(entry.operation) &&
+  (entry.erased || isJson(entry.content));
+
+// Entries as `read` and `verify` of the owner return them and the head the
+// caller trusts, copied before the caller can change them
+const incomingPage = (page) => {
+  if (!isPlainObject(page) || !isTrustedHead(page.head)) {
+    throw new TypeError('Invalid log head');
+  }
+  const items = page.entries;
+  if (!Array.isArray(items) || items.length > MAX_STORE) {
+    throw new RangeError(`Store up to ${MAX_STORE} entries`);
+  }
+  if (!items.every(isIncoming)) throw new TypeError('Invalid log entry');
+  for (const entry of items) {
+    if (!entry.erased) checkContentSize(entry.content);
+  }
+  const { seq, hash, period } = page.head;
+  const copied = items.map((entry) =>
+    entry.erased
+      ? entryView(entry, '', null, true)
+      : entryView(entry, entry.salt, copyJson(entry.content), false),
+  );
+  return { entries: copied, head: { seq, hash, period } };
+};
+
+const copyRange = (range) => {
+  if (!isPlainObject(range)) throw new TypeError('Invalid entry range');
+  checkSeq(range.first);
+  checkSeq(range.last);
+  if (range.first > range.last) throw new RangeError('Invalid entry range');
+  return { first: range.first, last: range.last };
+};
+
+const isSameEntry = (stored, entry) =>
+  stored.hash === entry.hash &&
+  stored.digest === entry.digest &&
+  stored.operation === entry.operation;
+
+const storedEntry = (entry, body) => ({
+  seq: entry.seq,
+  period: entry.period,
+  prev: entry.prev,
+  skip: entry.skip,
+  digest: entry.digest,
+  hash: entry.hash,
+  operation: entry.operation,
+  body,
+});
+
+// Maximal runs of positions from `first` to `last` without an entry
+const absentRanges = (stored, first, last) => {
+  const ranges = [];
+  let next = first;
+  for (let i = 0; i < stored.length; i++) {
+    const { seq } = stored[i];
+    if (seq > next) ranges.push({ first: next, last: seq - 1 });
+    next = seq + 1;
+  }
+  if (next <= last) ranges.push({ first: next, last });
+  return ranges;
+};
+
+// Contiguous runs of positions
+const runsOf = (views) => {
+  const runs = [];
+  for (let i = 0; i < views.length; i++) {
+    const run = runs.at(-1);
+    const isNext = run && run.at(-1).seq === views[i].seq - 1;
+    if (isNext) run.push(views[i]);
+    else runs.push([views[i]]);
+  }
+  return runs;
+};
+
+const untrusted = (list, reason) => {
+  const message = `Entry log ${list.entity} ${list.scope}: ${reason}`;
+  return codedError('EUNTRUSTED', message);
+};
+
+const untrustedEntry = (list, seq, reason) =>
+  untrusted(list, `entry ${seq}: ${reason}`);
+
+// The owner's list no longer extends what the copy holds
+const rewrittenLog = (list, reason) => {
+  const message = `Entry log ${list.entity} ${list.scope} was rewritten`;
+  return codedError('EREWRITTEN', `${message}: ${reason}`);
+};
+
+const staleHead = (list) => {
+  const message = `Entry log ${list.entity} ${list.scope}: stale head`;
+  return codedError('ECONFLICT', `${message}, the copy has a newer one`);
+};
+
+const notStored = (seq) =>
+  codedError('ENOTFOUND', `Entry ${seq} is not stored in the copy`);
+
+const checkHead = (list, stored, trusted, genesis) => {
+  if (trusted.seq === 0) {
+    const isStart = trusted.hash === genesis && trusted.period === 0;
+    if (!isStart) throw untrusted(list, 'invalid empty head');
+  }
+  if (stored === null) return;
+  if (trusted.seq < stored.seq) throw staleHead(list);
+  const isSame =
+    trusted.hash === stored.hash && trusted.period === stored.period;
+  if (trusted.seq === stored.seq && !isSame) {
+    throw rewrittenLog(list, 'another head at the stored position');
+  }
+  if (trusted.period < stored.period) {
+    throw rewrittenLog(list, 'the head period goes back');
+  }
+};
+
+// Entries by position, newest first. A page and a path read apart may
+// give one entry twice, once erased: the erased one is kept when the
+// sender may erase, else the one with content
+const newestFirst = (list, page, erasures) => {
+  const found = new Map();
+  for (let i = 0; i < page.entries.length; i++) {
+    const entry = page.entries[i];
+    if (entry.seq > page.head.seq) {
+      throw untrustedEntry(list, entry.seq, 'after the trusted head');
+    }
+    const known = found.get(entry.seq);
+    if (known !== undefined && !isSameEntry(known, entry)) {
+      throw untrustedEntry(list, entry.seq, 'given twice, differently');
+    }
+    const isPreferred = entry.erased === erasures;
+    if (known === undefined || isPreferred) found.set(entry.seq, entry);
+  }
+  return [...found.values()].sort((a, b) => b.seq - a.seq);
+};
+
+// A position named by a linked entry: its hash and the newest period an
+// entry there may have
+const expectLink = (list, expected, seq, hash, period) => {
+  if (seq < 1) return;
+  const known = expected.get(seq);
+  if (known === undefined) return void expected.set(seq, { hash, period });
+  if (known.hash !== hash) throw rewrittenLog(list, `links to ${seq} differ`);
+  known.period = Math.min(known.period, period);
+};
+
+// A head that moved on must name the stored head through the given entries:
+// a page down to it or a skip path from the new head
+const checkJoin = (list, expected, head) => {
+  const link = expected.get(head.seq);
+  if (link === undefined) {
+    throw untrusted(list, 'the new head is not linked to the stored head');
+  }
+  if (link.hash !== head.hash) {
+    throw rewrittenLog(list, `entry ${head.seq} is not the stored head`);
+  }
+};
+
+// The copy a device keeps of a list another storage owns: the entries it
+// was given, with holes, under the newest head it was given. Every stored
+// entry is linked to that head, so a copy holds one history. The head and
+// the bitmaps are written before the blocks they cover, so a crash leaves
+// at most a hole. The operation index counts the operations it was given
+// in `indexed`, which only grows. Callers hold the record lock
+class CopyFiles {
+  #files = null;
+  #keys = null;
+
+  constructor(files, keys) {
+    this.#files = files;
+    this.#keys = keys;
+  }
+
+  #indexOf(list, salt) {
+    return new OperationIndex(this.#files, list, salt);
+  }
+
+  async #head(list) {
+    const files = this.#files;
+    const head = await readJsonState(files, list.folder, ENTRY_HEAD);
+    if (head === undefined) return null;
+    if (head?.copy !== true) throw kindError(list, 'not a copy');
+    if (!isCopyHead(head, list)) throw corruptedLog(list, 'head');
+    return head;
+  }
+
+  // Stored entries of a block by position, none when it has no file
+  async #block(list, block, blocks) {
+    const known = blocks.get(block);
+    if (known) return known;
+    const name = blockName(block);
+    const stored = await readJsonState(this.#files, list.folder, name);
+    const found = new Map();
+    if (stored !== undefined) {
+      if (!isCopyBlock(stored, list, block)) {
+        throw corruptedLog(list, `block ${block}`);
+      }
+      const items = stored.entries;
+      for (let i = 0; i < items.length; i++) found.set(items[i].seq, items[i]);
+    }
+    blocks.set(block, found);
+    return found;
+  }
+
+  async #entryAt(list, seq, blocks) {
+    const found = await this.#block(list, blockOf(seq), blocks);
+    return found.get(seq) ?? null;
+  }
+
+  async #mask(list, bitmap, masks) {
+    if (masks.has(bitmap)) return masks.get(bitmap);
+    const name = bitmapName(bitmap);
+    const stored = await readJsonState(this.#files, list.folder, name);
+    let mask = null;
+    if (stored !== undefined) {
+      if (!isBitmapFile(stored, list, bitmap)) {
+        throw corruptedLog(list, `bitmap ${bitmap}`);
+      }
+      mask = readMask(stored.mask);
+    }
+    masks.set(bitmap, mask);
+    return mask;
+  }
+
+  // The newest block at or below `block` marked as holding entries, -1
+  // when none. A mark may outlive its block after a crash, never the
+  // reverse
+  async #storedBelow(list, head, block, masks) {
+    const listed = head.bitmaps;
+    const first = bitmapOf(block);
+    const at = partitionPoint(listed, (bitmap) => bitmap <= first) - 1;
+    for (let i = at; i >= 0; i--) {
+      const bitmap = listed[i];
+      const offset = bitmap * BITMAP_BLOCKS;
+      const top = bitmap === first ? block - offset : BITMAP_BLOCKS - 1;
+      const mask = await this.#mask(list, bitmap, masks);
+      const index = mask === null ? -1 : markedBelow(mask, top);
+      if (index >= 0) return offset + index;
+    }
+    return -1;
+  }
+
+  // A new entry must be named by the trusted head, by `prev` or `skip` of
+  // a newer given entry that is named itself, or by `prev` of the stored
+  // entry after it. Entries are taken newest first, since links only point
+  // back. Stored entries next to it must agree, or the history was
+  // rewritten; nothing is written then
+  async #check(list, sorted, trusted, head, blocks) {
+    const genesis = await entryGenesis(list.entity, list.scope);
+    const expected = new Map();
+    const positions = new Set(sorted.map((entry) => entry.seq));
+    expectLink(list, expected, trusted.seq, trusted.hash, trusted.period);
+    let isJoined = head === null || head.seq === trusted.seq;
+    for (let i = 0; i < sorted.length; i++) {
+      const entry = sorted[i];
+      const { seq } = entry;
+      if (!isJoined && seq <= head.seq) {
+        checkJoin(list, expected, head);
+        isJoined = true;
+      }
+      const problem = await entryProblem(entry, genesis);
+      if (problem !== '') throw untrustedEntry(list, seq, problem);
+      const stored = await this.#entryAt(list, seq, blocks);
+      if (stored !== null && !isSameEntry(stored, entry)) {
+        throw rewrittenLog(list, `entry ${seq} differs from the stored one`);
+      }
+      if (!positions.has(seq + 1)) {
+        const after = await this.#entryAt(list, seq + 1, blocks);
+        if (after) expectLink(list, expected, seq, after.prev, after.period);
+      }
+      const link = expected.get(seq);
+      if (link === undefined && stored === null) {
+        throw untrustedEntry(list, seq, 'not linked to the head or the copy');
+      }
+      if (link !== undefined && link.hash !== entry.hash) {
+        if (stored !== null) throw rewrittenLog(list, `links to ${seq} differ`);
+        throw untrustedEntry(list, seq, 'not the entry its link names');
+      }
+      if (link !== undefined && entry.period > link.period) {
+        throw untrustedEntry(list, seq, 'period goes back');
+      }
+      if (seq === trusted.seq && entry.period !== trusted.period) {
+        throw untrustedEntry(list, seq, 'period differs from the head');
+      }
+      expectLink(list, expected, seq - 1, entry.prev, entry.period);
+      expectLink(list, expected, skipOf(seq), entry.skip, entry.period);
+      if (seq === 1 || positions.has(seq - 1)) continue;
+      const before = await this.#entryAt(list, seq - 1, blocks);
+      if (before !== null && before.hash !== entry.prev) {
+        throw rewrittenLog(list, `entry ${seq} does not follow the copy`);
+      }
+      if (before !== null && before.period > entry.period) {
+        throw untrustedEntry(list, seq, 'period goes back');
+      }
+    }
+    if (!isJoined) checkJoin(list, expected, head);
+  }
+
+  async #bodyOf(list, entry) {
+    if (entry.erased) return null;
+    const plain = { salt: entry.salt, content: entry.content };
+    if (!list.encrypt) return plain;
+    return sealEntry(this.#keys, list, entry.seq, plain);
+  }
+
+  // New entries are added. An erased entry erases its stored copy only
+  // from a sender that may erase, and is stored for a hole only then:
+  // otherwise it is just a link. An erased stored entry never gets its
+  // content back
+  async #merge(list, sorted, blocks, erasures) {
+    const changed = new Set();
+    const created = new Set();
+    const added = [];
+    let erased = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const entry = sorted[i];
+      if (entry.erased && !erasures) continue;
+      const block = blockOf(entry.seq);
+      const found = await this.#block(list, block, blocks);
+      const stored = found.get(entry.seq);
+      const isErasure = stored && stored.body !== null && entry.erased;
+      if (stored && !isErasure) continue;
+      const body = await this.#bodyOf(list, entry);
+      if (found.size === 0) created.add(block);
+      found.set(entry.seq, storedEntry(entry, body));
+      changed.add(block);
+      if (stored) erased++;
+      else added.push(entry);
+    }
+    return { changed, created, added, erased };
+  }
+
+  // Marks new blocks in their bitmaps; a new bitmap joins the head's list
+  async #mark(list, head, created, masks) {
+    const bitmaps = head === null ? [] : head.bitmaps.slice();
+    const marked = new Set();
+    for (const block of created) {
+      const bitmap = bitmapOf(block);
+      let mask = await this.#mask(list, bitmap, masks);
+      if (mask === null) {
+        mask = new Uint8Array(BITMAP_DIGITS);
+        masks.set(bitmap, mask);
+        const at = partitionPoint(bitmaps, (known) => known < bitmap);
+        if (bitmaps[at] !== bitmap) bitmaps.splice(at, 0, bitmap);
+      }
+      markBlock(mask, block - bitmap * BITMAP_BLOCKS, true);
+      marked.add(bitmap);
+    }
+    return { bitmaps, marked };
+  }
+
+  async #writeBlock(list, block, found) {
+    const { entity, scope } = list;
+    const stored = [...found.values()].sort((a, b) => a.seq - b.seq);
+    const value = { entity, scope, block, entries: stored };
+    await writeJsonState(this.#files, list.folder, blockName(block), value);
+  }
+
+  async #writeMask(list, bitmap, mask) {
+    const { entity, scope } = list;
+    const value = { entity, scope, bitmap, mask: maskText(mask) };
+    await writeJsonState(this.#files, list.folder, bitmapName(bitmap), value);
+  }
+
+  // Stored entries, ascending, opened and checked by their links; each run
+  // also by the stored entry after it or the head
+  async #views(list, head, stored, blocks) {
+    const views = [];
+    for (let i = 0; i < stored.length; i++) {
+      views.push(await openEntry(this.#keys, list, stored[i]));
+    }
+    const { entity, scope } = list;
+    const runs = runsOf(views);
+    for (let i = 0; i < runs.length; i++) {
+      const top = runs[i].at(-1).seq;
+      const above = top < head.seq ? top + 1 : 0;
+      const after = above ? await this.#entryAt(list, above, blocks) : null;
+      const hash = above ? after?.prev : head.hash;
+      const result = await verifyEntries(runs[i], { hash, entity, scope });
+      if (!result.valid) {
+        throw corruptedLog(list, `entry ${result.seq}: ${result.reason}`);
+      }
+    }
+    return views;
+  }
+
+  // A missing or damaged bucket of the operation index, read again from
+  // every stored block
+  async #rebuild(list, head, bucket, buckets) {
+    const found = new Map();
+    const masks = new Map();
+    const top = blockOf(head.seq);
+    let block = await this.#storedBelow(list, head, top, masks);
+    while (block >= 0) {
+      const stored = await this.#block(list, block, new Map());
+      for (const entry of stored.values()) {
+        const at = operationBucket(head.salt, entry.operation, buckets);
+        if (at !== bucket) continue;
+        found.set(entry.operation, entry.seq);
+      }
+      block = await this.#storedBelow(list, head, block - 1, masks);
+    }
+    return found;
+  }
+
+  // Everything is checked before the first write; then the operation
+  // index, which only names positions, the head, the bitmaps and the
+  // blocks are written in turn
+  async store(list, page, erasures) {
+    const head = await this.#head(list);
+    if (head === null) await this.#clear(list);
+    const trusted = page.head;
+    const genesis = await entryGenesis(list.entity, list.scope);
+    checkHead(list, head, trusted, genesis);
+    const sorted = newestFirst(list, page, erasures);
+    const blocks = new Map();
+    await this.#check(list, sorted, trusted, head, blocks);
+    const merged = await this.#merge(list, sorted, blocks, erasures);
+    const { changed, created, added, erased } = merged;
+    const masks = new Map();
+    const { bitmaps, marked } = await this.#mark(list, head, created, masks);
+    const isMoved = trusted.seq > (head?.seq ?? 0);
+    const isListed = bitmaps.length !== (head?.bitmaps.length ?? 0);
+    const view = headView(trusted, '');
+    const result = { head: view, added: added.length, erased };
+    if (!isMoved && changed.size === 0) return result;
+    const files = this.#files;
+    const salt = head?.salt ?? createSalt();
+    const index = this.#indexOf(list, salt);
+    const count = head?.indexed ?? 0;
+    const rebuild = (bucket, buckets) =>
+      this.#rebuild(list, head, bucket, buckets);
+    // A drop leaves the index alone: an entry given again at a position
+    // the index names already is not counted again
+    const loaded = new Map();
+    const fresh = [];
+    for (const entry of added) {
+      const { operation } = entry;
+      const seq = await index.lookup(count, operation, rebuild, loaded);
+      if (seq !== entry.seq) fresh.push(entry);
+    }
+    const indexed = count + fresh.length;
+    const writes = await index.plan(
+      count,
+      indexed,
+      fresh,
+      rebuild,
+      null,
+      loaded,
+    );
+    const { entity, scope } = list;
+    const { seq, hash, period } = trusted;
+    const next = {
+      entity,
+      scope,
+      copy: true,
+      seq,
+      hash,
+      period,
+      bitmaps,
+      indexed,
+      salt,
+    };
+    // Each step lands before the next; the files of one step go together
+    await files.protect(async () => {
+      await index.write(writes);
+      if (isMoved || isListed || indexed !== count) {
+        await writeJsonState(files, list.folder, ENTRY_HEAD, next);
+      }
+      const marks = [];
+      for (const bitmap of marked) {
+        marks.push(() => this.#writeMask(list, bitmap, masks.get(bitmap)));
+      }
+      await runAll(marks);
+      const stored = [];
+      for (const block of changed) {
+        stored.push(() => this.#writeBlock(list, block, blocks.get(block)));
+      }
+      await runAll(stored);
+    });
+    return result;
+  }
+
+  async head(list) {
+    const head = await this.#head(list);
+    const genesis = head ? '' : await entryGenesis(list.entity, list.scope);
+    return headView(head, genesis);
+  }
+
+  // The stored entries of the window `EntryLog.read` would return,
+  // ascending, and the ranges of it the copy lacks
+  async read(list, range) {
+    const head = await this.#head(list);
+    const genesis = await entryGenesis(list.entity, list.scope);
+    const view = headView(head, genesis);
+    const { from, to } = pageWindow(range, view.seq);
+    if (from > to) return { entries: [], missing: [], head: view };
+    const blocks = new Map();
+    const stored = [];
+    for (let block = blockOf(from); block <= blockOf(to); block++) {
+      const found = await this.#block(list, block, blocks);
+      for (const entry of found.values()) {
+        if (entry.seq >= from && entry.seq <= to) stored.push(entry);
+      }
+    }
+    const views = await this.#views(list, head, stored, blocks);
+    const missing = absentRanges(stored, from, to);
+    return { entries: views, missing, head: view };
+  }
+
+  // Up to `limit` stored entries before a position, newest first, across
+  // holes
+  async scan(list, range) {
+    const head = await this.#head(list);
+    if (head === null) {
+      const genesis = await entryGenesis(list.entity, list.scope);
+      return { entries: [], head: headView(null, genesis) };
+    }
+    const { before, limit } = range;
+    const top = Math.min(head.seq, (before ?? head.seq + 1) - 1);
+    const masks = new Map();
+    const blocks = new Map();
+    const found = [];
+    const start = top >= 1 ? blockOf(top) : -1;
+    let block = await this.#storedBelow(list, head, start, masks);
+    while (block >= 0 && found.length < limit) {
+      const stored = [...(await this.#block(list, block, blocks)).values()];
+      for (let i = stored.length - 1; i >= 0; i--) {
+        if (found.length === limit) break;
+        if (stored[i].seq <= top) found.push(stored[i]);
+      }
+      block = await this.#storedBelow(list, head, block - 1, masks);
+    }
+    const views = await this.#views(list, head, found.reverse(), blocks);
+    return { entries: views.reverse(), head: headView(head, '') };
+  }
+
+  async find(list, operation) {
+    const head = await this.#head(list);
+    if (head === null) return null;
+    const rebuild = (bucket, buckets) =>
+      this.#rebuild(list, head, bucket, buckets);
+    const index = this.#indexOf(list, head.salt);
+    const seq = await index.lookup(head.indexed, operation, rebuild);
+    if (seq === 0 || seq > head.seq) return null;
+    const entry = await this.#entryAt(list, seq, new Map());
+    if (entry === null || entry.operation !== operation) return null;
+    const view = await openEntry(this.#keys, list, entry);
+    const { entity, scope } = list;
+    const result = await verifyEntries([view], { entity, scope });
+    if (!result.valid) throw corruptedLog(list, `entry ${seq}`);
+    return view;
+  }
+
+  async erase(list, seq) {
+    const head = await this.#head(list);
+    if (head === null || seq > head.seq) throw missingEntry(seq);
+    const block = blockOf(seq);
+    const found = await this.#block(list, block, new Map());
+    const entry = found.get(seq);
+    if (entry === undefined) throw notStored(seq);
+    if (entry.body === null) return false;
+    found.set(seq, storedEntry(entry, null));
+    await this.#files.protect(() => this.#writeBlock(list, block, found));
+    return true;
+  }
+
+  // Stored entries of a range go and leave a hole; the head stays. Blocks
+  // go before their marks, so a mark may outlive a block, never the reverse
+  async drop(list, range) {
+    const head = await this.#head(list);
+    const last = Math.min(range.last, head?.seq ?? 0);
+    if (head === null || range.first > last) return 0;
+    const masks = new Map();
+    const blocks = new Map();
+    const changed = [];
+    const emptied = [];
+    const removed = [];
+    const lowest = blockOf(range.first);
+    let block = await this.#storedBelow(list, head, blockOf(last), masks);
+    while (block >= lowest) {
+      const found = await this.#block(list, block, blocks);
+      const count = removed.length;
+      for (const entry of [...found.values()]) {
+        if (entry.seq < range.first || entry.seq > last) continue;
+        found.delete(entry.seq);
+        removed.push(entry);
+      }
+      if (found.size === 0) emptied.push(block);
+      else if (removed.length > count) changed.push(block);
+      block = await this.#storedBelow(list, head, block - 1, masks);
+    }
+    const cleared = new Set();
+    for (const empty of emptied) {
+      const bitmap = bitmapOf(empty);
+      markBlock(masks.get(bitmap), empty - bitmap * BITMAP_BLOCKS, false);
+      cleared.add(bitmap);
+    }
+    if (removed.length === 0 && cleared.size === 0) return 0;
+    const files = this.#files;
+    const bitmaps = head.bitmaps.slice();
+    await files.protect(async () => {
+      const gone = [];
+      for (const item of changed) {
+        gone.push(() => this.#writeBlock(list, item, blocks.get(item)));
+      }
+      for (const empty of emptied) {
+        gone.push(() => files.remove(list.folder, blockName(empty)));
+      }
+      await runAll(gone);
+      const marks = [];
+      for (const bitmap of cleared) {
+        const mask = masks.get(bitmap);
+        if (!isEmptyMask(mask)) {
+          marks.push(() => this.#writeMask(list, bitmap, mask));
+          continue;
+        }
+        marks.push(() => files.remove(list.folder, bitmapName(bitmap)));
+        bitmaps.splice(bitmaps.indexOf(bitmap), 1);
+      }
+      await runAll(marks);
+      if (bitmaps.length !== head.bitmaps.length) {
+        const next = { ...head, bitmaps };
+        await writeJsonState(files, list.folder, ENTRY_HEAD, next);
+      }
+    });
+    return removed.length;
+  }
+
+  // Files a removed copy left behind: a new copy starts in an empty folder.
+  // A later durable write in the folder makes these removals last
+  async #clear(list) {
+    const files = this.#files;
+    const names = await files.list(list.folder);
+    if (names.length === 0) return 0;
+    await files.protect(async () => {
+      for (let i = 0; i < names.length; i++) {
+        await files.remove(list.folder, names[i], { durable: false });
+      }
+    });
+    return names.length;
+  }
+
+  // The head goes first and durably: after a crash the copy reads as
+  // empty, and the next store or remove clears what is left
+  async remove(list) {
+    const head = await this.#head(list);
+    if (head !== null) {
+      const files = this.#files;
+      await files.protect(() => files.remove(list.folder, ENTRY_HEAD));
+    }
+    const count = await this.#clear(list);
+    return head !== null || count > 0;
+  }
+
+  // The skip path, as in an own list; every entry on it must be stored
+  async verify(list, options) {
+    const head = await this.#head(list);
+    const blocks = new Map();
+    const viewAt = async (seq) => {
+      const entry = await this.#entryAt(list, seq, blocks);
+      if (entry === null) throw notStored(seq);
+      return openEntry(this.#keys, list, entry);
+    };
+    return verifyPath(list, head, options, viewAt);
+  }
+
+  // Files of the copy's folder: head, blocks, bitmaps and the buckets of
+  // its operation index, about one per 128 operations
+  async size(list) {
+    await this.#head(list);
+    const found = await this.#files.measure(list.folder);
+    let count = 0;
+    let bytes = 0;
+    for (let i = 0; i < found.length; i++) {
+      if (found[i].kind !== 'file') continue;
+      count++;
+      bytes += found[i].size;
+    }
+    return { files: count, bytes };
+  }
+}
+
+// A copy of one log entity in one scope that another storage owns. A
+// grant given as `access` selects it by entity and scope: storing needs
+// `write`, erasing, dropping and removing `delete`, everything else `read`
+class EntryCopy {
+  #run = null;
+  #copies = null;
+  #list = null;
+
+  constructor(run, copies, entity, scope) {
+    this.#run = run;
+    this.#copies = copies;
+    this.#list = entryList(entity, scope);
+  }
+
+  get entity() {
+    return this.#list.entity;
+  }
+
+  get scope() {
+    return this.#list.scope;
+  }
+
+  #allow(right, access) {
+    if (access === undefined) return;
+    const { entity, scope } = this.#list;
+    access.assert(right, { entity, scope, id: '' });
+  }
+
+  #read(options, operation) {
+    this.#allow('read', options.access);
+    const isProtected = this.#list.encrypt !== '';
+    return this.#run.read(options.signal, operation, isProtected);
+  }
+
+  #write(right, options, operation) {
+    this.#allow(right, options.access);
+    return this.#run.write(options.signal, operation);
+  }
+
+  // `erasures: true` only for pages of the owner: `erased` is outside the
+  // hash, so any other sender could erase content with it
+  async store(page, options = {}) {
+    const checked = incomingPage(page);
+    const { erasures = false } = options;
+    if (typeof erasures !== 'boolean') throw new TypeError('Invalid erasures');
+    const list = this.#list;
+    const copies = this.#copies;
+    const store = () => copies.store(list, checked, erasures);
+    return this.#write('write', options, store);
+  }
+
+  async head(options = {}) {
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#read(options, () => copies.head(list));
+  }
+
+  async read(options = {}) {
+    const range = pageRange(options);
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#read(options, () => copies.read(list, range));
+  }
+
+  async scan(options = {}) {
+    if (options.after !== undefined) {
+      throw new TypeError('Scan goes back from a position');
+    }
+    const range = pageRange({ before: options.before, limit: options.limit });
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#read(options, () => copies.scan(list, range));
+  }
+
+  async find(operation, options = {}) {
+    if (!isRecordId(operation)) throw new TypeError('Invalid entry operation');
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#read(options, () => copies.find(list, operation));
+  }
+
+  async erase(seq, options = {}) {
+    checkSeq(seq);
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#write('delete', options, () => copies.erase(list, seq));
+  }
+
+  async drop(range, options = {}) {
+    const checked = copyRange(range);
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#write('delete', options, () => copies.drop(list, checked));
+  }
+
+  async verify(options = {}) {
+    const { from, to, hash } = options;
+    if (from !== undefined) checkSeq(from);
+    if (to !== undefined) checkSeq(to);
+    if (from !== undefined && !isDigest(hash)) {
+      throw new TypeError('A path from an entry needs its trusted hash');
+    }
+    const list = this.#list;
+    const copies = this.#copies;
+    const settings = { from, to, hash };
+    return this.#read(options, () => copies.verify(list, settings));
+  }
+
+  async size(options = {}) {
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#read(options, () => copies.size(list));
+  }
+
+  async remove(options = {}) {
+    const list = this.#list;
+    const copies = this.#copies;
+    return this.#write('delete', options, () => copies.remove(list));
+  }
+}
 
 // binary-encryption.js
 
@@ -11828,6 +15579,7 @@ const BINARY_BLOCK = 1024 * 1024;
 const BINARY_HASHES = 4;
 const BINARY_HASH_KINDS = ['sha256', 'tree'];
 const BINARY_TREE_LEAF = 64 * 1024;
+const BINARY_GC_OPTIONS = ['signal', 'references', 'draftsBefore'];
 
 const binaryMissing = () => codedError('ENOTFOUND', 'Binary is unavailable');
 
@@ -12090,6 +15842,13 @@ const binaryDisjointRanges = (ranges, fragments) => {
   return true;
 };
 
+// When a draft was last written, in ms since the epoch. A receipt kept
+// before the time was saved counts as written long ago
+const binaryReceiptTime = (value) => {
+  const { time = 0 } = value;
+  return isNatural(time) ? time : null;
+};
+
 // A manifest-bound draft confirms whole chunks and keeps unverified pieces
 // apart as fragments.
 const binaryReceipt = (value, manifest, namespace, body) => {
@@ -12097,7 +15856,9 @@ const binaryReceipt = (value, manifest, namespace, body) => {
   const isSize = size === null || isNatural(size);
   const isBounded =
     isSize && isNatural(length) && (size === null || length <= size);
-  const isFormat = value.version === BINARY_VERSION && isBounded;
+  const time = binaryReceiptTime(value);
+  const isFormat =
+    value.version === BINARY_VERSION && isBounded && time !== null;
   const isChunk = binaryIsChunkSize(chunkSize);
   const isHash = isChunk && binaryCheckHash(hash, chunkSize);
   if (!isFormat || !isHash) {
@@ -12120,7 +15881,7 @@ const binaryReceipt = (value, manifest, namespace, body) => {
     throw codedError('ECORRUPT', 'Invalid binary receipt');
   }
   const fields = { hash, size, length, chunkSize, manifest };
-  return { namespace, body, ...fields, ranges, fragments };
+  return { namespace, body, ...fields, ranges, fragments, time };
 };
 
 const binaryDescriptor = (text, ref) => {
@@ -12488,13 +16249,16 @@ const binaryReadReceipt = async (
   return binaryReceipt(value, manifest, namespace, id);
 };
 
+// Every write of a draft rewrites its receipt, which so keeps the time of
+// the last one at no extra cost
 const binaryWriteReceipt = (files, receipt, signal) => {
   const { namespace, body, hash, size, length, chunkSize } = receipt;
   const { manifest, ranges, fragments } = receipt;
   const checksum = manifest === null ? null : manifestChecksums.get(manifest);
   if (checksum === undefined) throw new Error('Binary manifest is missing');
   const value = { version: BINARY_VERSION, hash, size, length, chunkSize };
-  const state = { ...value, manifest: checksum, ranges, fragments };
+  const time = Date.now();
+  const state = { ...value, manifest: checksum, ranges, fragments, time };
   const folder = binaryFolder(namespace, 'pending');
   return writeJsonState(files, folder, `${body}.json`, state, { signal });
 };
@@ -12505,6 +16269,14 @@ const binaryRemoveReceipt = async (files, namespace, body) => {
   await files.remove(binaryFolder(namespace, 'pending'), `${body}.json`);
   const folder = binaryFolder(namespace, 'manifests');
   await files.remove(folder, `${body}.json`).catch(() => {});
+};
+
+// The time of a receipt read without its lock, or null for one that is
+// gone or cannot be read: collection then leaves the draft alone
+const binaryDraftTime = async (files, namespace, body) => {
+  const folder = binaryFolder(namespace, 'pending');
+  const value = await readJsonOrNull(files, folder, `${body}.json`);
+  return isPlainObject(value) ? binaryReceiptTime(value) : null;
 };
 
 const binaryHasReceipt = async (files, namespace, body) => {
@@ -12567,7 +16339,8 @@ const binaryPublish = (files, receipt, rechunk, signal) => {
   return files.lock(key, 'exclusive', protect, { signal });
 };
 
-const binaryDropSealed = (files, descriptor, options) => {
+// A pinned body stays, so does one a draft still names
+const binaryDropSealed = (files, descriptor) => {
   const { namespace, body } = descriptor;
   const ref = binaryRefOf(descriptor);
   const drop = async (isFree) => {
@@ -12575,15 +16348,9 @@ const binaryDropSealed = (files, descriptor, options) => {
     const current = await binaryReadDescriptor(files, ref);
     if (current === null || current.body !== body) return 'missing';
     const name = binaryFileName(ref);
-    if (options.protectPin) {
-      const pin = await files.read(binaryFolder(namespace, 'pins'), name);
-      if (pin !== undefined) return 'pinned';
-    }
-    if (options.remoteAvailable) {
-      const isAvailable = await options.remoteAvailable(binaryRefOf(current));
-      if (isAvailable !== true) return 'local-only';
-    }
-    // The held locks keep what was read; the callback stays outside
+    const pin = await files.read(binaryFolder(namespace, 'pins'), name);
+    if (pin !== undefined) return 'pinned';
+    // The held locks keep what was read
     const remove = async () => {
       if (await binaryHasReceipt(files, namespace, body)) return 'busy';
       await files.remove(binaryFolder(namespace, 'sealed'), name);
@@ -13855,21 +17622,15 @@ class BinaryStore {
     return result;
   }
 
-  async #drop(ref, options) {
+  async #drop(ref) {
     this.#check();
     const found = await this.#find(binaryReference(ref));
     if (found === null) return false;
     const files = this.#files;
-    const status = await binaryDropSealed(files, found, options);
+    const status = await binaryDropSealed(files, found);
     if (status === 'busy') throw binaryBusy();
     if (status === 'pinned') {
       throw codedError('ECONFLICT', 'Pinned binary cannot be evicted');
-    }
-    if (status === 'local-only') {
-      throw codedError(
-        'EUNAVAILABLE',
-        'Eviction requires an available remote copy',
-      );
     }
     return status === 'removed';
   }
@@ -13882,35 +17643,40 @@ class BinaryStore {
         'Eviction requires an available remote copy',
       );
     }
-    const drop = () => this.#drop(ref, { protectPin: true, remoteAvailable });
-    return this.#files.lock('records', 'exclusive', drop);
+    // The callback may wait for the network or read the storage, so it runs
+    // without a lock; remove() checks the pin and the body again under it
+    this.#check();
+    const found = await this.#find(binaryReference(ref));
+    if (found === null) return false;
+    const current = binaryRefOf(found);
+    const name = binaryFileName(current);
+    const pins = binaryFolder(found.namespace, 'pins');
+    const pin = await this.#files.read(pins, name);
+    if (pin !== undefined) {
+      throw codedError('ECONFLICT', 'Pinned binary cannot be evicted');
+    }
+    const isAvailable = await remoteAvailable(current);
+    if (isAvailable !== true) {
+      throw codedError(
+        'EUNAVAILABLE',
+        'Eviction requires an available remote copy',
+      );
+    }
+    return this.remove(ref);
   }
 
   async remove(ref) {
-    const drop = () => this.#drop(ref, { protectPin: true });
+    const drop = () => this.#drop(ref);
     return this.#files.lock('records', 'exclusive', drop);
   }
 
   async discard(options) {
     this.#check();
     const { namespace, id } = options;
-    const bodies = binaryFolder(namespace, 'bodies');
+    binaryFolder(namespace, 'bodies');
     if (!isUuid(id)) throw new TypeError('Invalid binary id');
     const key = binaryMutationKey(namespace, id);
-    // A body published before its receipt was retired stays published
-    const remove = async () => {
-      const files = this.#files;
-      const receipt = await binaryReadReceipt(files, namespace, id);
-      if (receipt === null) return 'missing';
-      const current =
-        receipt.manifest === null
-          ? null
-          : await binaryReadDescriptor(files, binaryRefOf(receipt));
-      await binaryRemoveReceipt(files, namespace, id);
-      this.#context.hashed.delete(key);
-      if (current?.body !== id) await files.binary.remove(bodies, id);
-      return 'removed';
-    };
+    const remove = () => this.#removeDraft(namespace, id, () => false);
     const exclusive = (isFree) => {
       if (!isFree) return 'busy';
       const protect = () => this.#files.protect(remove);
@@ -13922,25 +17688,88 @@ class BinaryStore {
     return status === 'removed';
   }
 
+  // Under the draft's locks, unless `keep` holds for its receipt. The
+  // receipt goes first, so a crash leaves at most a body or a manifest
+  // that collection reclaims, never a receipt without its bytes. A body
+  // published before its receipt was retired stays published
+  async #removeDraft(namespace, id, keep) {
+    const files = this.#files;
+    const receipt = await binaryReadReceipt(files, namespace, id);
+    if (receipt === null) return 'missing';
+    if (keep(receipt)) return 'kept';
+    const current =
+      receipt.manifest === null
+        ? null
+        : await binaryReadDescriptor(files, binaryRefOf(receipt));
+    await binaryRemoveReceipt(files, namespace, id);
+    this.#context.hashed.delete(binaryMutationKey(namespace, id));
+    if (current?.body !== id) {
+      await files.binary.remove(binaryFolder(namespace, 'bodies'), id);
+    }
+    return 'removed';
+  }
+
+  // A draft that no handle holds and nobody wrote to since `before`. Its
+  // time is read again under its locks: a transfer that resumed meanwhile
+  // keeps it, and one that resumes later finds no draft
+  #dropStale(namespace, id, before) {
+    const files = this.#files;
+    const isFresh = (receipt) => receipt.time >= before;
+    const remove = async () => {
+      try {
+        return await this.#removeDraft(namespace, id, isFresh);
+      } catch (error) {
+        if (error?.code === 'ECORRUPT') return 'invalid';
+        throw error;
+      }
+    };
+    const mutate = (isFree) => (isFree ? files.protect(remove) : 'busy');
+    const retain = (isFree) => {
+      if (!isFree) return 'busy';
+      return files.tryLock(binaryMutationKey(namespace, id), mutate);
+    };
+    return files.tryLock(binaryRetentionKey(namespace, id), retain);
+  }
+
+  // One receipt at a time, so memory grows only with the listing
+  async #sweepDrafts(namespace, before, signal) {
+    const files = this.#files;
+    const names = await files.list(binaryFolder(namespace, 'pending'));
+    const removed = [];
+    for (let i = 0; i < names.length; i++) {
+      signal?.throwIfAborted();
+      const id = jsonStem(names[i]);
+      if (!isUuid(id)) continue;
+      const time = await binaryDraftTime(files, namespace, id);
+      if (time === null || time >= before) continue;
+      const status = await this.#dropStale(namespace, id, before);
+      if (status === 'removed') removed.push(id);
+    }
+    return removed;
+  }
+
   // One mark set of identity keys from the caller, one sweep. Listing order
   // matters (bodies, receipts, descriptors): publication writes the
   // descriptor before it retires the receipt, so a live body is seen in one
   // of the later lists. Only marking and dropping unreferenced descriptors
-  // must exclude record writes; orphans depend on that order alone
-  async gc(namespace, mark, options = {}) {
+  // must exclude record writes; orphans depend on that order alone.
+  // `prepare`, when given, runs before the collection takes its locks, so
+  // the caller can mark most of what it keeps while writers go on.
+  // `draftsBefore` also removes drafts left since then; with an empty
+  // `references` list nothing is marked and only drafts go
+  async gc(namespace, mark, options = {}, prepare = null) {
     this.#check();
     if (typeof mark !== 'function') {
       throw new TypeError('Binary collection requires a reference scan');
     }
-    if (
-      !isPlainObject(options) ||
-      Object.keys(options).some(
-        (key) => key !== 'signal' && key !== 'references',
-      )
-    ) {
+    const isOptions =
+      isPlainObject(options) &&
+      Object.keys(options).every((key) => BINARY_GC_OPTIONS.includes(key));
+    const isDrafts = isOptions && Object.hasOwn(options, 'draftsBefore');
+    if (!isOptions || (isDrafts && !isNatural(options.draftsBefore))) {
       throw new TypeError('Invalid binary collection options');
     }
-    const { signal, references } = options;
+    const { signal, references, draftsBefore } = options;
     binaryFolder(namespace, 'sealed');
     let selected = null;
     if (Object.hasOwn(options, 'references')) {
@@ -13954,9 +17783,11 @@ class BinaryStore {
       }
     }
     signal?.throwIfAborted();
-    if (selected?.size === 0) {
+    const isSealed = selected?.size !== 0;
+    if (!isSealed && !isDrafts) {
       return { removed: [], orphans: [], busy: [], invalid: [] };
     }
+    if (isSealed && prepare) await prepare(namespace);
     const collect = async () => {
       signal?.throwIfAborted();
       const referenced = new Set(await mark(namespace));
@@ -13971,13 +17802,16 @@ class BinaryStore {
     // Sweeps of the same namespace also need consistent removal reports.
     const sweep = async () => {
       const options = { signal };
-      const found = await this.#files.lock(
-        'records',
-        'shared',
-        collect,
-        options,
-      );
-      return this.#sweep(namespace, found, signal);
+      const result = isSealed
+        ? await this.#sweep(
+            namespace,
+            await this.#files.lock('records', 'shared', collect, options),
+            signal,
+          )
+        : { removed: [], orphans: [], busy: [], invalid: [] };
+      if (!isDrafts) return result;
+      const drafts = await this.#sweepDrafts(namespace, draftsBefore, signal);
+      return { ...result, drafts };
     };
     return this.#files.lock(`binary:gc:${namespace}`, 'exclusive', sweep, {
       signal,
@@ -14021,7 +17855,7 @@ class BinaryStore {
       if (found === null) continue;
       live.add(found.body);
       if (referenced.has(key)) continue;
-      const status = await binaryDropSealed(files, found, { protectPin: true });
+      const status = await binaryDropSealed(files, found);
       if (status === 'removed') {
         result.removed.push(binaryRefOf(found));
       }
@@ -17481,6 +21315,2287 @@ class Checkpoints {
   }
 }
 
+// periods.js
+
+const PERIODS_FOLDER = 'periods';
+const PERIOD_STATE = 'state.json';
+const PERIOD_RECORDS = 'periods/records';
+const PERIOD_CHILDREN = 'periods/children';
+const PERIOD_CHANGES = 'periods/changed';
+const PERIOD_MARKS = 'periods/marks';
+const PERIOD_TREE = 'periods/tree';
+const PERIOD_CHECK_TREE = 'periods/check';
+const PERIOD_CHECK = 'check.json';
+const PERIOD_DOMAIN = 'gs:period:1';
+// Erasure waits until the period of this level that holds the entry is
+// closed, or of the nearest level the node produces
+const PERIOD_ERASE_LEVEL = 'hour';
+// A clock that moves forward by more than a day from the time the node
+// trusts holds the periods until an administrator confirms it
+const CLOCK_GAP_MS = 86400000;
+const PERIOD_DAY_MS = 86400000;
+const PERIOD_TIMER_SLACK_MS = 1000;
+const PERIOD_TIMER_MAX_MS = 3600000;
+// Levels nest: each is made from the records of the one before it. `ms`
+// levels are aligned to the Unix epoch, `months` levels to UTC months from
+// year 0. A record names its level, so adding a level below or above keeps
+// every record valid
+const PERIOD_TABLE = Object.freeze([
+  Object.freeze({ name: '5m', ms: 300000, months: 0 }),
+  Object.freeze({ name: 'hour', ms: 3600000, months: 0 }),
+  Object.freeze({ name: 'day', ms: 86400000, months: 0 }),
+  Object.freeze({ name: 'month', ms: 0, months: 1 }),
+  Object.freeze({ name: 'year', ms: 0, months: 12 }),
+]);
+// A page holds 16 nodes of one stored layer: four binary levels apart
+const TREE_FAN = 16;
+const TREE_LAYER = 4;
+const TREE_CACHE = 64;
+const CLOSE_BATCH = 1024;
+const LINK_BLOCKS = 8;
+const MAX_PROBLEMS = 100;
+const RECORD_FIELDS = [
+  'node',
+  'level',
+  'start',
+  'previous',
+  'root',
+  'count',
+  'signerVersion',
+];
+const SIGNED_RECORD = RECORD_FIELDS.concat('signature');
+const CHAIN_FIELDS = ['time', 'size', 'tips', 'versions'];
+const VERSION_FIELDS = ['level', 'start', 'version'];
+const CLOSING_FIELDS = [...CHAIN_FIELDS, 'closing'];
+const MARK_FIELDS = ['entity', 'scope', 'seq', 'mark'];
+const LINK_FIELDS = [
+  'seq',
+  'period',
+  'operation',
+  'prev',
+  'skip',
+  'digest',
+  'hash',
+];
+const PROOF_FIELDS = ['entity', 'scope', 'entries', 'steps'];
+const STEP_FIELDS = ['index', 'path', 'record'];
+
+const damagedPeriods = (what) =>
+  codedError('ECORRUPT', `Period hashes: ${what} is damaged`);
+
+const notCovered = (seq) =>
+  codedError('ENOTFOUND', `Entry ${seq} is not in a closed period yet`);
+
+const periodsRequired = () =>
+  codedError('ECONFLICT', 'The storage keeps period hashes: pass `periods`');
+
+const periodsLate = () =>
+  codedError('ECONFLICT', 'Period hashes start before the first entry');
+
+const closeUnfinished = () =>
+  codedError('EBUSY', 'A period close is unfinished: proofs wait for it');
+
+const normalLevel = (level) => ({
+  name: level?.name,
+  ms: level?.ms ?? 0,
+  months: level?.months ?? 0,
+});
+
+const isLevel = (level) =>
+  isSegment(level.name) &&
+  isNatural(level.ms) &&
+  isNatural(level.months) &&
+  level.ms > 0 !== level.months > 0;
+
+// A fixed level nests in months when it divides a day
+const nestsIn = (inner, outer) => {
+  if (inner.ms > 0 && outer.ms > 0) {
+    return outer.ms > inner.ms && outer.ms % inner.ms === 0;
+  }
+  if (inner.ms > 0) return PERIOD_DAY_MS % inner.ms === 0;
+  if (outer.ms > 0) return false;
+  return outer.months > inner.months && outer.months % inner.months === 0;
+};
+
+const periodLevels = (table) => {
+  if (!Array.isArray(table) || table.length === 0) {
+    throw new TypeError('Invalid period levels');
+  }
+  const levels = table.map(normalLevel);
+  const names = new Set();
+  for (let i = 0; i < levels.length; i++) {
+    const level = levels[i];
+    if (!isLevel(level) || names.has(level.name)) {
+      throw new TypeError(`Invalid period level: ${level.name}`);
+    }
+    names.add(level.name);
+    if (i > 0 && !nestsIn(levels[i - 1], level)) {
+      throw new RangeError(`Level ${level.name} must hold the one before`);
+    }
+  }
+  return Object.freeze(levels.map(Object.freeze));
+};
+
+const levelIndex = (levels, name) => {
+  const index = levels.findIndex((level) => level.name === name);
+  if (index < 0) throw new TypeError(`Unknown period level: ${name}`);
+  return index;
+};
+
+const monthIndexOf = (timeMs) => {
+  const date = new Date(timeMs);
+  return date.getUTCFullYear() * 12 + date.getUTCMonth();
+};
+
+const monthStartOf = (index) => Date.UTC(Math.floor(index / 12), index % 12);
+
+// Start of the UTC period of `level` that holds `timeMs`
+const periodStart = (level, timeMs) => {
+  if (level.ms > 0) return Math.floor(timeMs / level.ms) * level.ms;
+  const index = monthIndexOf(timeMs);
+  return monthStartOf(index - (index % level.months));
+};
+
+const periodEnd = (level, start) => {
+  if (level.ms > 0) return start + level.ms;
+  return monthStartOf(monthIndexOf(start) + level.months);
+};
+
+const recordBody = (record) => ({
+  node: record.node,
+  level: record.level,
+  start: record.start,
+  previous: record.previous,
+  root: record.root,
+  count: record.count,
+  signerVersion: record.signerVersion,
+});
+
+const isRecordBody = (value) =>
+  hasExactKeys(value, RECORD_FIELDS) &&
+  isRecordId(value.node) &&
+  isSegment(value.level) &&
+  isNatural(value.start) &&
+  (value.previous === null || isDigest(value.previous)) &&
+  isDigest(value.root) &&
+  isNatural(value.count) &&
+  value.count > 0 &&
+  isKeyVersion(value.signerVersion);
+
+const isPeriodRecord = (value) =>
+  hasExactKeys(value, SIGNED_RECORD) &&
+  typeof value.signature === 'string' &&
+  isRecordBody(recordBody(value));
+
+const isRecordValue = (value) => isRecordBody(value) || isPeriodRecord(value);
+
+// The value a record is signed and linked by: everything but the signature
+const periodHash = (record) => digest(PERIOD_DOMAIN, recordBody(record));
+
+// Two kinds of leaves: the newest entry of a list, and a whole record
+const listLeaf = (slot, hash) => leafHash(`list:${slot}`, hash);
+
+const recordLeaf = (hash) => leafHash('period', hash);
+
+const recordLeaves = async (bodies) => {
+  const leaves = [];
+  for (let i = 0; i < bodies.length; i++) {
+    leaves.push(await recordLeaf(await periodHash(bodies[i])));
+  }
+  return leaves;
+};
+
+// The end of a record's period by the table of levels, -1 for a level the
+// table does not have
+const recordEnd = (levels, record) => {
+  const level = levels.find((item) => item.name === record.level);
+  return level === undefined ? -1 : periodEnd(level, record.start);
+};
+
+// `publicKey` is a key, or a function of the record and the end of its
+// period that finds the key of its `signerVersion`, such as the one
+// `verifyKeyHistory` returns: null for a version it does not know, false
+// for one replaced before the period ended
+const keyOfRecord = async (record, publicKey, end) => {
+  const isLookup = typeof publicKey === 'function';
+  const key = isLookup ? await publicKey(record, end) : publicKey;
+  return key === false ? false : key || null;
+};
+
+const isRecordSignedWith = async (record, key) => {
+  const hash = await periodHash(record);
+  return verify(key, PERIOD_DOMAIN, hash, record.signature);
+};
+
+// A record of a level the table does not have is refused
+const verifyPeriodRecord = async (record, publicKey, options = {}) => {
+  if (!isPeriodRecord(record)) return false;
+  const levels = periodLevels(options.levels ?? PERIOD_TABLE);
+  const end = recordEnd(levels, record);
+  if (end < 0) return false;
+  const key = await keyOfRecord(record, publicKey, end);
+  return Boolean(key) && isRecordSignedWith(record, key);
+};
+
+// A version the lookup does not know is not a conflict: the client asks
+// for the newer key history
+const signatureProblem = async (record, publicKey, levels) => {
+  if (!isPeriodRecord(record)) return 'Bad signature';
+  const end = recordEnd(levels, record);
+  if (end < 0) return 'Unknown level';
+  const key = await keyOfRecord(record, publicKey, end);
+  if (key === false) return 'Key version replaced before the period';
+  if (key === null) return 'Unknown key version';
+  const isSigned = await isRecordSignedWith(record, key);
+  return isSigned ? '' : 'Bad signature';
+};
+
+const slotOfFolder = (folder) => folder.slice(folder.lastIndexOf('/') + 1);
+
+const listOf = (entity, scope) =>
+  entryList({ name: entity, encrypt: '' }, scope);
+
+const linkView = (entry) => ({
+  seq: entry.seq,
+  period: entry.period,
+  operation: entry.operation,
+  prev: entry.prev,
+  skip: entry.skip,
+  digest: entry.digest,
+  hash: entry.hash,
+});
+
+const isLinkView = (value) =>
+  hasExactKeys(value, LINK_FIELDS) &&
+  isNatural(value.seq) &&
+  value.seq > 0 &&
+  isNatural(value.period) &&
+  isRecordId(value.operation) &&
+  isDigest(value.prev) &&
+  isDigest(value.skip) &&
+  isDigest(value.digest) &&
+  isDigest(value.hash);
+
+const isProofStep = (step) =>
+  hasExactKeys(step, STEP_FIELDS) &&
+  isNatural(step.index) &&
+  Array.isArray(step.path) &&
+  step.path.every(isDigest) &&
+  isRecordValue(step.record);
+
+const isEntryProof = (proof) =>
+  hasExactKeys(proof, PROOF_FIELDS) &&
+  typeof proof.entity === 'string' &&
+  typeof proof.scope === 'string' &&
+  isJson(proof.entity) &&
+  isJson(proof.scope) &&
+  Array.isArray(proof.entries) &&
+  proof.entries.length > 0 &&
+  proof.entries.every(isLinkView) &&
+  Array.isArray(proof.steps) &&
+  proof.steps.length > 0 &&
+  proof.steps.every(isProofStep);
+
+const refusedProof = (reason) => ({
+  valid: false,
+  reason,
+  record: null,
+  proven: null,
+});
+
+// What a proof covers of the entry a caller gives: the whole entry when it
+// carries its content, which must make its digest, otherwise only the link
+// at its position
+const provenPart = async (entry, target) => {
+  if (entry === undefined) return { problem: '', proven: 'link' };
+  const isSame = entry?.seq === target.seq && entry.hash === target.hash;
+  const hash = isSame ? await entryHash(entry) : '';
+  if (hash !== target.hash) {
+    return { problem: 'Proof of another entry', proven: null };
+  }
+  if (entry.erased !== false) return { problem: '', proven: 'link' };
+  const check = await verifyEntries([entry]);
+  if (!check.valid) return { problem: check.reason, proven: null };
+  return { problem: '', proven: 'entry' };
+};
+
+// Each entry of the path is linked by the one before it, newest first
+const pathProblem = async (links) => {
+  for (let i = 0; i < links.length; i++) {
+    const link = links[i];
+    const hash = await entryHash(link);
+    if (hash !== link.hash) return 'Entry hash mismatch';
+    if (i === 0) continue;
+    const newer = links[i - 1];
+    if (linkTo(newer, link) !== link.hash) return 'Entry is not linked';
+    if (link.period > newer.period) return 'Period goes back';
+  }
+  return '';
+};
+
+const isTrustedTop = async (top, options) => {
+  if (options.trusted !== undefined) {
+    const trusted = await periodHash(options.trusted);
+    const hash = await periodHash(top);
+    return trusted === hash;
+  }
+  if (options.publicKey === undefined) return false;
+  const { publicKey, levels } = options;
+  return verifyPeriodRecord(top, publicKey, { levels });
+};
+
+// A proof from a node, checked without a storage: the skip-link path from
+// the newest entry of the list in a period down to the entry, the path of
+// that list's leaf to the root of the period's record, then the path of
+// each record in the record that merged it. The last record is trusted as
+// `trusted`, a record the client keeps, or by a signature of `publicKey`
+const verifyEntryProof = async (proof, options = {}) => {
+  if (!isEntryProof(proof)) return refusedProof('Invalid proof');
+  const { entity, scope, entries: links, steps } = proof;
+  const problem = await pathProblem(links);
+  if (problem !== '') return refusedProof(problem);
+  const { problem: refused, proven } = await provenPart(
+    options.entry,
+    links.at(-1),
+  );
+  if (refused !== '') return refusedProof(refused);
+  const newest = links[0];
+  if (newest.period > steps[0].record.start) {
+    return refusedProof('Entry is newer than its period');
+  }
+  const slot = slotOfFolder(listOf(entity, scope).folder);
+  let leaf = await listLeaf(slot, newest.hash);
+  for (let i = 0; i < steps.length; i++) {
+    const { index, path, record } = steps[i];
+    const { root, count: size } = record;
+    const isIncluded = await verifyInclusion({ leaf, index, size, path, root });
+    if (!isIncluded) return refusedProof('Not included in the period');
+    leaf = await recordLeaf(await periodHash(record));
+  }
+  const top = steps.at(-1).record;
+  const isTrusted = await isTrustedTop(top, options);
+  if (!isTrusted) return refusedProof('Untrusted period record');
+  return { valid: true, reason: '', record: top, proven };
+};
+
+const comparison = (status, record, reason) => ({ status, record, reason });
+
+// The bodies a node gives for a merged record: its own records of the
+// level below in the record's period, in order, each naming the one before
+// it as `previous`, that make the record's root
+const isChildrenOf = async (bodies, record, parent, child) => {
+  const isList = Array.isArray(bodies) && bodies.every(isRecordBody);
+  if (!isList || bodies.length !== record.count) return false;
+  const leaves = [];
+  let before = null;
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    const isInside =
+      body.node === record.node &&
+      body.level === child.name &&
+      periodStart(parent, body.start) === record.start;
+    if (!isInside) return false;
+    const isNext =
+      before === null ||
+      (body.start > before.start && body.previous === before.hash);
+    if (!isNext) return false;
+    const hash = await periodHash(body);
+    before = { start: body.start, hash };
+    leaves.push(await recordLeaf(hash));
+  }
+  const root = await merkleRoot(leaves);
+  return root === record.root;
+};
+
+const coverOf = (levels, received, record, end) =>
+  received.find(
+    (item) =>
+      item.level !== record.level &&
+      item.start <= record.start &&
+      end <= recordEnd(levels, item),
+  );
+
+// Goes down from `cover` through the bodies the node gives, one level at
+// a time, to the period of the kept record, which must be there unchanged.
+// Null when it is, or when the node keeps no bodies further down
+const followMerge = async (levels, children, cover, record, hash) => {
+  const end = recordEnd(levels, record);
+  const bottom = levels.findIndex((level) => level.name === record.level);
+  let depth = levels.findIndex((level) => level.name === cover.level);
+  let parent = cover;
+  while (depth > bottom) {
+    const bodies = await children(parent);
+    if (bodies === null) return null;
+    const below = levels[depth - 1];
+    const isMerged = await isChildrenOf(bodies, parent, levels[depth], below);
+    if (!isMerged) {
+      return comparison('unverifiable', parent, 'Invalid children');
+    }
+    depth--;
+    const body = bodies.find(
+      (item) => item.start <= record.start && end <= recordEnd(levels, item),
+    );
+    if (body === undefined) {
+      return comparison('conflict', record, 'Merged without the record');
+    }
+    parent = body;
+  }
+  const merged = await periodHash(parent);
+  if (merged === hash) return null;
+  return comparison('conflict', record, 'Merged another record');
+};
+
+// Records of each level in order of their periods
+const recordsByLevel = (records) => {
+  const byLevel = Map.groupBy(records, (record) => record?.level);
+  for (const group of byLevel.values()) {
+    group.sort((a, b) => a.start - b.start);
+  }
+  return byLevel;
+};
+
+// The records a node gives are its own and signed, and a node gives every
+// record of a level from the oldest it keeps on: in order of their periods
+// each names the one before it as `previous`
+const receivedProblem = async (byLevel, node, publicKey, levels) => {
+  for (const group of byLevel.values()) {
+    for (let i = 0; i < group.length; i++) {
+      const record = group[i];
+      const problem = await signatureProblem(record, publicKey, levels);
+      if (problem !== '') return comparison('unverifiable', record, problem);
+      if (record.node !== node) {
+        return comparison('unverifiable', record, 'Record of another node');
+      }
+      const before = i === 0 ? null : await periodHash(group[i - 1]);
+      if (i > 0 && record.previous !== before) {
+        const reason = 'Not linked to the record before';
+        return comparison('unverifiable', record, reason);
+      }
+    }
+  }
+  return null;
+};
+
+// Records a client kept against those a node gives now: each kept record
+// must still be there unchanged, or inside a larger record that merged it.
+// `children(record)` asks the node for the bodies a merged record was made
+// from; a node keeps them beside its retained records, and a kept record
+// whose merge cannot be followed further down is not refused
+const comparePeriodRecords = async (kept, received, options = {}) => {
+  const isLists = Array.isArray(kept) && Array.isArray(received);
+  if (!isLists) throw new TypeError('Invalid period records');
+  const levels = periodLevels(options.levels ?? PERIOD_TABLE);
+  const { publicKey, children = null } = options;
+  const node = kept[0]?.node ?? received[0]?.node;
+  const byLevel = recordsByLevel(received);
+  const refused = await receivedProblem(byLevel, node, publicKey, levels);
+  if (refused !== null) return refused;
+  const byPeriod = new Map();
+  let newest = -1;
+  for (let i = 0; i < received.length; i++) {
+    const record = received[i];
+    byPeriod.set(`${record.level}:${record.start}`, record);
+    newest = Math.max(newest, recordEnd(levels, record));
+  }
+  let isSame = kept.length === received.length;
+  for (let i = 0; i < kept.length; i++) {
+    const record = kept[i];
+    const hash = await periodHash(record);
+    const present = byPeriod.get(`${record.level}:${record.start}`);
+    if (present !== undefined) {
+      const presentHash = await periodHash(present);
+      if (presentHash === hash) continue;
+      return comparison('conflict', record, 'Another record of the period');
+    }
+    isSame = false;
+    // A level that names no record before its oldest one starts again
+    const first = byLevel.get(record.level)?.[0];
+    if (first?.previous === null && first.start > record.start) {
+      return comparison('conflict', record, 'The level starts again');
+    }
+    const end = recordEnd(levels, record);
+    if (end < 0) return comparison('unverifiable', record, 'Unknown level');
+    if (end > newest) return comparison('rollback', record, 'Period is gone');
+    const cover = coverOf(levels, received, record, end);
+    if (cover === undefined) {
+      return comparison('conflict', record, 'No record covers the period');
+    }
+    if (children === null) continue;
+    const merge = await followMerge(levels, children, cover, record, hash);
+    if (merge !== null) return merge;
+  }
+  return comparison(isSame ? 'same' : 'extends', null, '');
+};
+
+const markerName = (period, slot) => `${period}-${slot}.json`;
+
+const markerPeriod = (name) => {
+  const period = Number(name.slice(0, name.indexOf('-')));
+  if (!isNatural(period)) throw damagedPeriods(`change marker ${name}`);
+  return period;
+};
+
+// Slots of the lists that changed in each of `periods`, in ascending order
+const markedSlots = (names, periods) => {
+  const marked = new Map(periods.map((period) => [period, []]));
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const slots = marked.get(markerPeriod(name));
+    if (slots === undefined) continue;
+    const slot = name.slice(name.indexOf('-') + 1, -5);
+    if (!isDigest(slot)) throw damagedPeriods(`change marker ${name}`);
+    slots.push(slot);
+  }
+  for (const slots of marked.values()) slots.sort();
+  return marked;
+};
+
+const markName = (start, slot, seq) => `${start}-${slot}-${seq}.json`;
+
+const markStart = (name) => {
+  const start = Number(name.slice(0, name.indexOf('-')));
+  if (!isNatural(start)) throw damagedPeriods(`erase mark ${name}`);
+  return start;
+};
+
+const isMark = (value) =>
+  hasExactKeys(value, MARK_FIELDS) &&
+  typeof value.entity === 'string' &&
+  typeof value.scope === 'string' &&
+  isNatural(value.seq) &&
+  isNatural(value.mark) &&
+  value.mark > value.seq;
+
+const isTip = (tip) =>
+  hasExactKeys(tip, ['start', 'hash']) &&
+  isNatural(tip.start) &&
+  isDigest(tip.hash);
+
+const isVersionStep = (step) =>
+  hasExactKeys(step, VERSION_FIELDS) &&
+  isSegment(step.level) &&
+  isNatural(step.start) &&
+  isKeyVersion(step.version);
+
+// Where the key version of a level changed, in the order of starts: one
+// step per level and rotation
+const withVersion = (versions, record) => {
+  const { level, start, signerVersion: version } = record;
+  const last = versions.findLast((step) => step.level === level);
+  if (last?.version === version) return versions;
+  return versions.concat({ level, start, version });
+};
+
+const versionAt = (versions, level, start) => {
+  const at = (step) => step.level === level && step.start <= start;
+  return versions.findLast(at)?.version ?? 0;
+};
+
+// `closing`: the period whose close changed the tree and is not saved;
+// `versions`: steps of the key version, which records made again need
+const isChainState = (state) => {
+  const isClosing = isPlainObject(state) && Object.hasOwn(state, 'closing');
+  const fields = isClosing ? CLOSING_FIELDS : CHAIN_FIELDS;
+  if (!hasExactKeys(state, fields)) return false;
+  if (isClosing && !isNatural(state.closing)) return false;
+  const { time, size, tips, versions } = state;
+  if (!isNatural(time) || !isNatural(size) || !isPlainObject(tips)) {
+    return false;
+  }
+  if (!Array.isArray(versions) || !versions.every(isVersionStep)) {
+    return false;
+  }
+  const names = Object.keys(tips);
+  for (let i = 0; i < names.length; i++) {
+    if (!isTip(tips[names[i]])) return false;
+  }
+  return true;
+};
+
+const recordStartOf = (name) => {
+  const start = Number(name.slice(0, -5));
+  if (!name.endsWith('.json') || !isNatural(start)) {
+    throw damagedPeriods(`record file ${name}`);
+  }
+  return start;
+};
+
+const isLeafItem = (item) =>
+  Array.isArray(item) &&
+  item.length === 3 &&
+  isDigest(item[0]) &&
+  isNatural(item[1]) &&
+  item[1] > 0 &&
+  isDigest(item[2]);
+
+const isTreePage = (page, height) =>
+  Array.isArray(page) &&
+  page.length <= TREE_FAN &&
+  page.every(height === 0 ? isLeafItem : isDigest);
+
+const byNumber = (a, b) => a - b;
+
+const isEarlier = (a, b) =>
+  a.period < b.period || (a.period === b.period && a.index < b.index);
+
+const heapPush = (heap, item) => {
+  heap.push(item);
+  let at = heap.length - 1;
+  while (at > 0) {
+    const parent = Math.floor((at - 1) / 2);
+    if (!isEarlier(heap[at], heap[parent])) return;
+    const swap = heap[parent];
+    heap[parent] = heap[at];
+    heap[at] = swap;
+    at = parent;
+  }
+};
+
+const heapPop = (heap) => {
+  const top = heap[0];
+  const last = heap.pop();
+  if (heap.length === 0) return top;
+  heap[0] = last;
+  let at = 0;
+  for (;;) {
+    const left = at * 2 + 1;
+    const right = left + 1;
+    let least = at;
+    if (left < heap.length && isEarlier(heap[left], heap[least])) {
+      least = left;
+    }
+    if (right < heap.length && isEarlier(heap[right], heap[least])) {
+      least = right;
+    }
+    if (least === at) return top;
+    const swap = heap[least];
+    heap[least] = heap[at];
+    heap[at] = swap;
+    at = least;
+  }
+};
+
+const periodProblem = (level, period, reason, list = null, seq = 0) => ({
+  level,
+  period,
+  entity: list?.entity ?? '',
+  scope: list?.scope ?? '',
+  seq,
+  reason,
+});
+
+const replayProblem = async (links, entry, cursor, genesis) => {
+  const hash = await entryHash(entry);
+  if (hash !== entry.hash) return 'Entry hash mismatch';
+  if (entry.prev !== cursor.prev) return 'Entry is not linked';
+  const position = skipOf(entry.seq);
+  const skip = position === 0 ? genesis : (await links.at(position)).hash;
+  if (entry.skip !== skip) return 'Skip link mismatch';
+  if (entry.period < cursor.last) return 'Period goes back';
+  if (!isErased(entry)) return '';
+  const mark = entry.body?.mark;
+  const isMarked = isNatural(mark) && mark > entry.seq;
+  return isMarked && mark <= links.head.seq ? '' : 'Erased without a mark';
+};
+
+const compareChildren = async (run, bodies, kept) => {
+  for (let i = 0; i < bodies.length; i++) {
+    const body = bodies[i];
+    const stored = kept.find((item) => item.start === body.start);
+    const hash = await periodHash(body);
+    const storedHash = stored ? await periodHash(stored) : '';
+    if (storedHash === hash) continue;
+    const problem = 'Merged record differs from the entries';
+    run.report.add(periodProblem(body.level, body.start, problem));
+  }
+};
+
+// A storage that keeps period hashes never opens without them: its
+// appends would mark no list as changed
+const loadPeriods = async (files, chain, replica) => {
+  if (chain !== null) {
+    await chain.load(replica);
+    return;
+  }
+  const text = await files.read(PERIODS_FOLDER, PERIOD_STATE);
+  if (text !== undefined) throw periodsRequired();
+};
+
+// The stored entries of one list, read by their links only: contents stay
+// sealed. Copies of lists of other storages are no part of the periods
+class ListLinks {
+  #files = null;
+  #blocks = new Map();
+  list = null;
+  head = null;
+
+  constructor(files, list, head) {
+    this.#files = files;
+    this.list = list;
+    this.head = head;
+  }
+
+  async #block(block) {
+    const known = this.#blocks.get(block);
+    if (known) return known;
+    const list = this.list;
+    const name = blockName(block);
+    const stored = await readJsonState(this.#files, list.folder, name);
+    if (!isBlock(stored, list, block)) {
+      throw damagedPeriods(`block ${block} of ${list.folder}`);
+    }
+    this.#blocks.set(block, stored.entries);
+    trimOldest(this.#blocks, LINK_BLOCKS);
+    return stored.entries;
+  }
+
+  async at(seq) {
+    const head = this.head;
+    const sealed = head.seq - head.tail.length;
+    if (seq > sealed) return head.tail[seq - sealed - 1];
+    const block = blockOf(seq);
+    const stored = await this.#block(block);
+    return stored[seq - block * BLOCK_ENTRIES - 1];
+  }
+
+  // The newest entry accepted in or before `period`, null before the first
+  async newest(period) {
+    const head = this.head;
+    if (head.period <= period) return this.at(head.seq);
+    let found = null;
+    let low = 1;
+    let high = head.seq;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const entry = await this.at(middle);
+      if (entry.period <= period) {
+        found = entry;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return found;
+  }
+}
+
+const openLinks = async (files, folder) => {
+  const head = await readJsonState(files, folder, ENTRY_HEAD);
+  if (head === undefined || head?.copy === true) return null;
+  const isNamed = typeof head?.entity === 'string';
+  const list = isNamed ? listOf(head.entity, head.scope) : null;
+  if (list === null || list.folder !== folder || !isHead(head, list)) {
+    throw damagedPeriods(`head of ${folder}`);
+  }
+  return new ListLinks(files, list, head);
+};
+
+// A binary Merkle tree with one leaf per list, in the order lists entered
+// the periods, shaped as RFC 9162. Pages of 16 nodes are stored for every
+// fourth binary level: the leaves `[slot, seq, hash]`, then the roots of
+// complete 16-node pages below. Nodes between them are computed from one
+// page, and the right edge of a tree from the complete nodes in it
+class ListTree {
+  #files = null;
+  #folder = '';
+  #pages = new Map();
+
+  constructor(files, folder) {
+    this.#files = files;
+    this.#folder = folder;
+  }
+
+  #location(height, number) {
+    const folder = `${this.#folder}/${height}/${HEX[number % 256]}`;
+    return { folder, name: `${number}.json` };
+  }
+
+  #remember(key, page) {
+    this.#pages.delete(key);
+    this.#pages.set(key, page);
+    trimOldest(this.#pages, TREE_CACHE);
+  }
+
+  // A cached page is shared: a change copies it first
+  async #page(height, number) {
+    const key = `${height}:${number}`;
+    const cached = this.#pages.get(key);
+    if (cached) return cached;
+    const { folder, name } = this.#location(height, number);
+    const stored = await readJsonState(this.#files, folder, name);
+    const page = stored ?? [];
+    if (!isTreePage(page, height)) {
+      throw damagedPeriods(`tree page ${height}/${number}`);
+    }
+    this.#remember(key, page);
+    return page;
+  }
+
+  async #save(height, number, page) {
+    const { folder, name } = this.#location(height, number);
+    await writeJsonState(this.#files, folder, name, page);
+    this.#remember(`${height}:${number}`, page);
+  }
+
+  #indexLocation(slot) {
+    const folder = `${this.#folder}/lists/${slot.slice(0, 2)}`;
+    return { folder, name: `${slot}.json` };
+  }
+
+  // The leaf of a list, -1 when it has none
+  async index(slot) {
+    const { folder, name } = this.#indexLocation(slot);
+    const stored = await readJsonState(this.#files, folder, name);
+    if (stored === undefined) return -1;
+    if (!hasExactKeys(stored, ['index']) || !isNatural(stored.index)) {
+      throw damagedPeriods(`leaf index of ${slot}`);
+    }
+    return stored.index;
+  }
+
+  setIndex(slot, index) {
+    const { folder, name } = this.#indexLocation(slot);
+    return writeJsonState(this.#files, folder, name, { index });
+  }
+
+  async leaf(index) {
+    const page = await this.#page(0, Math.floor(index / TREE_FAN));
+    const item = page[index % TREE_FAN];
+    if (item === undefined) throw damagedPeriods(`tree leaf ${index}`);
+    return { slot: item[0], seq: item[1], hash: item[2] };
+  }
+
+  // One write per page, side by side; new leaves extend a page from its
+  // end
+  async setLeaves(updates) {
+    const pageOf = (item) => Math.floor(item.index / TREE_FAN);
+    const pages = Map.groupBy(updates, pageOf);
+    const writes = [];
+    for (const number of pages.keys()) {
+      const items = pages.get(number).sort((a, b) => a.index - b.index);
+      const page = (await this.#page(0, number)).slice();
+      for (let i = 0; i < items.length; i++) {
+        const { index, slot, seq, hash } = items[i];
+        const position = index % TREE_FAN;
+        if (position > page.length) throw damagedPeriods(`tree leaf ${index}`);
+        page[position] = [slot, seq, hash];
+      }
+      writes.push(() => this.#save(0, number, page));
+    }
+    await runAll(writes);
+  }
+
+  async #layer(height, number) {
+    const page = await this.#page(height, number);
+    if (height > 0) return page;
+    const hashes = [];
+    for (let i = 0; i < page.length; i++) {
+      hashes.push(await listLeaf(page[i][0], page[i][2]));
+    }
+    return hashes;
+  }
+
+  // The stored nodes above the changed leaf pages, layer by layer. A node
+  // is stored once every leaf below it exists
+  async propagate(touched, size) {
+    let numbers = [...touched].sort(byNumber);
+    for (let height = 1; numbers.length > 0; height++) {
+      const span = TREE_FAN ** height;
+      const parents = new Map();
+      for (let i = 0; i < numbers.length; i++) {
+        const number = numbers[i];
+        if ((number + 1) * span > size) continue;
+        const layer = await this.#layer(height - 1, number);
+        if (layer.length !== TREE_FAN) {
+          throw damagedPeriods(`tree page ${height - 1}/${number}`);
+        }
+        const hash = await merkleRoot(layer);
+        const parent = Math.floor(number / TREE_FAN);
+        const changes = parents.get(parent) ?? [];
+        changes.push({ position: number % TREE_FAN, hash });
+        parents.set(parent, changes);
+      }
+      const writes = [];
+      for (const parent of parents.keys()) {
+        const page = (await this.#page(height, parent)).slice();
+        const changes = parents.get(parent);
+        for (let i = 0; i < changes.length; i++) {
+          const { position, hash } = changes[i];
+          if (position > page.length) {
+            throw damagedPeriods(`tree page ${height}/${parent}`);
+          }
+          page[position] = hash;
+        }
+        writes.push(() => this.#save(height, parent, page));
+      }
+      await runAll(writes);
+      numbers = [...parents.keys()];
+    }
+  }
+
+  async #stored(height, index) {
+    const page = await this.#page(height, Math.floor(index / TREE_FAN));
+    const item = page[index % TREE_FAN];
+    if (item === undefined) {
+      throw damagedPeriods(`tree node ${height}/${index}`);
+    }
+    return height === 0 ? listLeaf(item[0], item[2]) : item;
+  }
+
+  // The root of the complete subtree `index` of 2 ** depth leaves
+  async #complete(depth, index) {
+    const height = Math.floor(depth / TREE_LAYER);
+    const width = 2 ** (depth % TREE_LAYER);
+    const hashes = [];
+    for (let i = 0; i < width; i++) {
+      hashes.push(await this.#stored(height, index * width + i));
+    }
+    return merkleRoot(hashes);
+  }
+
+  async #range(start, size) {
+    const depth = Math.log2(size);
+    const isComplete = Number.isInteger(depth) && start % size === 0;
+    if (isComplete) return this.#complete(depth, start / size);
+    const split = splitOf(size);
+    const left = await this.#range(start, split);
+    const right = await this.#range(start + split, size - split);
+    return nodeHash(left, right);
+  }
+
+  root(size) {
+    return size === 0 ? Promise.resolve(MERKLE_EMPTY) : this.#range(0, size);
+  }
+
+  // Siblings from the leaf up, as RFC 9162 inclusion proofs list them
+  async path(index, size) {
+    const siblings = [];
+    let start = 0;
+    let count = size;
+    while (count > 1) {
+      const split = splitOf(count);
+      if (index < start + split) {
+        siblings.push(await this.#range(start + split, count - split));
+        count = split;
+      } else {
+        siblings.push(await this.#range(start, split));
+        start += split;
+        count -= split;
+      }
+    }
+    return siblings.toReversed();
+  }
+
+  // Removes the pages of a tree of `size` leaves, without flushing
+  async clear(size) {
+    const files = this.#files;
+    let count = size;
+    for (let height = 0; count > 0; height++) {
+      const pages = Math.ceil(count / TREE_FAN);
+      for (let number = 0; number < pages; number++) {
+        const { folder, name } = this.#location(height, number);
+        await files.remove(folder, name, { durable: false });
+      }
+      count = Math.floor(count / TREE_FAN);
+    }
+    this.#pages.clear();
+  }
+}
+
+class PeriodReport {
+  problems = [];
+  count = 0;
+
+  add(problem) {
+    this.count++;
+    if (this.problems.length < MAX_PROBLEMS) this.problems.push(problem);
+  }
+}
+
+// A check in steps: what the node had when it started, the replay of the
+// periods so far, the cursor of each list that joined, and where the scan
+// of list folders stopped
+const blankCheck = (id, levels) => ({
+  id,
+  phase: 'replay',
+  limit: -1,
+  size: 0,
+  live: {},
+  retained: new Map(),
+  seen: new Set(),
+  tips: new Map(),
+  groups: levels.map(() => ({ start: -1, bodies: [] })),
+  report: new PeriodReport(),
+  signal: undefined,
+  heap: [],
+  next: null,
+  joined: 0,
+  period: -1,
+  done: -1,
+  updates: [],
+  touched: new Set(),
+  prefix: 0,
+  after: '',
+  scratch: null,
+});
+
+// The heap is not saved: a step after a restart reads it again from the
+// scratch tree and the updates of the period a step left open
+const checkState = (run) => ({
+  id: run.id,
+  phase: run.phase === 'rebuild' ? 'replay' : run.phase,
+  limit: run.limit,
+  size: run.size,
+  live: run.live,
+  retained: [...run.retained],
+  seen: [...run.seen],
+  tips: [...run.tips],
+  groups: run.groups,
+  problems: run.report.problems,
+  count: run.report.count,
+  joined: run.joined,
+  period: run.period,
+  done: run.done,
+  updates: run.updates,
+  prefix: run.prefix,
+  after: run.after,
+});
+
+const CHECK_FIELDS = Object.keys(checkState(blankCheck('', [])));
+
+const isPeriodStart = (value) => Number.isSafeInteger(value) && value >= -1;
+
+const isHashPair = (pair) =>
+  Array.isArray(pair) &&
+  pair.length === 2 &&
+  typeof pair[0] === 'string' &&
+  isDigest(pair[1]);
+
+const isLeafUpdate = (item) =>
+  hasExactKeys(item, ['index', 'slot', 'seq', 'hash']) &&
+  isNatural(item.index) &&
+  isDigest(item.slot) &&
+  isNatural(item.seq) &&
+  isDigest(item.hash);
+
+const isCheckGroup = (group) =>
+  hasExactKeys(group, ['start', 'bodies']) &&
+  isPeriodStart(group.start) &&
+  Array.isArray(group.bodies);
+
+const isCheckState = (state) => {
+  if (!hasExactKeys(state, CHECK_FIELDS)) return false;
+  const { live, retained, seen, tips, groups, updates } = state;
+  const isPhase = state.phase === 'replay' || state.phase === 'stray';
+  const isPlace =
+    isPeriodStart(state.limit) &&
+    isNatural(state.size) &&
+    isNatural(state.joined) &&
+    state.joined <= state.size &&
+    isPeriodStart(state.period) &&
+    isPeriodStart(state.done) &&
+    isNatural(state.prefix) &&
+    typeof state.after === 'string';
+  if (!isPhase || !isPlace || !isPlainObject(live)) return false;
+  if (!Object.values(live).every(isTip)) return false;
+  const isLists =
+    Array.isArray(retained) &&
+    retained.every(isHashPair) &&
+    Array.isArray(seen) &&
+    seen.every((key) => typeof key === 'string') &&
+    Array.isArray(tips) &&
+    tips.every(isHashPair) &&
+    Array.isArray(groups) &&
+    groups.every(isCheckGroup) &&
+    Array.isArray(updates) &&
+    updates.every(isLeafUpdate);
+  return isLists && Array.isArray(state.problems) && isNatural(state.count);
+};
+
+// `valid` holds once the cursor is null
+const checkResult = (run) => {
+  const { count } = run.report;
+  const problems = run.report.problems.slice();
+  const cursor = run.phase === 'done' ? null : run.id;
+  return { valid: cursor === null && count === 0, count, problems, cursor };
+};
+
+// Period hashes of one node of one tier. An append marks its list as
+// changed in its period. When a base period ends, the tree over the newest
+// entry of every list is updated along the paths of changed lists, and its
+// root goes into a signed record; a period without changes has no record.
+// A larger period is made from the records of the level below, which then
+// go. Closes, merges and proofs hold the `periods` lock and take the record
+// lock inside it; appends hold the record lock and never take this one
+class PeriodChain {
+  #files = null;
+  #levels = null;
+  #from = 0;
+  #to = 0;
+  #erase = 0;
+  #node = '';
+  #signer = null;
+  #signing = null;
+  #hooks = null;
+  #tree = null;
+  #state = null;
+  #trusted = 0;
+  #clock = 0;
+  #isHeld = false;
+  #pending = new Set();
+  // Marks made, and those a pass found erased: the first pass looks
+  #marked = 1;
+  #swept = 0;
+  #timer = null;
+  #isStopped = false;
+  #check = null;
+  #checking = Promise.resolve();
+
+  // `hooks`: `now()`, the record lock `write(operation)`, an entry log
+  // `erase(list, seq, mark)`, `emit(name, event)` and the key store `keys`
+  // of the storage
+  constructor(files, options, hooks) {
+    const levels = periodLevels(options.levels ?? PERIOD_TABLE);
+    const from = levelIndex(levels, options.from ?? levels[0].name);
+    const to = levelIndex(levels, options.to ?? levels.at(-1).name);
+    if (to < from) throw new RangeError('Invalid range of period levels');
+    const { node = '' } = options;
+    if (node !== '' && !isRecordId(node)) {
+      throw new TypeError('Invalid period node');
+    }
+    if (!options.signer) throw new TypeError('Period records need a signer');
+    if (typeof hooks.now !== 'function') throw new TypeError('Invalid clock');
+    const hour = levels.findIndex(({ name }) => name === PERIOD_ERASE_LEVEL);
+    this.#files = files;
+    this.#levels = levels;
+    this.#from = from;
+    this.#to = to;
+    this.#erase = hour < 0 ? to : Math.min(Math.max(hour, from), to);
+    this.#node = node;
+    this.#signer = options.signer;
+    this.#hooks = hooks;
+    this.#tree = new ListTree(files, PERIOD_TREE);
+  }
+
+  get #base() {
+    return this.#levels[this.#from];
+  }
+
+  get #eraseLevel() {
+    return this.#levels[this.#erase];
+  }
+
+  #lock(mode, task) {
+    return this.#files.lock('periods', mode, task);
+  }
+
+  async #save(state) {
+    await writeJsonState(this.#files, PERIODS_FOLDER, PERIOD_STATE, state);
+    this.#state = state;
+  }
+
+  #readClock() {
+    const time = this.#hooks.now();
+    if (!Number.isFinite(time) || time < 0) {
+      throw new TypeError('Invalid clock time');
+    }
+    this.#clock = time;
+    return time;
+  }
+
+  // Every period with changes that is not closed yet: the node trusts at
+  // least the newest of them and the time it saved last
+  async load(replica) {
+    if (this.#node === '') this.#node = replica;
+    const files = this.#files;
+    const stored = await readJsonState(files, PERIODS_FOLDER, PERIOD_STATE);
+    const names = await files.list(PERIOD_CHANGES);
+    for (let i = 0; i < names.length; i++) {
+      this.#pending.add(markerPeriod(names[i]));
+    }
+    const time = this.#readClock();
+    if (stored === undefined) {
+      const lists = await files.measure(ENTRIES_FOLDER);
+      if (lists.length > 0 || names.length > 0) throw periodsLate();
+      this.#trusted = time;
+      await this.#save({ time, size: 0, tips: {}, versions: [] });
+      return;
+    }
+    if (!isChainState(stored)) throw damagedPeriods('state');
+    this.#state = stored;
+    const known = Math.max(stored.time, ...this.#pending);
+    const isGap = time - known > CLOCK_GAP_MS;
+    this.#trusted = isGap ? known : Math.max(known, time);
+    if (isGap) this.#hold();
+  }
+
+  // Reported once the caller can listen, as other problems of an open
+  #hold() {
+    this.#isHeld = true;
+    const state = this.#clockState();
+    setTimeout(() => this.#hooks.emit('clock', state), 0);
+  }
+
+  // The time the node trusts: the clock, unless it moved forward by more
+  // than a day; then new entries stay in the last open period and no
+  // period closes until an administrator confirms the clock
+  observe() {
+    const time = this.#readClock();
+    if (this.#isHeld || time <= this.#trusted) return this.#trusted;
+    if (time - this.#trusted <= CLOCK_GAP_MS) {
+      this.#trusted = time;
+      return time;
+    }
+    this.#hold();
+    return this.#trusted;
+  }
+
+  // The time a new version of a key is created at: every period the node
+  // has signed ends by it, so no record is signed by a version that the
+  // key history says was replaced before the record's period
+  keyTime() {
+    return this.#state === null ? this.#readClock() : this.observe();
+  }
+
+  // The base period that new entries are accepted in
+  period() {
+    return periodStart(this.#base, this.observe());
+  }
+
+  #clockState() {
+    const period = periodStart(this.#base, this.#trusted);
+    const tip = this.#state?.tips[this.#base.name];
+    return {
+      node: this.#node,
+      held: this.#isHeld,
+      clock: this.#clock,
+      trusted: this.#trusted,
+      period,
+      closed: tip === undefined ? -1 : tip.start,
+    };
+  }
+
+  state() {
+    this.observe();
+    return this.#clockState();
+  }
+
+  // The administrator accepts the clock as it reads now; a clock behind
+  // the trusted time moves nothing back
+  confirm() {
+    return this.#lock('exclusive', async () => {
+      const time = this.#readClock();
+      this.#trusted = Math.max(this.#trusted, time);
+      this.#isHeld = false;
+      await this.#save({ ...this.#state, time: this.#trusted });
+      await this.#advance();
+      return this.#clockState();
+    });
+  }
+
+  // In the append that first puts a list into `period`, before its head
+  changed(list, period) {
+    const slot = slotOfFolder(list.folder);
+    this.#pending.add(period);
+    const name = markerName(period, slot);
+    return writeJsonState(this.#files, PERIOD_CHANGES, name, {});
+  }
+
+  // The first pass completes a close that a crash interrupted
+  start() {
+    this.#tick();
+  }
+
+  // A key store that is locked fails a signature: the period closes at a
+  // later pass, so that failure is not reported every five minutes. A
+  // storage that is closing fails the record lock
+  async #tick() {
+    this.#timer = null;
+    try {
+      await this.advance();
+    } catch (error) {
+      const isClosing = this.#isStopped || isFilesGone(error);
+      if (!isClosing && !isLockError(error)) this.#hooks.emit('error', error);
+    }
+    if (this.#isStopped) return;
+    const time = this.#hooks.now();
+    const base = this.#base;
+    const end = periodEnd(base, periodStart(base, time));
+    const wait = end - time + PERIOD_TIMER_SLACK_MS;
+    const isWait = Number.isFinite(wait);
+    const due = isWait ? Math.max(wait, 0) : PERIOD_TIMER_MAX_MS;
+    const delay = Math.min(due, PERIOD_TIMER_MAX_MS);
+    // A wake can run a pass beside the timer's: one timer stays
+    if (this.#timer !== null) clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.#tick(), delay);
+    this.#timer.unref?.();
+  }
+
+  // A pass at once, as after an unlock of the key store; the hook that
+  // calls it does not wait for the pass
+  wake() {
+    if (this.#isStopped || this.#state === null) return;
+    if (this.#timer !== null) clearTimeout(this.#timer);
+    this.#timer = null;
+    this.#tick();
+  }
+
+  // A time that is not saved only makes the next open trust an earlier
+  // time, so a failure is reported and the close goes on
+  async stop() {
+    this.#isStopped = true;
+    if (this.#timer !== null) clearTimeout(this.#timer);
+    this.#timer = null;
+    if (this.#state === null) return;
+    const save = () => this.#save({ ...this.#state, time: this.#trusted });
+    try {
+      await this.#lock('exclusive', save);
+    } catch (error) {
+      if (!isFilesGone(error)) this.#hooks.emit('error', error);
+    }
+  }
+
+  // Closes the base periods that ended and have changes, merges the larger
+  // periods that ended, and erases the entries marked in closed periods.
+  // Returns the records made
+  advance() {
+    return this.#lock('exclusive', () => this.#advance());
+  }
+
+  // The time is saved first: after a crash the node trusts at least it, so
+  // no entry enters a period whose close or merge may have begun
+  async #advance() {
+    // In the record lock: every append that took an earlier time is done
+    const time = await this.#hooks.write(() => this.observe());
+    if (time > this.#state.time) await this.#save({ ...this.#state, time });
+    const limit = periodStart(this.#base, time);
+    const published = [];
+    const due = [...this.#pending].filter((period) => period < limit);
+    due.sort(byNumber);
+    // Markers of these periods are all written: one listing serves them
+    const names = due.length > 0 ? await this.#files.list(PERIOD_CHANGES) : [];
+    const marked = markedSlots(names, due);
+    for (let i = 0; i < due.length; i++) {
+      const record = await this.#closeBase(due[i], marked.get(due[i]));
+      if (record !== null) published.push(record);
+      this.#pending.delete(due[i]);
+    }
+    await this.#mergeLevels(limit, published);
+    if (this.#marked !== this.#swept) await this.#eraseMarked();
+    if (published.length > 0) this.#hooks.emit('periods', published);
+    return published;
+  }
+
+  #body(level, start, root, count) {
+    const tip = this.#state.tips[level.name];
+    const previous = tip === undefined ? null : tip.hash;
+    const node = this.#node;
+    return { node, level: level.name, start, previous, root, count };
+  }
+
+  async #readRecord(level, start) {
+    const folder = `${PERIOD_RECORDS}/${level}`;
+    const record = await readJsonState(this.#files, folder, `${start}.json`);
+    if (record === undefined) return null;
+    const isOwn = isPeriodRecord(record) && record.level === level;
+    if (!isOwn || record.start !== start) {
+      throw damagedPeriods(`record ${level} ${start}`);
+    }
+    return record;
+  }
+
+  async #readChildren(level, start) {
+    const folder = `${PERIOD_CHILDREN}/${level}`;
+    const bodies = await readJsonState(this.#files, folder, `${start}.json`);
+    if (bodies === undefined) return null;
+    const isList = Array.isArray(bodies) && bodies.every(isRecordBody);
+    if (!isList) throw damagedPeriods(`children of ${level} ${start}`);
+    return bodies;
+  }
+
+  async #recordStarts(level) {
+    const names = await this.#files.list(`${PERIOD_RECORDS}/${level}`);
+    return names.map(recordStartOf).sort(byNumber);
+  }
+
+  // Closing a period again makes the same body: a record saved before a
+  // crash is kept with its signature and key version
+  async #publish(body) {
+    const stored = await this.#readRecord(body.level, body.start);
+    if (stored !== null) {
+      const { signerVersion } = stored;
+      const hash = await periodHash({ ...body, signerVersion });
+      const storedHash = await periodHash(stored);
+      if (storedHash === hash) return { record: stored, hash };
+      throw damagedPeriods(`record ${body.level} ${body.start}`);
+    }
+    const signer = await this.#signerNow();
+    const signed = await signer.use(async (keys) => {
+      const value = { ...body, signerVersion: keys.version };
+      const hash = await periodHash(value);
+      const signature = await keys.sign(PERIOD_DOMAIN, hash);
+      return { record: { ...value, signature }, hash };
+    });
+    const { record } = signed;
+    const folder = `${PERIOD_RECORDS}/${body.level}`;
+    await writeJsonState(this.#files, folder, `${body.start}.json`, record);
+    return signed;
+  }
+
+  // A key store signer without a fixed version signs each record with the
+  // newest trusted version: the first record after a rotation names it
+  async #signerNow() {
+    const signer = this.#signer;
+    const store = this.#hooks.keys ?? null;
+    if (!signer.isStored || signer.version !== undefined) return signer;
+    if (store === null) return signer;
+    const found = await store.loadPublic(signer.keyId);
+    if (found === null || found.version === this.#signing?.version) {
+      return this.#signing ?? signer;
+    }
+    const { keyId } = signer;
+    const { version } = found;
+    this.#signing = keySigner({ keyId, version }, store);
+    return this.#signing;
+  }
+
+  async #removeMarkers(slots, period) {
+    const files = this.#files;
+    const remove = (slot) => () => {
+      const name = markerName(period, slot);
+      return files.remove(PERIOD_CHANGES, name, { durable: false });
+    };
+    await runAll(slots.map(remove));
+  }
+
+  // The leaves of the lists changed in `period`, written in batches. A
+  // crash anywhere leaves the markers and the state as they were, and the
+  // next pass writes the same leaves, nodes and record. Null when no entry
+  // is in the period
+  async #closeBase(period, slots) {
+    const state = this.#state;
+    const base = this.#base;
+    const files = this.#files;
+    const tip = state.tips[base.name];
+    if (tip !== undefined && tip.start >= period) {
+      await this.#removeMarkers(slots, period);
+      return null;
+    }
+    // A locked key store stops the close before the tree changes, unless
+    // the record was saved before a crash. A close that fails later keeps
+    // proofs back until it is done
+    const saved = await this.#readRecord(base.name, period);
+    if (saved === null) {
+      const signer = await this.#signerNow();
+      await signer.use(() => null);
+    }
+    await this.#save({ ...state, closing: period });
+    const tree = this.#tree;
+    const touched = new Set();
+    let size = state.size;
+    const read = (slot) => async () => {
+      const links = await openLinks(files, listFolder(slot));
+      const entry = links === null ? null : await links.newest(period);
+      if (entry === null || entry.period !== period) return null;
+      const { seq, hash } = entry;
+      return { index: await tree.index(slot), slot, seq, hash };
+    };
+    for (let i = 0; i < slots.length; i += CLOSE_BATCH) {
+      const batch = slots.slice(i, i + CLOSE_BATCH);
+      const found = await runAll(batch.map(read));
+      const updates = found.filter((update) => update !== null);
+      // New lists take the next leaves in the order of slots
+      const joins = [];
+      for (let j = 0; j < updates.length; j++) {
+        const update = updates[j];
+        if (update.index < 0 || update.index >= state.size) {
+          update.index = size++;
+          joins.push(update);
+        }
+        touched.add(Math.floor(update.index / TREE_FAN));
+      }
+      const join =
+        ({ slot, index }) =>
+        () =>
+          tree.setIndex(slot, index);
+      await runAll(joins.map(join));
+      await tree.setLeaves(updates);
+    }
+    if (touched.size === 0) {
+      const { time, size: same, tips: kept, versions } = state;
+      await this.#save({ time, size: same, tips: kept, versions });
+      await this.#removeMarkers(slots, period);
+      return null;
+    }
+    await tree.propagate(touched, size);
+    const root = await tree.root(size);
+    const body = this.#body(base, period, root, size);
+    const { record, hash } = await this.#publish(body);
+    const tips = { ...state.tips, [base.name]: { start: period, hash } };
+    const versions = withVersion(state.versions, record);
+    await this.#save({ time: this.#trusted, size, tips, versions });
+    await this.#removeMarkers(slots, period);
+    return record;
+  }
+
+  // Smallest level first: a larger period is made once every record of
+  // the level below it exists
+  async #mergeLevels(limit, published) {
+    for (let i = this.#from + 1; i <= this.#to; i++) {
+      const level = this.#levels[i];
+      const child = this.#levels[i - 1];
+      const starts = await this.#recordStarts(child.name);
+      const groups = Map.groupBy(starts, (start) => periodStart(level, start));
+      for (const parent of groups.keys()) {
+        if (periodEnd(level, parent) > limit) continue;
+        const group = groups.get(parent);
+        const record = await this.#merge(level, child, parent, group);
+        if (record !== null) published.push(record);
+      }
+    }
+  }
+
+  // The larger record and the bodies it was made from are saved before the
+  // smaller records go
+  async #merge(level, child, parent, starts) {
+    const files = this.#files;
+    const tip = this.#state.tips[level.name];
+    let record = null;
+    if (tip === undefined || tip.start < parent) {
+      const bodies = [];
+      for (let i = 0; i < starts.length; i++) {
+        const stored = await this.#readRecord(child.name, starts[i]);
+        bodies.push(recordBody(stored));
+      }
+      const root = await merkleRoot(await recordLeaves(bodies));
+      const body = this.#body(level, parent, root, bodies.length);
+      const folder = `${PERIOD_CHILDREN}/${level.name}`;
+      await writeJsonState(files, folder, `${parent}.json`, bodies);
+      const published = await this.#publish(body);
+      record = published.record;
+      const value = { start: parent, hash: published.hash };
+      const tips = { ...this.#state.tips, [level.name]: value };
+      const versions = withVersion(this.#state.versions, record);
+      await this.#save({ ...this.#state, tips, versions });
+    }
+    const folder = `${PERIOD_RECORDS}/${child.name}`;
+    const remove = (start) => () => files.remove(folder, `${start}.json`);
+    await runAll(starts.map(remove));
+    await this.#pruneChildren(child);
+    return record;
+  }
+
+  // Bodies stay beside every retained record, for clients that compare
+  // the records they kept, and beside the newest record of each level:
+  // the path of a proof from the newest base record passes through those
+  async #pruneChildren(level) {
+    const files = this.#files;
+    const folder = `${PERIOD_CHILDREN}/${level.name}`;
+    const names = await files.list(folder);
+    if (names.length === 0) return;
+    const starts = await this.#recordStarts(level.name);
+    const kept = new Set(starts.map((start) => `${start}.json`));
+    const tip = this.#state.tips[level.name];
+    if (tip !== undefined) kept.add(`${tip.start}.json`);
+    const stale = names.filter((name) => !kept.has(name));
+    const remove = (name) => () =>
+      files.remove(folder, name, { durable: false });
+    await runAll(stale.map(remove));
+  }
+
+  #isClosed(period) {
+    const level = this.#eraseLevel;
+    const tip = this.#state.tips[level.name];
+    return tip !== undefined && tip.start >= periodStart(level, period);
+  }
+
+  #markOf(list, entry) {
+    const start = periodStart(this.#eraseLevel, entry.period);
+    return markName(start, slotOfFolder(list.folder), entry.seq);
+  }
+
+  // In the record lock: an entry of a period that is not closed yet keeps
+  // its content and gets a mark that the close erases; until then the
+  // mark can be taken back. False when it can be erased now
+  async hold(list, entry, mark) {
+    if (this.#isClosed(entry.period)) return false;
+    const { entity, scope } = list;
+    const value = { entity, scope, seq: entry.seq, mark };
+    const name = this.#markOf(list, entry);
+    await writeJsonState(this.#files, PERIOD_MARKS, name, value);
+    this.#marked++;
+    return true;
+  }
+
+  // In the record lock: false when there is no mark or its period closed
+  async release(list, entry) {
+    if (this.#isClosed(entry.period)) return false;
+    const files = this.#files;
+    const name = this.#markOf(list, entry);
+    const text = await files.read(PERIOD_MARKS, name);
+    if (text === undefined) return false;
+    await files.remove(PERIOD_MARKS, name);
+    return true;
+  }
+
+  // Erase calls that saw the earlier state wrote their marks before the
+  // barrier; a failed erasure keeps its mark for the next pass, and so
+  // does a mark made after the list
+  async #eraseMarked() {
+    const files = this.#files;
+    await this.#hooks.write(() => {});
+    const marked = this.#marked;
+    const names = await files.list(PERIOD_MARKS);
+    let waiting = 0;
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (!this.#isClosed(markStart(name))) {
+        waiting++;
+        continue;
+      }
+      try {
+        const mark = await readJsonState(files, PERIOD_MARKS, name);
+        if (!isMark(mark)) throw damagedPeriods(`erase mark ${name}`);
+        const list = listOf(mark.entity, mark.scope);
+        const { seq } = mark;
+        const erase = () => this.#hooks.erase(list, seq, mark.mark);
+        await this.#hooks.write(erase);
+        await files.remove(PERIOD_MARKS, name);
+      } catch (error) {
+        waiting++;
+        this.#hooks.emit('error', error);
+      }
+    }
+    if (waiting === 0) this.#swept = marked;
+  }
+
+  // The public versions of the key the records are signed with; null for a
+  // signer with its own private key
+  keyHistory() {
+    const signer = this.#signer;
+    const store = this.#hooks.keys ?? null;
+    if (!signer.isStored || store === null) return Promise.resolve(null);
+    return store.publicHistory(signer.keyId);
+  }
+
+  // Every retained record, in the order of starts: those of a level from
+  // the oldest one kept on, so each names the one before it, without those
+  // that a merge stopped by a crash left
+  records() {
+    return this.#lock('shared', async () => {
+      const records = [];
+      const { tips } = this.#state;
+      for (let i = this.#to; i >= this.#from; i--) {
+        const { name } = this.#levels[i];
+        const starts = await this.#recordStarts(name);
+        for (let j = 0; j < starts.length; j++) {
+          if (!this.#isRetained(tips, i, starts[j])) continue;
+          records.push(await this.#readRecord(name, starts[j]));
+        }
+      }
+      return records.sort((a, b) => a.start - b.start);
+    });
+  }
+
+  // The bodies the newest record of a level was made from, null for others
+  children(level, start) {
+    if (!isSegment(level) || !isNatural(start)) {
+      throw new TypeError('Invalid period');
+    }
+    return this.#lock('shared', () => this.#keptChildren(level, start));
+  }
+
+  // A record above the base level that is kept, or the newest of its
+  // level, always has its bodies: a missing file is damage
+  async #keptChildren(level, start) {
+    const bodies = await this.#readChildren(level, start);
+    if (bodies !== null) return bodies;
+    const index = this.#levels.findIndex((item) => item.name === level);
+    if (index <= this.#from || index > this.#to) return null;
+    const isTip = this.#state.tips[level]?.start === start;
+    const record = isTip ? null : await this.#readRecord(level, start);
+    if (isTip || record !== null) {
+      throw damagedPeriods(`children of ${level} ${start}`);
+    }
+    return null;
+  }
+
+  // The record of a base period, or the bodies that lead from it to the
+  // retained record that merged it
+  async #chainOf(start) {
+    const chain = [];
+    let at = start;
+    for (let i = this.#from; ; i++) {
+      const level = this.#levels[i];
+      const child = { level: level.name, start: at };
+      const record = await this.#readRecord(level.name, at);
+      if (record !== null) {
+        chain.push({ record, position: -1, siblings: null });
+        return chain;
+      }
+      if (i === this.#to) throw damagedPeriods(`record ${level.name} ${at}`);
+      const parent = this.#levels[i + 1];
+      const parentStart = periodStart(parent, at);
+      const siblings = await this.#readChildren(parent.name, parentStart);
+      const position = (siblings ?? []).findIndex(
+        (body) => body.level === child.level && body.start === child.start,
+      );
+      if (position < 0) throw damagedPeriods(`record ${level.name} ${at}`);
+      chain.push({ record: siblings[position], position, siblings });
+      at = parentStart;
+    }
+  }
+
+  prove(list, seq) {
+    return this.#lock('shared', () => this.#prove(list, seq));
+  }
+
+  // The newest base record covers every entry: the proof starts at the
+  // newest entry of the list in it
+  async #prove(list, seq) {
+    if (this.#state.closing !== undefined) throw closeUnfinished();
+    const { size, tips } = this.#state;
+    const tip = tips[this.#base.name];
+    const slot = slotOfFolder(list.folder);
+    const index = tip === undefined ? -1 : await this.#tree.index(slot);
+    const links = await openLinks(this.#files, list.folder);
+    if (index < 0 || index >= size) {
+      const first = links === null ? null : await links.at(1);
+      const isClosed = tip !== undefined && first?.period <= tip.start;
+      if (isClosed) throw damagedPeriods(`leaf index of ${slot}`);
+      throw notCovered(seq);
+    }
+    // A list that a closed period covers is damage when a file is missing
+    const leaf = await this.#tree.leaf(index);
+    if (leaf.slot !== slot) throw damagedPeriods(`tree leaf ${index}`);
+    if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
+    if (seq > leaf.seq) {
+      if (seq > links.head.seq) throw missingEntry(seq);
+      const entry = await links.at(seq);
+      if (entry.period <= tip.start) throw damagedPeriods(`tree leaf ${index}`);
+      throw notCovered(seq);
+    }
+    const positions = entryPath(leaf.seq, seq);
+    const path = [];
+    for (let i = 0; i < positions.length; i++) {
+      path.push(linkView(await links.at(positions[i])));
+    }
+    const chain = await this.#chainOf(tip.start);
+    const treePath = await this.#tree.path(index, size);
+    const steps = [{ index, path: treePath, record: chain[0].record }];
+    for (let i = 1; i < chain.length; i++) {
+      const { position, siblings } = chain[i - 1];
+      const leaves = await recordLeaves(siblings);
+      const record = chain[i].record;
+      const siblingPath = await inclusionProof(leaves, position);
+      steps.push({ index: position, path: siblingPath, record });
+    }
+    const { entity, scope } = list;
+    const proof = { entity, scope, entries: path, steps };
+    const trusted = steps.at(-1).record;
+    const check = await verifyEntryProof(proof, { trusted });
+    if (!check.valid) throw damagedPeriods(`proof of ${seq}: ${check.reason}`);
+    return proof;
+  }
+
+  // The whole storage: every list in the tree is read in order and checked
+  // link by link, every period is made again from the entries and compared
+  // with the records kept, the bodies beside them and the newest record of
+  // each level. With `limit` a step reads about that many lists, a list
+  // once for each period with its entries and once in the scan, holds the
+  // lock only meanwhile and returns the `cursor` the next step goes on
+  // with, also after a restart; null once the check is done. The records,
+  // the newest ones and the size are taken when the check starts, so
+  // closes, merges, appends and erasures between steps find nothing
+  verify(options = {}) {
+    const { limit = Infinity, cursor = null, signal } = options;
+    const isCount = Number.isSafeInteger(limit) && limit > 0;
+    if (limit !== Infinity && !isCount) {
+      throw new TypeError('Invalid check limit');
+    }
+    if (cursor !== null && typeof cursor !== 'string') {
+      throw new TypeError('Invalid check cursor');
+    }
+    const step = () =>
+      this.#lock('shared', () => this.#verifyStep(cursor, limit, signal));
+    const running = this.#checking.then(step, step);
+    this.#checking = running.catch(() => {});
+    return running;
+  }
+
+  async #verifyStep(cursor, limit, signal) {
+    let run = this.#check;
+    this.#check = null;
+    if (cursor === null) {
+      await this.#dropCheck(run);
+      run = await this.#startCheck(createUuid());
+    } else if (run?.id !== cursor) {
+      run = await this.#resumeCheck(cursor);
+    }
+    run.signal = signal;
+    const isStepped = limit !== Infinity;
+    run = await this.#checkLists(run, { left: limit });
+    if (run.phase === 'done') {
+      await this.#files.remove(PERIODS_FOLDER, PERIOD_CHECK);
+      return checkResult(run);
+    }
+    if (isStepped) {
+      const state = checkState(run);
+      await writeJsonState(this.#files, PERIODS_FOLDER, PERIOD_CHECK, state);
+      this.#check = run;
+    } else {
+      await this.#dropCheck(run);
+    }
+    signal?.throwIfAborted();
+    return checkResult(run);
+  }
+
+  // A rebuilt check whose scratch tree is ahead of its saved state, after
+  // a crash in a step, starts again under the same cursor
+  async #checkLists(start, budget) {
+    let run = start;
+    if (run.phase === 'rebuild') {
+      // Damage that stops the replay leaves only the scan of the lists
+      const isRebuilt = await this.#rebuildCheck(run).catch(async (error) => {
+        if (error?.code !== 'ECORRUPT') throw error;
+        run.report.add(periodProblem(this.#base.name, -1, error.message));
+        await run.scratch.clear(run.size);
+        run.heap = [];
+        run.next = null;
+        run.phase = 'stray';
+        return true;
+      });
+      if (!isRebuilt) {
+        await this.#dropCheck(run);
+        run = await this.#startCheck(run.id);
+        run.signal = start.signal;
+      }
+    }
+    if (run.phase === 'replay') await this.#replaySteps(run, budget);
+    if (run.phase === 'stray') await this.#findStray(run, budget);
+    return run;
+  }
+
+  async #startCheck(id) {
+    const state = this.#state;
+    const tip = state.tips[this.#base.name];
+    const run = {
+      ...blankCheck(id, this.#levels),
+      limit: tip === undefined ? -1 : tip.start,
+      size: state.size,
+      live: state.tips,
+      scratch: new ListTree(this.#files, PERIOD_CHECK_TREE),
+      next: undefined,
+    };
+    run.retained = await this.#retainedHashes(run.report);
+    return run;
+  }
+
+  // A check that is replaced or ends leaves no scratch tree
+  async #dropCheck(run) {
+    const files = this.#files;
+    const stored = await readJsonState(files, PERIODS_FOLDER, PERIOD_CHECK);
+    const size = Math.max(run?.size ?? 0, stored?.size ?? 0);
+    const dropping = run ?? (stored === undefined ? null : stored);
+    if (dropping === null) return;
+    await new ListTree(files, PERIOD_CHECK_TREE).clear(size);
+    if (stored !== undefined) await files.remove(PERIODS_FOLDER, PERIOD_CHECK);
+  }
+
+  async #resumeCheck(id) {
+    const files = this.#files;
+    const stored = await readJsonState(files, PERIODS_FOLDER, PERIOD_CHECK);
+    if (stored?.id !== id) {
+      throw codedError('ENOTFOUND', 'The period check is gone: start again');
+    }
+    if (!isCheckState(stored)) throw damagedPeriods('check');
+    const run = {
+      ...blankCheck(id, this.#levels),
+      ...stored,
+      retained: new Map(stored.retained),
+      seen: new Set(stored.seen),
+      tips: new Map(stored.tips),
+      report: new PeriodReport(),
+      scratch: new ListTree(files, PERIOD_CHECK_TREE),
+    };
+    run.report.problems = stored.problems;
+    run.report.count = stored.count;
+    for (let i = 0; i < run.updates.length; i++) {
+      run.touched.add(Math.floor(run.updates[i].index / TREE_FAN));
+    }
+    if (run.phase === 'replay') run.phase = 'rebuild';
+    return run;
+  }
+
+  // The cursor of each list that joined, from its leaf in the scratch tree
+  // or its update in the period that a step left open, all in the first
+  // step after a restart; false when a leaf is newer than the saved state
+  async #rebuildCheck(run) {
+    const updates = new Map(run.updates.map((item) => [item.index, item]));
+    for (let index = 0; index < run.joined; index++) {
+      run.signal?.throwIfAborted();
+      const update = updates.get(index);
+      const leaf = update === undefined ? run.scratch.leaf(index) : update;
+      const cursor = await this.#cursorAfter(index, await leaf);
+      if (update === undefined && cursor.last > run.done) return false;
+      if (cursor.period !== Infinity) heapPush(run.heap, cursor);
+    }
+    const isLast = run.joined === run.size;
+    const unseen = new PeriodReport();
+    run.next = isLast ? null : await this.#enter(run.joined, null, unseen);
+    run.phase = 'replay';
+    return true;
+  }
+
+  async #cursorAfter(index, known) {
+    const { slot, seq, hash } = known;
+    const links = await openLinks(this.#files, listFolder(slot));
+    if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
+    const entry = await links.at(seq);
+    const following = seq < links.head.seq ? await links.at(seq + 1) : null;
+    const period = following === null ? Infinity : following.period;
+    return {
+      index,
+      slot,
+      seq: seq + 1,
+      period,
+      last: entry.period,
+      prev: hash,
+    };
+  }
+
+  async #replaySteps(run, budget) {
+    const { report } = run;
+    try {
+      if (run.next === undefined) {
+        const isEmpty = run.size === 0;
+        run.next = isEmpty ? null : await this.#enter(0, null, report);
+      }
+      const isEnded = await this.#replay(run, budget);
+      if (!isEnded) return;
+      const live = run.live;
+      const isMerged = (level, start) =>
+        (live[level.name]?.start ?? -1) >= start;
+      await this.#replayFlush(run, isMerged);
+      this.#compareTips(run);
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      report.add(periodProblem(this.#base.name, -1, error.message));
+    }
+    await run.scratch.clear(run.size);
+    run.heap = [];
+    run.next = null;
+    run.phase = 'stray';
+  }
+
+  // A damaged record is a problem; the replay reports it as missing too
+  async #retainedHashes(report) {
+    const retained = new Map();
+    for (let i = this.#from; i <= this.#to; i++) {
+      const { name } = this.#levels[i];
+      const starts = await this.#recordStarts(name);
+      for (let j = 0; j < starts.length; j++) {
+        const start = starts[j];
+        try {
+          const record = await this.#readRecord(name, start);
+          retained.set(`${name}:${start}`, await periodHash(record));
+        } catch (error) {
+          if (error?.code !== 'ECORRUPT') throw error;
+          report.add(periodProblem(name, start, error.message));
+        }
+      }
+    }
+    return retained;
+  }
+
+  #compareTips(run) {
+    const { report } = run;
+    for (let i = this.#from; i <= this.#to; i++) {
+      const { name } = this.#levels[i];
+      const live = run.live[name];
+      const made = run.tips.get(name);
+      if (live?.hash === made) continue;
+      const period = live?.start ?? -1;
+      report.add(periodProblem(name, period, 'Newest record differs'));
+    }
+    for (const key of run.retained.keys()) {
+      if (run.seen.has(key)) continue;
+      const separator = key.indexOf(':');
+      const level = key.slice(0, separator);
+      const period = Number(key.slice(separator + 1));
+      report.add(periodProblem(level, period, 'Record without entries'));
+    }
+  }
+
+  // A list joins the replay at its first period, in the order of leaves
+  async #enter(index, previous, report) {
+    const leaf = await this.#tree.leaf(index);
+    const links = await openLinks(this.#files, listFolder(leaf.slot));
+    if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
+    const first = await links.at(1);
+    const { entity, scope } = links.list;
+    const prev = await entryGenesis(entity, scope);
+    const { slot } = leaf;
+    const period = first.period;
+    const cursor = { index, slot, seq: 1, period, last: 0, prev };
+    const isOrdered =
+      previous === null ||
+      previous.period < period ||
+      (previous.period === period && previous.slot < slot);
+    if (!isOrdered) {
+      const base = this.#base.name;
+      report.add(periodProblem(base, period, 'Leaf order', links.list));
+    }
+    return cursor;
+  }
+
+  // Checks the entries of the list up to the end of `period`; the update
+  // of its leaf, or null when it has no entry in the period
+  async #advanceList(cursor, period, report) {
+    const links = await openLinks(this.#files, listFolder(cursor.slot));
+    if (links === null) {
+      throw damagedPeriods(`list of tree leaf ${cursor.index}`);
+    }
+    const { list, head } = links;
+    const genesis = await entryGenesis(list.entity, list.scope);
+    const base = this.#base.name;
+    let entry = null;
+    cursor.period = Infinity;
+    while (cursor.seq <= head.seq) {
+      const current = await links.at(cursor.seq);
+      if (current.period > period) {
+        cursor.period = current.period;
+        break;
+      }
+      const problem = await replayProblem(links, current, cursor, genesis);
+      if (problem !== '') {
+        const at = current.period;
+        report.add(periodProblem(base, at, problem, list, current.seq));
+      }
+      entry = current;
+      cursor.prev = current.hash;
+      cursor.last = current.period;
+      cursor.seq++;
+    }
+    if (entry === null) return null;
+    const { index, slot } = cursor;
+    return { index, slot, seq: entry.seq, hash: entry.hash };
+  }
+
+  // Every base period is closed again over a scratch tree, one list at a
+  // time; a heap orders the lists by the period of their next entry. A
+  // period's leaves go into the tree once all its lists are read. False
+  // when the budget ends first
+  async #replay(run, budget) {
+    const { heap, report } = run;
+    for (;;) {
+      if (run.period < 0) {
+        const waiting = heap.length > 0 ? heap[0].period : Infinity;
+        const joining = run.next === null ? Infinity : run.next.period;
+        const period = Math.min(waiting, joining);
+        if (period > run.limit) return true;
+        if (budget.left <= 0 || run.signal?.aborted) return false;
+        const isEnded = (level, start) => periodEnd(level, start) <= period;
+        await this.#replayFlush(run, isEnded);
+        run.period = period;
+      }
+      const { period } = run;
+      const isJoining = run.next !== null && run.next.period === period;
+      const isWaiting = heap.length > 0 && heap[0].period === period;
+      if (!isJoining && !isWaiting) {
+        await this.#replayClose(run);
+        continue;
+      }
+      if (budget.left <= 0 || run.signal?.aborted) return false;
+      budget.left--;
+      const cursor = isJoining ? await this.#join(run) : heapPop(heap);
+      const update = await this.#advanceList(cursor, period, report);
+      if (update !== null) {
+        run.updates.push(update);
+        run.touched.add(Math.floor(update.index / TREE_FAN));
+      }
+      if (cursor.period !== Infinity) heapPush(heap, cursor);
+    }
+  }
+
+  async #join(run) {
+    const cursor = run.next;
+    run.joined++;
+    const isLast = run.joined === run.size;
+    run.next = isLast
+      ? null
+      : await this.#enter(run.joined, cursor, run.report);
+    return cursor;
+  }
+
+  async #replayClose(run) {
+    const { scratch, period, joined } = run;
+    await scratch.setLeaves(run.updates);
+    await scratch.propagate(run.touched, joined);
+    const root = await scratch.root(joined);
+    const base = this.#base;
+    const previous = run.tips.get(base.name) ?? null;
+    const node = this.#node;
+    const level = base.name;
+    const count = joined;
+    const signerVersion = versionAt(this.#state.versions, level, period);
+    const fields = { node, level, start: period, previous, root, count };
+    await this.#replayAdd(run, this.#from, { ...fields, signerVersion });
+    run.done = period;
+    run.period = -1;
+    run.updates = [];
+    run.touched = new Set();
+  }
+
+  // A record made again: compared with the record kept for its period, and
+  // added to the open period of the level above
+  async #replayAdd(run, index, body) {
+    const level = this.#levels[index];
+    const hash = await periodHash(body);
+    run.tips.set(level.name, hash);
+    const key = `${level.name}:${body.start}`;
+    const kept = run.retained.get(key);
+    if (kept !== undefined) {
+      run.seen.add(key);
+      if (kept !== hash) {
+        const problem = 'Record differs from the entries';
+        run.report.add(periodProblem(level.name, body.start, problem));
+      }
+    } else if (this.#isRetained(run.live, index, body.start)) {
+      const problem = 'Record is missing';
+      run.report.add(periodProblem(level.name, body.start, problem));
+    }
+    if (index === this.#to) return;
+    const group = run.groups[index + 1];
+    const parent = periodStart(this.#levels[index + 1], body.start);
+    if (group.start !== parent) {
+      group.start = parent;
+      group.bodies = [];
+    }
+    group.bodies.push(body);
+  }
+
+  // A record stays until the level above merges its period
+  #isRetained(tips, index, start) {
+    if (index === this.#to) return true;
+    const parent = this.#levels[index + 1];
+    const merged = tips[parent.name]?.start ?? -1;
+    return merged < periodStart(parent, start);
+  }
+
+  // Makes the larger records that `isDue(level, start)` names, smallest
+  // level first, and compares their bodies with those kept beside them
+  async #replayFlush(run, isDue) {
+    for (let i = this.#from + 1; i <= this.#to; i++) {
+      const level = this.#levels[i];
+      const group = run.groups[i];
+      const { start, bodies } = group;
+      if (bodies.length === 0 || !isDue(level, start)) continue;
+      group.bodies = [];
+      const kept = await this.#readChildren(level.name, start);
+      if (kept !== null) await compareChildren(run, bodies, kept);
+      else await this.#missingChildren(run, level.name, start);
+      const root = await merkleRoot(await recordLeaves(bodies));
+      const previous = run.tips.get(level.name) ?? null;
+      const node = this.#node;
+      const count = bodies.length;
+      const { name } = level;
+      const signerVersion = versionAt(this.#state.versions, name, start);
+      const fields = { node, level: name, start, previous, root, count };
+      await this.#replayAdd(run, i, { ...fields, signerVersion });
+    }
+  }
+
+  // Bodies of a record kept when the check started and still kept now
+  async #missingChildren(run, level, start) {
+    if (!run.retained.has(`${level}:${start}`)) return;
+    const record = await this.#readRecord(level, start);
+    if (record === null) return;
+    const problem = 'Bodies of the record are missing';
+    run.report.add(periodProblem(level, start, problem));
+  }
+
+  // A node accepts no entry after its open period, and the appends of a
+  // list follow its newest entry there
+  async #futureProblem(links, open) {
+    const { head, list } = links;
+    const newest = await links.at(head.seq);
+    const period = Math.max(head.period, newest.period);
+    if (period <= open) return null;
+    const problem = 'Period from the future';
+    return periodProblem(this.#base.name, period, problem, list, head.seq);
+  }
+
+  // Lists with entries in a closed period but without a leaf
+  async #missingProblem(slot, links, limit) {
+    const size = this.#state.size;
+    const index = await this.#tree.index(slot);
+    if (index >= 0 && index < size) return this.#pathProblem(slot, index);
+    const first = await links.at(1);
+    if (first.period > limit) return null;
+    const problem = 'List is missing from the periods';
+    return periodProblem(this.#base.name, first.period, problem, links.list);
+  }
+
+  // The leaf of a list and the stored pages above it lead to the root of
+  // the newest base record, as a proof does; a close stopped halfway has
+  // pages ahead of that record
+  async #pathProblem(slot, index) {
+    const { size, tips, closing } = this.#state;
+    const base = this.#base.name;
+    const tip = tips[base];
+    if (closing !== undefined || tip === undefined) return null;
+    const record = await this.#readRecord(base, tip.start);
+    if (record === null) return null;
+    const leaf = await this.#tree.leaf(index);
+    const path = await this.#tree.path(index, size);
+    const hash = await listLeaf(leaf.slot, leaf.hash);
+    const { root } = record;
+    const proof = { leaf: hash, index, size, path, root };
+    if (leaf.slot === slot) {
+      const isIncluded = await verifyInclusion(proof);
+      if (isIncluded) return null;
+    }
+    return periodProblem(base, tip.start, 'Leaf is not in the newest record');
+  }
+
+  // Every list folder in the order of names, from where a step stopped:
+  // lists of other storages are copies and skipped
+  async #findStray(run, budget) {
+    const files = this.#files;
+    const base = this.#base.name;
+    const open = periodStart(this.#base, this.#trusted);
+    const { report } = run;
+    for (; run.prefix < HEX.length; run.prefix++) {
+      const items = await files.measure(`${ENTRIES_FOLDER}/${HEX[run.prefix]}`);
+      const names = items
+        .filter(({ name, kind }) => kind === 'folder' && isDigest(name))
+        .map(({ name }) => name)
+        .filter((name) => name > run.after)
+        .sort();
+      for (let j = 0; j < names.length; j++) {
+        if (budget.left <= 0 || run.signal?.aborted) return;
+        budget.left--;
+        const name = names[j];
+        run.after = name;
+        try {
+          const links = await openLinks(files, listFolder(name));
+          if (links === null) continue;
+          const late = await this.#futureProblem(links, open);
+          if (late !== null) report.add(late);
+          const missing = await this.#missingProblem(name, links, run.limit);
+          if (missing !== null) report.add(missing);
+        } catch (error) {
+          if (error?.code !== 'ECORRUPT') throw error;
+          report.add(periodProblem(base, -1, error.message));
+        }
+      }
+      run.after = '';
+    }
+    run.phase = 'done';
+  }
+}
+
 // contract.js
 
 const CONTRACT_DOMAIN = 'gs:contract:1';
@@ -19356,6 +25471,20 @@ const CONFLICT_ANNOTATION_KEYS = [
   'kept',
   'since',
 ];
+const REFUSED_FOLDER = 'refused';
+const REFUSED_KEYS = [
+  'id',
+  'entity',
+  'scope',
+  'revision',
+  'code',
+  'message',
+  'peer',
+  'source',
+  'direction',
+  'time',
+];
+const REFUSED_DIRECTIONS = ['pull', 'push'];
 const UNATTENDED_POLICIES = ['automatic', 'keep-both'];
 const INTERACTIVE_POLICIES = ['manual', 'prefer-local', 'prefer-remote'];
 // The side a three-way merge takes at a conflicting path
@@ -19759,22 +25888,65 @@ const conflictPolicyOf = (entity, resolvers) => {
   return { custom: conflicts.custom };
 };
 
-const checkConflictCursor = (cursor) => {
+const checkPageCursor = (cursor) => {
   if (cursor === undefined || cursor === null) return '';
   if (isDigest(cursor)) return cursor;
-  throw new TypeError('Invalid conflict cursor');
+  throw new TypeError('Invalid page cursor');
 };
 
-const checkConflictLimit = (limit = CONFLICT_PAGE) => {
+const checkPageLimit = (limit = CONFLICT_PAGE) => {
   const isLimit =
     Number.isSafeInteger(limit) && limit > 0 && limit <= CONFLICT_MAX_PAGE;
-  if (!isLimit) throw new RangeError('Invalid conflict limit');
+  if (!isLimit) throw new RangeError('Invalid page limit');
   return limit;
+};
+
+// Files `<slot>.json` of a folder in slot order after `cursor`; `load`
+// gives an item or null for one that is gone or damaged
+const slotPage = async (files, folder, query, load) => {
+  const after = checkPageCursor(query.cursor);
+  const size = checkPageLimit(query.limit);
+  const names = await files.list(folder);
+  const slots = [];
+  for (let i = 0; i < names.length; i++) {
+    const slot = jsonStem(names[i]);
+    if (isDigest(slot) && slot > after) slots.push(slot);
+  }
+  const chosen = slots.sort().slice(0, size);
+  const items = [];
+  for (let i = 0; i < chosen.length; i++) {
+    const item = await load(`${chosen[i]}.json`);
+    if (item) items.push(item);
+  }
+  const isFull = chosen.length === size && slots.length > size;
+  return { items, cursor: isFull ? chosen[size - 1] : null };
 };
 
 const matchesConflictQuery = (meta, query) =>
   (query.entity === undefined || query.entity === meta.entity) &&
   (query.scope === undefined || query.scope === meta.scope);
+
+const isText = (value) => typeof value === 'string';
+
+const isRefusedEntry = (entry) =>
+  hasExactKeys(entry, REFUSED_KEYS) &&
+  isRecordId(entry.id) &&
+  isText(entry.entity) &&
+  isText(entry.scope) &&
+  (entry.revision === null || isDigest(entry.revision)) &&
+  isText(entry.code) &&
+  isText(entry.message) &&
+  isText(entry.peer) &&
+  isText(entry.source) &&
+  REFUSED_DIRECTIONS.includes(entry.direction) &&
+  isNatural(entry.time);
+
+// One entry per record and direction: a pull and a push can refuse the
+// same record for different reasons
+const refusedName = async (id, direction) => {
+  const name = await digest('gs:refused:1', [direction, id]);
+  return `${name}.json`;
+};
 
 // Local application code registered at open: never code from a message
 class ConflictResolvers {
@@ -19893,30 +26065,12 @@ class ConflictAnnotations {
     return this.#files.remove(CONFLICTS_FOLDER, `${recordSlot(id)}.json`);
   }
 
-  // A page of annotations in slot order after `cursor`
-  async page(cursor, limit) {
-    const after = checkConflictCursor(cursor);
-    const size = checkConflictLimit(limit);
-    const names = await this.#files.list(CONFLICTS_FOLDER);
-    const slots = [];
-    for (let i = 0; i < names.length; i++) {
-      const slot = jsonStem(names[i]);
-      if (isDigest(slot) && slot > after) slots.push(slot);
-    }
-    const chosen = slots.sort().slice(0, size);
-    const items = [];
-    for (let i = 0; i < chosen.length; i++) {
-      const annotation = await this.#load(`${chosen[i]}.json`);
-      if (annotation) items.push(annotation);
-    }
-    const isFull = chosen.length === size && slots.length > size;
-    return { items, cursor: isFull ? chosen[size - 1] : null };
-  }
-
   // Conflicted records with their flags, `readMeta(id)` giving current
   // metadata or null. A page is bounded by `limit` annotations read
   async list(readMeta, query = {}) {
-    const { items, cursor } = await this.page(query.cursor, query.limit);
+    const load = (name) => this.#load(name);
+    const page = await slotPage(this.#files, CONFLICTS_FOLDER, query, load);
+    const { items, cursor } = page;
     const found = [];
     for (let i = 0; i < items.length; i++) {
       const meta = await readMeta(items[i].id);
@@ -19935,6 +26089,93 @@ class ConflictAnnotations {
       });
     }
     return { items: found, cursor };
+  }
+}
+
+// `refused/<digest>.json`: the last refusal of a record that a pull or a
+// push skipped, without its content. The exchange goes on, so its cursor
+// means "applied or listed here". The entry goes when the record passes
+// later, when a retry no longer finds it offered, or on a dismissal. A
+// damaged entry reads as none
+class RefusedRecords {
+  #files = null;
+
+  constructor(files) {
+    this.#files = files;
+  }
+
+  async #load(name) {
+    const entry = await readJsonOrNull(this.#files, REFUSED_FOLDER, name);
+    return isRefusedEntry(entry) ? entry : null;
+  }
+
+  // `record` is the refused message, `origin` names the session
+  async save(record, error, origin) {
+    const { id, entity, scope, revision } = record ?? {};
+    const isNamed = isRecordId(id) && isText(entity) && isText(scope);
+    if (!isNamed) throw error;
+    const { peer, source, direction } = origin;
+    const entry = {
+      id,
+      entity,
+      scope,
+      revision: isDigest(revision) ? revision : null,
+      code: error.code,
+      message: isText(error.message) ? error.message : '',
+      peer,
+      source,
+      direction,
+      time: Date.now(),
+    };
+    const name = await refusedName(id, direction);
+    const write = () =>
+      writeJsonState(this.#files, REFUSED_FOLDER, name, entry);
+    await this.#files.protect(write);
+    return entry;
+  }
+
+  async remove(id, direction) {
+    const name = await refusedName(id, direction);
+    const remove = () => this.#files.remove(REFUSED_FOLDER, name);
+    return this.#files.protect(remove);
+  }
+
+  // The ids of `ids` that have an entry: one listing for a whole page
+  async listed(ids, direction) {
+    const found = new Set();
+    if (ids.length === 0) return found;
+    const names = new Set(await this.#files.list(REFUSED_FOLDER));
+    if (names.size === 0) return found;
+    for (const id of ids) {
+      const name = await refusedName(id, direction);
+      if (names.has(name)) found.add(id);
+    }
+    return found;
+  }
+
+  async removeMany(ids, direction) {
+    const found = await this.listed(ids, direction);
+    for (const id of found) await this.remove(id, direction);
+  }
+
+  // A damaged entry counts too: it still means the record was refused
+  async has(id, direction) {
+    const name = await refusedName(id, direction);
+    const text = await this.#files.read(REFUSED_FOLDER, name);
+    return text !== undefined;
+  }
+
+  // Entries in name order, filtered by `entity`, `scope`, `source` and
+  // `direction`; a page is bounded by `limit` entries read
+  async list(query = {}) {
+    const load = (name) => this.#load(name);
+    const page = await slotPage(this.#files, REFUSED_FOLDER, query, load);
+    const { source, direction } = query;
+    const matches = (entry) =>
+      matchesConflictQuery(entry, query) &&
+      (source === undefined || source === entry.source) &&
+      (direction === undefined || direction === entry.direction);
+    return { items: page.items.filter(matches), cursor: page.cursor };
   }
 }
 
@@ -20346,6 +26587,14 @@ class ReplicaProgress {
 
 const STATE_FOLDER = 'state';
 const FRONTIER_FILE = 'frontier.json';
+// A record time further ahead of this device is refused, so one forged
+// stamp cannot move the clock of the store towards its limit
+const MAX_AHEAD_MS = 86400000;
+
+const checkTime = (time) => {
+  if (time <= Date.now() + MAX_AHEAD_MS) return;
+  throw codedError('ECLOCK', 'Record time is ahead of the local clock');
+};
 
 const scopeOf = (command, entity, before) =>
   before?.meta.scope ?? command.options.scope ?? entity.scope;
@@ -20431,16 +26680,24 @@ class Publication {
     this.journal = new Journal(files, options);
   }
 
+  // A record stamped ahead, by this device while its clock ran fast, keeps
+  // its order, but the store clock stays within the bound for the others,
+  // also when the device clock went back while the store was open
   tick(latest) {
-    this.#clock = Math.max(this.#clock + 1, Date.now(), latest + 1);
-    return this.#clock;
+    const limit = Date.now() + MAX_AHEAD_MS;
+    const clock = this.#clock <= limit ? this.#clock : Date.now();
+    const next = Math.max(clock + 1, Date.now(), latest + 1);
+    if (next <= limit) this.#clock = next;
+    return next;
   }
 
   get failure() {
     return this.interrupted?.error;
   }
 
-  async openMeta() {
+  // A copy restored from a backup writes under a new replica id: the old
+  // one may have issued stamps, version dots and counters after the backup
+  async openMeta(isRestored = false) {
     const files = this.#files;
     const meta = await readJsonState(files, STATE_FOLDER, 'meta.json');
     if (meta !== undefined) {
@@ -20453,6 +26710,10 @@ class Publication {
       }
       if (meta.format !== RECORD_FORMAT) {
         throw codedError('ECORRUPT', 'Unsupported storage metadata');
+      }
+      if (isRestored) {
+        meta.replica = createUuid();
+        await writeJsonState(files, STATE_FOLDER, 'meta.json', meta);
       }
       this.replica = meta.replica;
       return;
@@ -20516,7 +26777,6 @@ class Publication {
       (frontier.auditBase !== null && !isDigest(frontier.auditBase)) ||
       !Number.isSafeInteger(frontier.seq) ||
       frontier.seq < 1 ||
-      !isNatural(frontier.clock) ||
       !isNatural(frontier.eviction) ||
       frontier.eviction >= frontier.seq ||
       !Array.isArray(frontier.nodes) ||
@@ -20555,7 +26815,12 @@ class Publication {
     const hasEdit = isCommitted && frontier.edit !== undefined;
     const edit = hasEdit ? { id: frontier.id, edit: frontier.edit } : null;
     if (isCommitted && frontier.evicted) this.eviction = frontier.seq;
-    this.#clock = frontier.clock;
+    // A damaged clock starts from the device time: a new stamp is above
+    // every one in the record it changes, so no other record needs it
+    const now = Date.now();
+    const isSane =
+      isNatural(frontier.clock) && frontier.clock <= now + MAX_AHEAD_MS;
+    this.#clock = isSane ? frontier.clock : now;
     const chain = await this.#chain(Boolean(frontier.block));
     const repair = () => this.#repair(frontier, envelope, isCommitted, chain);
     this.block = await this.#files.protect(repair);
@@ -20778,7 +27043,9 @@ const REMOTE_STATUS = {
   ECIPHER: 400,
   ESCHEMA: 422,
   ECONFLICT: 409,
+  EIMMUTABLE: 409,
   EUNIQUE: 409,
+  ECLOCK: 422,
   ELIMIT: 413,
   ENOTFOUND: 404,
   EBUSY: 423,
@@ -20787,6 +27054,21 @@ const REMOTE_STATUS = {
   EUNTRUSTED: 403,
   EDETACHED: 503,
 };
+
+// Codes of a record refused for what it carries: a pull or a push lists it
+// and goes on. Any other failure (a lock, an abort, the files, a race)
+// stops the page
+const REFUSALS = [
+  'EACCESS',
+  'EPROTOCOL',
+  'ESCHEMA',
+  'EIMMUTABLE',
+  'EUNIQUE',
+  'ESCOPE',
+  'EENTITY',
+  'ELIMIT',
+  'ECLOCK',
+];
 
 const SYNC_STORAGE = Symbol('storage synchronization');
 
@@ -21078,6 +27360,11 @@ const PAGE_LIMIT = 128;
 const NODE_PAGE = 64;
 const MAX_SELECTION_IDS = 4096;
 const PAGE_BUDGET = 1024 * 1024;
+// Record headers an inventory page visits, taken or not: a grant that
+// reads little still gets short pages, and writers wait only for one
+const PAGE_VISITS = 256;
+// Builds of a filtered page while the store keeps changing under them
+const FILTER_ATTEMPTS = 8;
 
 const pageSize = (limit) => {
   if (limit === undefined) return PAGE_LIMIT;
@@ -21320,7 +27607,10 @@ const snapshotPage = (storage, cursor, options, guard) => {
     const offered = new Set();
     let bytes = 0;
     const selects = selectionMatcher(selection);
-    const isSelected = (meta) => meta.sync !== 'local' && selects(meta);
+    // A header no rule could let this grant read is passed over unread: a
+    // protected one would need its keys, any one costs a read
+    const isSelected = (meta) =>
+      meta.sync !== 'local' && selects(meta) && access.mayPermit('read', meta);
     const take = async (envelope, entry, next) => {
       access.signal.throwIfAborted();
       const meta = envelope?.meta;
@@ -21360,6 +27650,7 @@ const snapshotPage = (storage, cursor, options, guard) => {
         ? selectedInventory(files, selection.ids, scan)
         : files.scan(scan, true);
       // A scan yields headers with their text, a selection yields envelopes
+      let visits = 0;
       for await (const item of inventory) {
         const { slot, meta, text } = item;
         let envelope = null;
@@ -21368,18 +27659,14 @@ const snapshotPage = (storage, cursor, options, guard) => {
           envelope ??= await files.read(meta.id, text);
         }
         const accepted = await take(envelope, null, { scan: slot, horizon });
-        if (!accepted) {
+        if (!accepted || ++visits === PAGE_VISITS) {
           access.signal.throwIfAborted();
-          return {
-            records,
-            cursor: position,
-            more: true,
-          };
+          return { records, cursor: position, more: true };
         }
       }
       position = horizon;
     }
-    const select = (entry) => !entry.local && selects(entry);
+    const select = (entry) => !entry.local && isSelected(entry);
     const page = await internals.journal.changes(position, select, limit);
     if (page.reset) {
       return {
@@ -21465,14 +27752,23 @@ const filteredPage = async (storage, start, options, guard) => {
     const allowed = await access.canRead(...args);
     if (allowed) records.push(message);
   }
-  await internal.observe(() => {
+  const isCurrent = await internal.observe(() => {
     access.signal.throwIfAborted();
-    if (generation !== internal.sequence()) {
-      throw codedError('ECONFLICT', 'Permissions require a fresh export');
-    }
+    return generation === internal.sequence();
   });
+  if (!isCurrent) return null;
   page.records = records;
   return page;
+};
+
+// A page leaves only when nothing changed since its decisions, so a busy
+// store builds it again with fresh ones
+const settledPage = async (storage, start, options, guard) => {
+  for (let i = 0; i < FILTER_ATTEMPTS; i++) {
+    const page = await filteredPage(storage, start, options, guard);
+    if (page !== null) return page;
+  }
+  throw codedError('ECONFLICT', 'Permissions require a fresh export');
 };
 
 const exportPage = async (storage, cursor, options) => {
@@ -21484,7 +27780,7 @@ const exportPage = async (storage, cursor, options) => {
   const page =
     access.hasReadFilter === false
       ? await snapshotPage(storage, start, options, guard)
-      : await filteredPage(storage, start, options, guard);
+      : await settledPage(storage, start, options, guard);
   if (Object.hasOwn(page.cursor ?? {}, 'scan')) {
     page.cursor = await sealCursor(storage, page.cursor, selection);
   }
@@ -21759,6 +28055,7 @@ const receiveMutable = async (internals, entity, message, before, access) => {
   if (!isMutableDelta(message.state)) {
     throw codedError('EPROTOCOL', 'Invalid delta');
   }
+  checkTime(latestTime(message.state));
   const state = before?.state ?? emptyMutable();
   const previous = mutableData(state);
   const identity = {
@@ -21779,7 +28076,8 @@ const receiveMutable = async (internals, entity, message, before, access) => {
   }
   const data = mutableData(next);
   const isLive = data !== null;
-  if (!isLive) access.assert('delete', identity, previous);
+  // Without data a field rule has nothing to judge: mayPermit decided above
+  if (!isLive && previous !== null) access.assert('delete', identity, previous);
   if (data !== null) {
     validateData(entity, data, previous);
     access.assert('write', identity, data);
@@ -21802,7 +28100,7 @@ const receiveImmutable = async (internals, entity, message, before, access) => {
   await access.validate(meta, value, before?.state ?? null);
   if (before) {
     if (canonical(before.state) !== canonical(value)) {
-      throw codedError('ECONFLICT', 'Immutable record differs');
+      throw codedError('EIMMUTABLE', 'Immutable record differs');
     }
     if (isCurrent(before, entity, message)) return false;
   }
@@ -22084,7 +28382,7 @@ const receiveVersions = async (
   const isOffered = sameHeads(heads, message.heads);
   if (message.proof && !entity.authority && !isOffered) {
     if (sameHeads(heads, previous)) return false;
-    throw codedError('ECONFLICT', 'Signed versions are concurrent');
+    throw codedError('EACCESS', 'Signed versions are concurrent');
   }
   const pending = new Map();
   const load = (hash) => pending.get(hash) ?? stored(hash);
@@ -22857,8 +29155,15 @@ const importPage = async (storage, records, options) => {
   }
   for (const record of records) {
     signal.throwIfAborted();
-    if (!selects(record)) throw accessDenied();
-    await receiveRecord(storage, record, access, signal, options);
+    try {
+      if (!selects(record)) throw accessDenied();
+      await receiveRecord(storage, record, access, signal, options);
+    } catch (error) {
+      // A revoked grant or a closing store denies every record: it stops
+      signal.throwIfAborted();
+      if (!options.refuse || !REFUSALS.includes(error?.code)) throw error;
+      await options.refuse(record, error);
+    }
   }
   return true;
 };
@@ -22970,7 +29275,11 @@ const pushImports = (storage) => {
             'Storage changed during revision import',
           );
         }
-        throw error;
+        // The pusher lists a refused record and goes on; a revoked grant
+        // or a closing store denies every record, so it still stops
+        const isRefusal = REFUSALS.includes(error?.code);
+        if (!isRefusal || entry.signal.aborted) throw error;
+        return { id, more: false, refused: error.code };
       } finally {
         entry.busy = false;
         if (entry.signal.aborted) await drop(entry);
@@ -22989,7 +29298,11 @@ const REMOTE_MESSAGE = {
   ECIPHER: 'Invalid cipher text',
   ESCHEMA: 'Schema violation',
   ECONFLICT: 'Conflict',
+  EIMMUTABLE: 'Conflict',
   EUNIQUE: 'Unique constraint violation',
+  ECLOCK: 'Record time is ahead of the clock',
+  ESCOPE: 'Scope conflict',
+  EENTITY: 'Entity conflict',
   ELIMIT: 'Limit exceeded',
   ENOTFOUND: 'Not found',
   EBUSY: 'Resource is busy',
@@ -23021,6 +29334,9 @@ const CONTRACT_ROUTES = ['invokeContract', 'contractEvidence'];
 const MAX_TIMER = 2 ** 31 - 1;
 // Stale wake checks one client keeps for its filter, oldest dropped first
 const MAX_PENDING_WAKES = 1024;
+
+// A refused pushed record is named in the answer by its public message
+const publicRefusal = (code) => ({ code, message: REMOTE_MESSAGE[code] });
 
 // Resolves when every task has settled or the time has passed
 const settleWithin = async (tasks, ms) => {
@@ -23553,16 +29869,25 @@ const registerStorage = (host, storage, options = {}) => {
         envelope,
       );
       const internal = storage[SYNC_STORAGE];
+      // The rest of a page is applied, and the pusher lists what is named
+      const refused = [];
+      const refuse = (record, error) => {
+        if (!isRecordId(record?.id)) throw error;
+        refused.push({ id: record.id, ...publicRefusal(error.code) });
+      };
       let progress = null;
       if (Array.isArray(message)) {
-        await importPage(storage, message, { access, signal });
+        await importPage(storage, message, { access, signal, refuse });
       } else {
         progress = await revisions.exchange(message, access);
+        const code = progress.refused;
+        if (code) progress = { ...progress, refused: publicRefusal(code) };
       }
       const ack = await internal.observe(() => internal.journal.cursor());
       return encodeMessage(access.cipher, [unit, 'ack', access.token], {
         ack,
         progress,
+        refused,
       });
     }),
     anchor: route(async ({ commitment, evidence }, context, access, signal) => {
@@ -23668,6 +29993,8 @@ const NO_TIMEOUT = { timeout: 0 };
 const RELEASE_TIMEOUT = 2000;
 // Failed cycles in a row a drain runs again for changes made meanwhile
 const DRAIN_FAILURES = 8;
+// Refused records asked for again in one selection
+const RETRY_IDS = 256;
 // Remote calls with an effect: a replaced owner dispatches none of them
 const MUTATING_CALLS = new Set([
   'importPage',
@@ -23683,6 +30010,19 @@ const MUTATING_CALLS = new Set([
 
 const peerFile = async (name) =>
   `${(await digest('gs:index:1', name)).slice(0, 40)}.json`;
+
+// An inventory scan continues with a sealed cursor, a journal with a position
+const isScanCursor = (cursor) => Object.hasOwn(cursor ?? {}, 'continuation');
+
+// The uplink's answer for a pushed record it refused, as an error to list
+const refusalOf = (item) => {
+  const isRefusal =
+    isPlainObject(item) &&
+    REFUSALS.includes(item.code) &&
+    typeof item.message === 'string';
+  if (!isRefusal) throw codedError('EPROTOCOL', 'Invalid push refusal');
+  return codedError(item.code, item.message);
+};
 
 class SyncSession {
   #storage = null;
@@ -23710,6 +30050,12 @@ class SyncSession {
   #timer = null;
   #isDirty = false;
   #stale = null;
+  #refused = null;
+  // The session that refused a record: a name to show, a key to match
+  #origin = null;
+  // A new session asks again for what it refused, and offers again what
+  // the uplink refused: a grant, the schema or a clock may have changed
+  #retries = new Set(['pull', 'push']);
   status = 'attaching';
   reason = '';
 
@@ -23721,6 +30067,7 @@ class SyncSession {
     this.#onClosed = onClosed;
     this.#selection = checkSelection(options.selection ?? {});
     this.#selects = selectionMatcher(this.#selection);
+    this.#refused = new RefusedRecords(storage[SYNC_STORAGE].files);
     if (!options.access?.assert || !options.access.signal) throw accessDenied();
     if (
       options.verifyAnchor &&
@@ -23784,6 +30131,7 @@ class SyncSession {
       this.#selection,
       this.#options.policyId ?? null,
     ]);
+    this.#origin = { peer: String(name), source: this.#uplinkKey };
     const stored = await readJsonState(this.#files, SYNC_FOLDER, this.#file);
     this.#state = stored ?? {
       replica: '',
@@ -24139,44 +30487,144 @@ class SyncSession {
     }
   }
 
-  async #pull() {
-    const { key, token, access } = this.#options;
+  async #revisionNodes(offer, cursor, request) {
+    const { key, token } = this.#options;
     const unit = this.#unit;
-    const revisionNodes = async (offer, cursor, request) => {
-      const envelope = await encodeMessage(
-        key,
-        [unit, 'revision-request', token],
-        { offer, cursor, ...request },
-      );
-      const result = await this.#call('revisionNodes', { envelope });
-      return decodeMessage(key, [unit, 'revision-response', token], result);
+    const envelope = await encodeMessage(
+      key,
+      [unit, 'revision-request', token],
+      { offer, cursor, ...request },
+    );
+    const result = await this.#call('revisionNodes', { envelope });
+    return decodeMessage(key, [unit, 'revision-response', token], result);
+  }
+
+  async #pullPage(cursor, selection) {
+    const { key, token, access } = this.#options;
+    const snapshots = access.needsData;
+    const params = { cursor, selection, snapshots };
+    const encoded = await this.#call('exportPage', params);
+    return decodeMessage(key, [this.#unit, 'pull', token], encoded);
+  }
+
+  async #refuse(record, error, direction) {
+    const origin = { ...this.#origin, direction };
+    const entry = await this.#refused.save(record, error, origin);
+    this.#internals.emit('refused', entry);
+    return entry;
+  }
+
+  // A refused record is listed and the page goes on; a listed one that
+  // passes leaves the list. A delta joins only onto the state it follows,
+  // so a listed record that comes as one is asked for again whole. A stale
+  // replica's conflicts are marked as such (D11.4, D11.9)
+  async #applyPage(records, selection, refused = new Set()) {
+    const ids = records.map((record) => record?.id).filter(isRecordId);
+    const listed = await this.#refused.listed(ids, 'pull');
+    const isPartial = (record) =>
+      record?.kind === 'delta' && listed.has(record.id);
+    const refuse = async (record, error) => {
+      const entry = await this.#refuse(record, error, 'pull');
+      refused.add(entry.id);
     };
+    await importPage(
+      this.#storage,
+      records.filter((r) => !isPartial(r)),
+      {
+        access: this.#options.access,
+        selection,
+        signal: this.signal,
+        revisionNodes: (...args) => this.#revisionNodes(...args),
+        recovery: this.#stale !== null,
+        refuse,
+      },
+    );
+    const whole = [];
+    for (const record of records) {
+      if (!listed.has(record?.id)) continue;
+      if (isPartial(record)) {
+        whole.push(record.id);
+      } else if (!refused.has(record.id)) {
+        await this.#refused.remove(record.id, 'pull');
+      }
+    }
+    if (whole.length > 0) await this.#pullAgain(whole);
+  }
+
+  async #pull() {
+    if (this.#retries.has('pull')) {
+      await this.#retry('pull', (ids) => this.#pullAgain(ids));
+    }
     do {
       const presented = this.#state.pull;
-      const encoded = await this.#call('exportPage', {
-        cursor: presented,
-        selection: this.#selection,
-        snapshots: access.needsData,
-      });
-      const page = await decodeMessage(key, [unit, 'pull', token], encoded);
+      const page = await this.#pullPage(presented, this.#selection);
       // A journal position answered by an inventory scan is past the
       // remote journal's horizon
       const isPosition = isUuid(presented?.epoch);
-      const isScan = Object.hasOwn(page.cursor ?? {}, 'continuation');
-      if (isPosition && isScan) this.#markStale('horizon');
-      // A stale replica's conflicts are marked as such (D11.4, D11.9)
-      await importPage(this.#storage, page.records, {
-        access,
-        selection: this.#selection,
-        signal: this.signal,
-        revisionNodes,
-        recovery: this.#stale !== null,
-      });
+      if (isPosition && isScanCursor(page.cursor)) this.#markStale('horizon');
+      await this.#applyPage(page.records, this.#selection);
       this.#state.pull = page.cursor;
       if (!page.more) return;
       await this.#saveState(this.signal);
     } while (!this.signal.aborted);
     this.signal.throwIfAborted();
+  }
+
+  // The records this session refused in one direction, by id. An entry
+  // leaves the list when its record passes now or is no longer offered
+  async #retry(direction, again) {
+    const { source } = this.#origin;
+    const query = { source, direction, limit: RETRY_IDS };
+    do {
+      const page = await this.#refused.list(query);
+      const ids = page.items.map((entry) => entry.id);
+      if (ids.length > 0) await again(ids);
+      query.cursor = page.cursor;
+    } while (query.cursor !== null);
+    this.#retries.delete(direction);
+  }
+
+  // The inventory gives the current state of each id, and the regular pull
+  // brings what changes later: a journal cursor of this selection is never
+  // presented, so the remote keeps no progress for it
+  async #pullAgain(ids) {
+    const selection = { ...this.#selection, ids };
+    const refused = new Set();
+    let cursor = null;
+    do {
+      const page = await this.#pullPage(cursor, selection);
+      await this.#applyPage(page.records, selection, refused);
+      cursor = page.more && isScanCursor(page.cursor) ? page.cursor : null;
+    } while (cursor !== null);
+    const gone = ids.filter((id) => !refused.has(id));
+    await this.#refused.removeMany(gone, 'pull');
+  }
+
+  // The local state of each id, offered again with a scan cursor, so the
+  // uplink's acknowledged position stays; the regular push sends what
+  // changes later
+  async #pushAgain(ids) {
+    const { access } = this.#options;
+    const selection = { ...this.#selection, ids };
+    const offered = new Set();
+    let cursor = null;
+    do {
+      const options = { access, selection };
+      const page = await exportPage(this.#storage, cursor, options);
+      for (const record of page.records) offered.add(record.id);
+      await this.#pushPage(page);
+      cursor = page.more && isScanCursor(page.cursor) ? page.cursor : null;
+    } while (cursor !== null);
+    const gone = ids.filter((id) => !offered.has(id));
+    await this.#refused.removeMany(gone, 'push');
+  }
+
+  // Asks again for what this session refused, offers again what the
+  // uplink refused, then synchronizes
+  retry() {
+    this.#retries.add('pull');
+    this.#retries.add('push');
+    return this.run();
   }
 
   // The page's key session is checked after the transport encryption,
@@ -24187,7 +30635,7 @@ class SyncSession {
     const envelope = await encodeMessage(key, [unit, 'push', token], message);
     check();
     const response = await this.#call('importPage', { envelope });
-    const { ack, progress } = await decodeMessage(
+    const { ack, progress, refused } = await decodeMessage(
       key,
       [unit, 'ack', token],
       response,
@@ -24201,13 +30649,34 @@ class SyncSession {
       throw codedError('EPROTOCOL', 'Remote publication boundary changed');
     }
     this.#state.remote = ack;
-    return progress;
+    return { progress, refused };
+  }
+
+  // The uplink applied a sent page but the records it names: those are
+  // listed, and the listed ones that passed leave the list
+  async #settlePush(records, refused, listed) {
+    if (!Array.isArray(refused)) {
+      throw codedError('EPROTOCOL', 'Invalid push refusal');
+    }
+    const sent = new Map();
+    for (const record of records) sent.set(record.id, record);
+    const rejected = new Set();
+    for (const item of refused) {
+      const record = sent.get(item?.id);
+      if (!record) throw codedError('EPROTOCOL', 'Invalid push refusal');
+      rejected.add(record.id);
+      await this.#refuse(record, refusalOf(item), 'push');
+    }
+    for (const id of sent.keys()) {
+      const isPassed = listed.has(id) && !rejected.has(id);
+      if (isPassed) await this.#refused.remove(id, 'push');
+    }
   }
 
   // False when the record changed after its offer: the push leaves it to
-  // the next cycle, which exports the change
-  async #pushRevisions(offer, access) {
-    let progress = await this.#sendPage({ offer });
+  // the next cycle, which exports the change. A refusal is listed
+  async #pushRevisions(offer, access, listed) {
+    let { progress } = await this.#sendPage({ offer });
     const id = progress?.id;
     if (!isUuid(id)) {
       throw codedError('EPROTOCOL', 'Invalid revision import response');
@@ -24227,35 +30696,65 @@ class SyncSession {
       const { nodes, depth } = page;
       const more = page.cursor !== null;
       const nodesPage = { id, nodes, depth, more };
-      progress = await this.#sendPage(nodesPage, () => checkPage(page));
+      const answer = await this.#sendPage(nodesPage, () => checkPage(page));
+      progress = answer.progress;
       if (!more) break;
       cursor = page.cursor;
     }
-    if (progress?.id === id && progress.more === false) return true;
-    throw codedError('EPROTOCOL', 'Invalid revision import response');
+    if (progress?.id !== id || progress.more !== false) {
+      throw codedError('EPROTOCOL', 'Invalid revision import response');
+    }
+    if (progress.refused !== undefined) {
+      await this.#refuse(offer, refusalOf(progress.refused), 'push');
+    } else if (listed.has(offer.id)) {
+      await this.#refused.remove(offer.id, 'push');
+    }
+    return true;
   }
 
+  // A delta joins only onto the state it follows: a record the uplink
+  // refused before is sent again whole
+  async #pushPage(page) {
+    const { access } = this.#options;
+    const check = () => checkPage(page);
+    const ids = page.records.map((record) => record.id);
+    const listed = await this.#refused.listed(ids, 'push');
+    const whole = [];
+    let records = [];
+    const send = async () => {
+      if (records.length === 0) return;
+      const { refused } = await this.#sendPage(records, check);
+      await this.#settlePush(records, refused, listed);
+      records = [];
+    };
+    for (const record of page.records) {
+      if (record.kind === 'delta' && listed.has(record.id)) {
+        whole.push(record.id);
+      } else if (record.kind === 'revisions') {
+        await send();
+        const isPushed = await this.#pushRevisions(record, access, listed);
+        if (!isPushed) this.#isDirty = true;
+      } else {
+        records.push(record);
+      }
+    }
+    await send();
+    if (whole.length > 0) await this.#pushAgain(whole);
+  }
+
+  // The uplink's acknowledged position passes the records it refused:
+  // retention asks the list of refusals too, so it keeps their history
   async #push() {
+    if (this.#retries.has('push')) {
+      await this.#retry('push', (ids) => this.#pushAgain(ids));
+    }
     const { access } = this.#options;
     do {
       const page = await exportPage(this.#storage, this.#state.push, {
         access,
         selection: this.#selection,
       });
-      let records = [];
-      const check = () => checkPage(page);
-      const send = (list) => this.#sendPage(list, check);
-      for (const record of page.records) {
-        if (record.kind === 'revisions') {
-          if (records.length) await send(records);
-          records = [];
-          const isPushed = await this.#pushRevisions(record, access);
-          if (!isPushed) this.#isDirty = true;
-        } else {
-          records.push(record);
-        }
-      }
-      if (records.length) await send(records);
+      await this.#pushPage(page);
       this.#state.push = page.cursor;
       await this.#ackPush(page.cursor);
       if (!page.more) return;
@@ -24634,6 +31133,38 @@ class Synchronization {
     return internal.progress.forget(key);
   }
 
+  // Records a pull or a push did not apply, without their content:
+  // `{ items, cursor }` by `entity`, `scope`, `source`, `direction`,
+  // `cursor` and `limit`
+  refused(query = {}) {
+    const internal = this.#storage[SYNC_STORAGE];
+    internal.assertOpen();
+    return new RefusedRecords(internal.files).list(query);
+  }
+
+  // The record stays as this replica has it, or absent. A dismissed push
+  // refusal no longer keeps the record's history from retention
+  dismiss(id, direction) {
+    const internal = this.#storage[SYNC_STORAGE];
+    internal.assertOpen();
+    if (!isRecordId(id)) {
+      return Promise.reject(new TypeError('Invalid record id'));
+    }
+    if (direction !== 'pull' && direction !== 'push') {
+      return Promise.reject(new TypeError('Invalid refusal direction'));
+    }
+    return new RefusedRecords(internal.files).remove(id, direction);
+  }
+
+  // Asks the uplink again for what this replica refused, and offers again
+  // what the uplink refused
+  retry() {
+    if (this.#session?.status !== 'active') {
+      return Promise.reject(codedError('EDETACHED', 'No active uplink'));
+    }
+    return this.#session.retry();
+  }
+
   // The storage owner may have one uplink, including while it starts.
   async attach(connection, options = {}) {
     this.#storage[SYNC_STORAGE].assertOpen();
@@ -24799,6 +31330,10 @@ const CHECKPOINT_KEY = 'audit-checkpoint';
 const INTERRUPTED_READ = Symbol('interrupted read');
 const RETAIN_LIMIT = 256;
 const MAX_RETAIN = 4096;
+// Records a binary collection marks under one short lock before its sweep
+const MARK_BATCH = 32;
+// Records a scan reads together, under one short lock when it takes one
+const QUERY_SCAN_BATCH = 32;
 // A base read before the session file is written may be compacted before
 // it: the session is then opened again on the current heads
 const EDIT_ATTEMPTS = 3;
@@ -24838,6 +31373,9 @@ const anotherEntity = (id) =>
   codedError('EENTITY', `Record ${id} is another entity`);
 
 const scopeConflict = () => codedError('ESCOPE', 'Record scope conflicts');
+
+const notRecords = (name) =>
+  schemaError(`Entity ${name} is a log: use storage.entryLog()`);
 
 const checkVersioned = (meta) => {
   if (meta?.strategy === 'versioned') return;
@@ -25011,9 +31549,10 @@ const mutableChanges = (command, current) => {
   if (op === 'swap') return data.changes;
   if (op === 'update') return data;
   if (op !== 'set' && op !== 'insert') return {};
+  // Own fields only: a removed `toString` is not Object.prototype's
   const result = {};
   const keys = changedKeys(current, data);
-  for (const key of keys) result[key] = data[key];
+  for (const key of keys) result[key] = readField(data, [key]);
   return result;
 };
 
@@ -25072,15 +31611,20 @@ const projectionDelta = (previous, data) => {
   const delta = {};
   const keys = changedKeys(previous, data);
   for (const key of keys) {
-    const after = data[key];
-    if (!sameJson(previous?.[key], after)) delta[key] = after ?? null;
+    const before = readField(previous, [key]);
+    const after = readField(data, [key]);
+    if (!sameJson(before, after)) delta[key] = after ?? null;
   }
   return copyJson(delta);
 };
 
-// Persisted indexes dominate when present: memory ones add only their rows
-const mergeIndexUsage = (found) => {
-  const merged = { files: 0, estimated: true, ...found[0] };
+// Persisted indexes dominate when present: memory ones add only their rows.
+// The files of a file index are measured with the rest of the storage
+const mergeIndexUsage = (measured, found) => {
+  const first = found[0];
+  const isFiles = first.medium === 'files';
+  const persisted = { files: 0, estimated: true, ...first };
+  const merged = isFiles ? { ...measured, entries: first.entries } : persisted;
   for (const item of found.slice(1)) {
     merged.entries += item.entries;
     if (merged.logical !== null) merged.logical += item.logical;
@@ -25127,13 +31671,43 @@ class Storage {
   #edits = null;
   #annotations = null;
   #options = null;
+  #entries = null;
+  #copies = null;
+  #periods = null;
   // Record reads for queries and index builds. Callers hold the record lock;
   // a scan given `observe` takes it for each batch instead.
   #source = {
     generation: () => this.#publication.sequence,
     getMany: (ids) => Promise.all(ids.map((id) => this.#queryRead(id))),
     scan: (filter, observe) => this.#scanRecords(filter, observe),
+    since: (epoch, seq) => this.#publication.journal.since(epoch, seq),
   };
+  // Entry logs share the record lock: appends serialize with record
+  // writes, and reads wait for them
+  #logRun = Object.freeze({
+    read: (signal, operation, isProtected) => {
+      const read = (session) =>
+        this.#observe(async () => {
+          const value = await operation(this.#entries);
+          if (isProtected) this.#checkSession(session);
+          return value;
+        });
+      return this.#entry(signal, read);
+    },
+    write: (signal, operation) => {
+      const write = () => this.#write(() => operation(this.#entries));
+      return this.#entry(signal, write);
+    },
+    // Without the record lock: a close takes it inside the periods lock
+    prove: async (signal, list, seq) => {
+      this.#assertOpen();
+      signal?.throwIfAborted();
+      if (this.#periods === null) {
+        throw codedError('EINVALID', 'The storage keeps no period hashes');
+      }
+      return this.#periods.prove(list, seq);
+    },
+  });
 
   constructor(files, options) {
     this.#files = files;
@@ -25149,9 +31723,13 @@ class Storage {
       const policy = conflictPolicyOf(entity, this.#resolvers);
       if (policy !== null) this.#policies.set(entity.name, policy);
     }
+    const clock = options.now ?? Date.now;
     this.#keys = new KeyStore(files, {
       unlockKey: options.unlockKey,
       validateUnlock: options.validateUnlock,
+      // Versions are dated by the time the periods trust, so none is dated
+      // before a period that an older version signed
+      now: () => this.#periods?.keyTime() ?? clock(),
     });
     // One signer per storage: a key store signer resolves its version once
     this.#signer = keySigner(options.signer ?? null, this.#keys);
@@ -25186,12 +31764,31 @@ class Storage {
         definitions.push(...group);
       }
     }
-    const hasIdb = files.indexedDB && typeof indexedDB !== 'undefined';
-    const protect = (task) => files.protect(task);
-    const backend = hasIdb
-      ? new IdbIndex(definitions, files.root, protect)
-      : new MemoryIndex();
-    this.#indexes = new IndexSet(definitions, backend, source);
+    this.#indexes = new IndexSet(
+      definitions,
+      this.#indexBackend(definitions),
+      source,
+    );
+    const now = options.now ?? Date.now;
+    if (typeof now !== 'function') throw new TypeError('Invalid clock');
+    const periods = options.periods ?? null;
+    if (periods !== null) {
+      const own = keySigner(periods.signer ?? null, this.#keys);
+      const settings = { ...periods, signer: own ?? this.#signer };
+      this.#periods = new PeriodChain(files, settings, {
+        now,
+        write: (operation) => this.#write(operation),
+        erase: (list, seq, mark) => this.#entries.erase(list, seq, mark),
+        emit: (name, event) => this.#emit(name, event),
+        keys: this.#keys,
+      });
+      // A close that waited for the key store goes on after the unlock
+      const wake = () => this.#periods.wake();
+      keyAccess(this.#keys).watch({ resume: wake });
+    }
+    const entryKeys = keyAccess(this.#keys);
+    this.#entries = new EntryFiles(files, entryKeys, now, this.#periods);
+    this.#copies = new CopyFiles(files, keyAccess(this.#keys));
     this.#binary = new BinaryStore(files, {
       ...options.binary,
       keys: this.#keys,
@@ -25200,6 +31797,20 @@ class Storage {
     // the hooks only reset memory: they never lock, wait or take a lock
     const forget = () => this.#forgetProtected();
     keyAccess(this.#keys).watch({ lock: forget, wipe: forget });
+  }
+
+  // IndexedDB in the browser, nothing persisted for memory files and page
+  // files of the storage elsewhere
+  #indexBackend(definitions) {
+    const files = this.#files;
+    const protect = (task) => files.protect(task);
+    const hasIdb = files.indexedDB && typeof indexedDB !== 'undefined';
+    if (hasIdb) return new IdbIndex(definitions, files.root, protect);
+    if (files.root === 'memory') return new MemoryIndex();
+    const journal = this.#publication.journal;
+    const epoch = () => journal.epoch;
+    const retained = () => journal.retained;
+    return new DiskIndex(definitions, files, { protect, epoch, retained });
   }
 
   // Private indexes start unbuilt on new memory, so an index build that
@@ -25265,8 +31876,10 @@ class Storage {
   // owner between two of them finds what a crash there would leave
   async #open() {
     const files = this.#files;
-    await files.protect(() => this.#publication.openMeta());
+    const isRestored = this.#options.restored === true;
+    await files.protect(() => this.#publication.openMeta(isRestored));
     this.#indexes.backend.replica = this.#publication.replica;
+    await loadPeriods(files, this.#periods, this.#publication.replica);
     if (await this.#opensChain()) await this.#ensureChain();
     await this.#checkpoints?.requireTail();
     const { edit, swept } = await this.#publication.open();
@@ -25284,6 +31897,7 @@ class Storage {
     this.#createCollections();
     // Reported once the caller can listen: damaged progress opens anyway
     if (problems.length > 0) this.#reportLater(problems);
+    this.#periods?.start();
     return this;
   }
 
@@ -25403,8 +32017,9 @@ class Storage {
   }
 
   #createCollections() {
-    for (const name of this.#entities.keys()) {
-      if (name === 'contract') continue;
+    for (const entity of this.#entities.values()) {
+      const { name } = entity;
+      if (name === 'contract' || entity.strategy === 'log') continue;
       if (name in this) continue;
       Object.defineProperty(this, name, {
         value: new Collection(this, name),
@@ -25439,6 +32054,10 @@ class Storage {
     return this.#checkpoints;
   }
 
+  get periods() {
+    return this.#periods;
+  }
+
   get sync() {
     this.#assertOpen();
     return (this.#sync ??= new Synchronization(this));
@@ -25457,8 +32076,31 @@ class Storage {
   }
 
   collection(name) {
-    if (!this.#entities.has(name)) throw schemaError(`Unknown entity ${name}`);
+    if (this.entity(name).strategy === 'log') throw notRecords(name);
     return new Collection(this, name);
+  }
+
+  #logEntity(name) {
+    this.#assertOpen();
+    const entity = this.entity(name);
+    if (entity.strategy !== 'log') {
+      throw schemaError(`Entity ${name} is not a log`);
+    }
+    return entity;
+  }
+
+  // The entries of a log entity in one scope; the scope defaults to the
+  // entity's own
+  entryLog(name, scope = undefined) {
+    const entity = this.#logEntity(name);
+    return new EntryLog(this.#logRun, entity, scope ?? entity.scope);
+  }
+
+  // A copy of a list another node owns, kept from the pages it gives
+  entryCopy(name, scope = undefined) {
+    const entity = this.#logEntity(name);
+    const copies = this.#copies;
+    return new EntryCopy(this.#logRun, copies, entity, scope ?? entity.scope);
   }
 
   referenceFields(name) {
@@ -25740,6 +32382,7 @@ class Storage {
     const write = () =>
       this.#writeValidated(async () => {
         if (!isRecordId(id)) throw new TypeError('Invalid record id');
+        checkTime(latestTime(fields));
         const before = await this.#records.read(id);
         const entity = this.entity(options.entity ?? DEFAULT_ENTITY);
         if (
@@ -25903,6 +32546,7 @@ class Storage {
     const before = await this.#records.read(command.id);
     const entityName = before?.meta.entity ?? command.options.entity;
     const entity = this.entity(entityName ?? DEFAULT_ENTITY);
+    if (entity.strategy === 'log') throw notRecords(entity.name);
     const isMissing = !before || before.meta.deleted;
     if (command.op === 'insert' && !isMissing) {
       if (entity.strategy !== 'immutable') {
@@ -26499,10 +33143,15 @@ class Storage {
   }
 
   // Settled: every live replica holds the record, and one uplink does when
-  // any is known (D11.3). Records that never leave are always settled
-  #isSettled(meta, entity) {
+  // any is known (D11.3). Records that never leave are always settled. The
+  // uplink's acknowledged position passes a record it refused, which it
+  // does not hold: its history stays until the record passes
+  async #isSettled(meta, entity) {
     if (meta.sync === 'local' || entity.sync === 'local') return true;
-    return this.#progress.settled(meta.seq);
+    if (!this.#progress.settled(meta.seq)) return false;
+    const refused = new RefusedRecords(this.#files);
+    const isRefused = await refused.has(meta.id, 'push');
+    return !isRefused;
   }
 
   // Compacts one record's history under its collection policy (D11.1),
@@ -26515,7 +33164,8 @@ class Storage {
     const entity = meta && this.#entities.get(meta.entity);
     if (meta?.strategy !== 'versioned' || !entity) return 0;
     if (entity.retention === 'full') return 0;
-    if (!this.#isSettled(meta, entity)) return null;
+    const isSettled = await this.#isSettled(meta, entity);
+    if (!isSettled) return null;
     let history;
     try {
       history = await this.#records.history(id, { beyond: true });
@@ -27100,6 +33750,8 @@ class Storage {
   async query(query = {}, options = {}) {
     const permit = options.permit ?? null;
     const normalized = normalizeQuery(query);
+    const queried = this.#entities.get(normalized.entity);
+    if (queried?.strategy === 'log') throw notRecords(queried.name);
     const indexes = this.#indexesOf(normalized.entity);
     const settings = { permit, observe: (read) => this.#observe(read) };
     const read = async (session) => {
@@ -27129,15 +33781,26 @@ class Storage {
         cursor = this.#records.scan(after, true);
         generation = this.#publication.sequence;
       }
-      const rows = [];
-      for (let n = 0; n < 32; n++) {
-        const { done, value } = await cursor.next();
-        if (done) return { done, rows };
-        after = value.slot;
-        const row = await this.#queryItem(value, filter);
-        if (row) rows.push({ ...row, slot: value.slot });
+      const items = [];
+      let done = false;
+      while (items.length < QUERY_SCAN_BATCH) {
+        const next = await cursor.next();
+        done = next.done;
+        if (done) break;
+        items.push(next.value);
+        after = next.value.slot;
       }
-      return { done: false, rows };
+      // The records of a batch are read together; every read settles
+      // before the lock is left, so none caches text after a commit
+      const reads = items.map((item) => this.#queryItem(item, filter));
+      const results = await Promise.allSettled(reads);
+      const rows = [];
+      for (let i = 0; i < items.length; i++) {
+        const { status, value, reason } = results[i];
+        if (status === 'rejected') throw reason;
+        if (value) rows.push({ ...value, slot: items[i].slot });
+      }
+      return { done, rows };
     };
     try {
       for (;;) {
@@ -27171,32 +33834,36 @@ class Storage {
     return data === null ? null : { meta: queryMeta(meta), data };
   }
 
+  // Marks in batches under short shared locks, so a write waits for one
+  // batch, not for the whole scan. Under the sweep's lock it marks again
+  // only what the journal lists since the scan started: an early mark can
+  // keep a body too long, never remove a live one. An audit chain, whose
+  // count check needs one consistent scan, or a journal reset meanwhile
+  // marks everything under the sweep's lock
   collectBinary(namespace, options = {}) {
     const { signal } = options;
-    const mark = async () => {
-      if (this.#closing) throw this.#closedError();
-      if (this.#publication.failure) throw this.#publication.failure;
-      const marked = new Set();
+    const journal = this.#publication.journal;
+    const marked = new Set();
+    let start = null;
+    const markRecord = async (envelope) => {
+      signal?.throwIfAborted();
+      const { meta } = envelope;
+      if (meta.strategy === 'versioned') {
+        await this.#markVersionedBinaries(meta, namespace, marked, signal);
+      } else if (!meta.deleted) {
+        const data = await this.#materialize(envelope);
+        markBinaryReferences(data, namespace, marked);
+      }
+    };
+    const markAll = async () => {
       let audited = 0;
       for await (const { meta, text } of this.#records.scan('', true)) {
-        signal?.throwIfAborted();
         const envelope = await this.#records.read(meta.id, text);
         if (!envelope) {
           throw codedError('ECORRUPT', 'Binary mark record is missing');
         }
         if (envelope.meta.audit !== null) audited++;
-        if (meta.deleted && meta.strategy !== 'versioned') continue;
-        if (meta.strategy === 'versioned') {
-          await this.#markVersionedBinaries(
-            envelope.meta,
-            namespace,
-            marked,
-            signal,
-          );
-        } else {
-          const data = await this.#materialize(envelope);
-          markBinaryReferences(data, namespace, marked);
-        }
+        await markRecord(envelope);
       }
       const expected = this.#chain ? await this.#chain.recordCount() : 0;
       if (audited !== expected) {
@@ -27207,7 +33874,61 @@ class Storage {
       }
       return marked;
     };
-    return this.#binary.gc(namespace, mark, options);
+    // The first read settles a failed write: collecting frees the space
+    const premark = async () => {
+      const position = await this.#observe(() => journal.cursor());
+      if (this.#chain) return;
+      let after = '';
+      let generation = -1;
+      let scan = null;
+      const markBatch = async () => {
+        // Text read ahead of a commit must not reach the record cache
+        if (generation !== this.#publication.sequence) {
+          await scan?.return();
+          scan = this.#records.scan(after, true);
+          generation = this.#publication.sequence;
+        }
+        for (let n = 0; n < MARK_BATCH; n++) {
+          const { done, value } = await scan.next();
+          if (done) return true;
+          after = value.slot;
+          const envelope = await this.#records.read(value.meta.id, value.text);
+          if (envelope) await markRecord(envelope);
+        }
+        return false;
+      };
+      try {
+        let isDone = false;
+        while (!isDone) isDone = await this.#observe(markBatch);
+      } finally {
+        await scan?.return();
+      }
+      start = position;
+    };
+    const markSince = async () => {
+      const all = () => true;
+      const seen = new Set();
+      let cursor = start;
+      for (;;) {
+        const page = await journal.changes(cursor, all, MARK_BATCH);
+        if (page.reset) return markAll();
+        for (const { id } of page.entries) {
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const envelope = await this.#records.read(id);
+          if (envelope) await markRecord(envelope);
+        }
+        if (!page.more) return marked;
+        cursor = page.cursor;
+      }
+    };
+    const mark = () => {
+      if (this.#closing) throw this.#closedError();
+      if (this.#publication.failure) throw this.#publication.failure;
+      const isFull = start === null || Boolean(this.#chain);
+      return isFull ? markAll() : markSince();
+    };
+    return this.#binary.gc(namespace, mark, options, premark);
   }
 
   // Walks the history once from the heads, then rebuilds states parents
@@ -27599,7 +34320,7 @@ class Storage {
     const areas = await measureUsage(this.#files, { signal });
     const parts = [this.#indexes, ...this.#privateIndexes.values()];
     const found = await Promise.all(parts.map((indexes) => indexes.usage()));
-    areas.indexes = mergeIndexUsage(found);
+    areas.indexes = mergeIndexUsage(areas.indexes, found);
     return { root: this.#files.root, areas, total: totalUsage(areas) };
   }
 
@@ -27644,6 +34365,7 @@ class Storage {
   async #close() {
     await this.#opening?.catch(() => {});
     this.#owner?.signal.removeEventListener('abort', this.#onOwnerEnd);
+    await this.#periods?.stop();
     if (!this.#ownsFiles) {
       keyAccess(this.#keys).close();
       return;
@@ -28517,9 +35239,20 @@ export {
   SmartContract,
   DataReader,
   KeyStore,
+  verifyKeyHistory,
   BinaryStore,
   serveMedia,
   Permissions,
+  verifyEntries,
+  entryPath,
+  skipOf,
+  PERIOD_TABLE,
+  periodStart,
+  periodEnd,
+  periodHash,
+  verifyPeriodRecord,
+  verifyEntryProof,
+  comparePeriodRecords,
   registerStorage,
   canonical,
   compoundId,

@@ -17,6 +17,25 @@ Each run starts a headless browser with a temporary profile. It checks OPFS
 reads, exclusive ownership across frames, indexed queries by scope, concurrent
 inserts under a unique index and IndexedDB recovery after invalid metadata.
 
+## Entry logs and file indexes
+
+Append entries to one log scope, then reopen the storage and read it. Pass
+the number of entries (default 200,000) and of indexed records (default
+40,000). Run with `--expose-gc` for steadier heap figures.
+
+```sh
+node --expose-gc bench/entries.js 200000 40000
+```
+
+The first and the last 1,000 appends, the newest and the oldest page, the
+skip path from the head, a lookup by operation and the first query after a
+reopen should not depend on the number of entries or records. Appends run
+on an unflushed root; `durableAppendMs` samples 100 appends on a flushed
+one. `entryFiles` and `entryBytes` give the size of the list with its
+operation index. The copy part stores the newest 200 pages of 50 entries
+into a copy on another storage, newest first; its first and last pages
+should cost the same.
+
 ## Metacom WebSocket
 
 Use a Metacom checkout supporting [registration cleanup and call

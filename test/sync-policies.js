@@ -645,7 +645,7 @@ test('authority versions are adopted and fenced', async (t) => {
   assert.deepEqual(await b.get(id), { owner: 'third' });
 });
 
-test('concurrent signed versions are a conflict', async (t) => {
+test('concurrent signed versions are refused', async (t) => {
   const aliceKeys = await generateKeys('sign');
   const bobKeys = await generateKeys('sign');
   const alice = { keyId: 'alice', ...aliceKeys };
@@ -670,7 +670,7 @@ test('concurrent signed versions are a conflict', async (t) => {
   await b.update(id, { n: 4 });
   const before = await b.metadata(id);
   await assert.rejects(move(a, b), {
-    code: 'ECONFLICT',
+    code: 'EACCESS',
     message: 'Signed versions are concurrent',
   });
   assert.deepEqual(await b.metadata(id), before);

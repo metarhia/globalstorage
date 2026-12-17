@@ -1,4 +1,10 @@
 export type RecordStrategy = 'immutable' | 'mutable' | 'versioned';
+/**
+ * `log` keeps no records: its entries live in lists per scope, read and
+ * written through `storage.entryLog()`. A log takes only `encrypt` and
+ * `scope` and stays on this storage (`sync: 'local'`).
+ */
+export type EntityStrategy = RecordStrategy | 'log';
 
 export type ScalarType =
   'string' | 'number' | 'boolean' | 'json' | 'object' | 'array';
@@ -64,14 +70,17 @@ export interface RetentionBounds {
 
 export interface EntityOptions {
   fields?: Entries<Field>;
-  strategy?: RecordStrategy;
+  strategy?: EntityStrategy;
   version?: number;
   indexes?: readonly IndexDeclaration[];
   audit?: boolean;
   sign?: false | 'optional' | 'required';
   encrypt?: string;
   authority?: string | { keyId: string; epoch: number } | null;
-  /** Defaults to `history` for versioned records, else `snapshot`. */
+  /**
+   * Defaults to `history` for versioned records, `local` for logs, else
+   * `snapshot`.
+   */
   sync?: SyncPolicy;
   /** Defaults to `full` for versioned records, else `state`. */
   retention?: RetentionPolicy;
@@ -93,7 +102,7 @@ export interface Schema {
 
 export interface Entity {
   readonly name: string;
-  readonly strategy: RecordStrategy;
+  readonly strategy: EntityStrategy;
   readonly version: number;
   readonly fields: ReadonlyMap<
     string,

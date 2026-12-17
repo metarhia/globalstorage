@@ -183,12 +183,12 @@ test('service route keeps record and binary grants apart', async (t) => {
     access: sourceGrant,
   });
   watch();
-  await assert.rejects(binaryCall('importPage', { envelope: [immutable] }), {
-    code: 403,
-  });
-  await assert.rejects(binaryCall('importPage', { envelope: { offer } }), {
-    code: 403,
-  });
+  // A record the grant does not cover is named in the answer, not stored
+  const refusal = { code: 'EACCESS', message: 'Access denied' };
+  const pushed = await binaryCall('importPage', { envelope: [immutable] });
+  assert.deepEqual(pushed.refused, [{ id: immutable.id, ...refusal }]);
+  const offered = await binaryCall('importPage', { envelope: { offer } });
+  assert.deepEqual(offered.progress.refused, refusal);
   const nodes = { nodes: page.nodes, depth: page.depth, more: false };
   await assert.rejects(binaryCall('importPage', { envelope: nodes }), {
     code: 403,

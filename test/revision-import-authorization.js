@@ -69,9 +69,9 @@ test('the service route stages no deleted head without delete', async (t) => {
     access: sourceGrant,
   });
   watch();
-  await assert.rejects(remote.importPage({ token, envelope: { offer } }), {
-    code: 403,
-  });
+  const offered = await remote.importPage({ token, envelope: { offer } });
+  const refusal = { code: 'EACCESS', message: 'Access denied' };
+  assert.deepEqual(offered.progress.refused, refusal);
   const nodes = { nodes: page.nodes, depth: page.depth, more: false };
   await assert.rejects(remote.importPage({ token, envelope: nodes }), {
     code: 403,

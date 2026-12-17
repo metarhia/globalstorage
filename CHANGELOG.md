@@ -5,6 +5,110 @@
 Breaking changes. These releases change the on-disk format: use a fresh root,
 because no migration or reader for earlier roots is provided.
 
+- Entity strategy `log` and `storage.entryLog(entity, scope)`: lists of
+  entries per scope with `append`, `head`, `read`, `find`, `erase` and
+  `verify`. Entries link to the previous entry and to entry `skipOf(seq)`,
+  a skew binary jump, so a path between any two entries takes at most
+  about `3 log2(n)` steps; they carry the 5-minute UTC period in which the
+  storage accepted them (clock option `now`) and an operation id, covered
+  by the entry's hash, that makes appends idempotent, found through
+  bucket files of about 128 operations in the list's folder (linear
+  hashing over the list's length, under a random salt of the list on each
+  storage). Appends that wait for the record lock together share one
+  commit across lists, each list and each call with its own result.
+  Content over 512 KiB fails with `ELIMIT`. `verifyEntries`, `entryPath`
+  and `skipOf` check entries received from elsewhere. `entryLog` is now a
+  reserved entity name
+- `storage.entryCopy(entity, scope)` keeps a copy of a list another storage
+  owns, with holes: `store({ entries, head })` verifies a page and the skip
+  paths that link it against the trusted head and the stored entries, and
+  a new head must link to the stored one (a join); `read` returns the
+  stored entries of a window and its `missing` ranges; `scan` goes back
+  over stored entries across holes; `drop` frees a range; `remove`
+  deletes the whole copy; `head`, `size`, `find`, `erase` and `verify` as
+  on an own list. A rewritten history fails with `EREWRITTEN`, an older
+  head with `ECONFLICT`, a broken or unlinked entry with `EUNTRUSTED`,
+  content over 512 KiB with `ELIMIT`. Erased entries erase stored content
+  only with `store(page, { erasures: true })`, meant for pages of the
+  owner. A list is either own or a copy; `entryCopy` is now a reserved
+  entity name
+- Period hashes: `open({ periods: { node, signer, levels, from, to } })`
+  signs a record
+  `{ node, level, start, previous, root, count, signerVersion }` for each
+  5-minute UTC period with entries, over the newest entry of every list,
+  updating only the paths of lists marked as changed in a stored tree.
+  Hours, days, months and years merge the records below them, which then
+  go; levels come from `PERIOD_TABLE`. `log.prove(seq)` with
+  `verifyEntryProof`, `comparePeriodRecords` for records a client keeps,
+  and `storage.periods` with `records`, `children`, `advance`, `verify`,
+  `state` and `confirm`. A clock jump of more than a day, or a stop that
+  long, holds the periods until `confirm()`; events `periods` and `clock`.
+  `erase(seq, { mark })` needs the position of the later entry that asks
+  for the erasure, keeps it in place of the content and returns `'erased'`
+  or, before the hour of the entry is closed, `'marked'`; `restore(seq)`
+  takes a mark back. A locked key store signer holds a close until the
+  unlock, and `log.prove` answers `EBUSY` while a close is stopped
+  halfway. A key store signer without a version signs with the newest
+  version after a rotation; `storage.periods.keyHistory()` and
+  `keys.publicHistory(id)` give the public history of a signing key and
+  `verifyKeyHistory` checks it from a trusted version. Endorsements cover
+  when each version was created, by the time the periods trust and never
+  before the version before, and the lookup `publicKey(record, end)` takes
+  a version only for periods that end by the time the next one was
+  created. `verifyPeriodRecord(record, publicKey, { levels })` and
+  `verifyEntryProof` take the node's `levels` for that end and refuse a
+  record of a level outside them.
+  `verifyEntryProof` checks the content of an entry against its digest and
+  says in `proven` whether the entry or only its link was proven;
+  `comparePeriodRecords` refuses records of another node and records or
+  bodies that do not name the one before them as `previous`.
+  `periods.verify({ limit, cursor })` checks in steps that hold off closes
+  only while they run and go on after a restart. Storage usage counts
+  `periods/` as `checkpoints`. `periods` is now a reserved entity name
+- Node keeps indexes of a file storage in page files under `indexes/`,
+  saved by checkpoints and caught up from the journal after a crash,
+  instead of building them in memory on the first query of every open. A
+  build sorts the rows (in files when they do not fit in memory) and
+  writes each page once; checkpoints wait for 1,024 changed pages, 2,048
+  commits, half of the journal or a minute. `FileSystem.write` and
+  `remove` take `durable: false`. Storage usage has an `entries` area
+- A pull or a push goes on past a record refused for what it carries and
+  lists it without its content, by direction: `sync.refused(query)`,
+  `sync.dismiss(id, direction)`, `sync.retry()`, `PeerSession#retry()`, a
+  `refused` event and the `refuse` option of `importPage`. The `importPage`
+  route answers `refused` beside `ack` and `progress`. A new session asks
+  again for what it refused and offers again what the uplink refused. A
+  change of a listed record travels whole, not as a delta. Retention keeps
+  the history of a record the uplink refused. A differing
+  received immutable record is now `EIMMUTABLE`, and concurrent signed
+  versions are `EACCESS` under `snapshot` too
+- A received or joined record time more than one day ahead of the device
+  clock is `ECLOCK`; a store whose saved clock is beyond that, or invalid,
+  opens with the device time instead of failing with `ECORRUPT`, and an
+  open store whose clock got beyond it stamps other records with the
+  device time again
+- `open({ restored: true })` gives a copy restored from a backup a new
+  replica id
+- An export page reads at most 256 record headers and skips, before reading
+  it, a record no rule of the grant could match, so a page can be empty
+  with `more: true`. A filtered export reads a page again after a
+  concurrent write, up to 8 times. A received deletion of a record already
+  deleted here no longer fails under a field rule
+- A record that would give one index more than 1,000 keys is refused with
+  `ELIMIT` before it is stored, instead of disabling the indexes after
+  its commit
+- `collectBinary` marks records in batches under short locks and settles
+  a failed write first; `binary.evict` asks `remoteAvailable` without a
+  lock. A journal reset removes the old files before writing its marker,
+  so it works on a full disk
+- `collectBinary(namespace, { draftsBefore })` and `binary.gc` also remove
+  drafts last written before that time that no handle holds open, and list
+  them in `drafts`; with `references: []` only drafts, without reading the
+  records. A draft receipt keeps the time of its last write
+- A store opened without any commit keeps its indexes current from the
+  first write, so its first query no longer rebuilds them from every
+  record. A full record scan, an index rebuild among them, reads each
+  group of 32 records together
 - Object ids must be globally unique across scopes and replicas. The
   generator chooses the format and is responsible for collision risk.
   Record ids are well-formed strings of 1 to 1,024 UTF-8 bytes, compared

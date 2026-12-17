@@ -177,6 +177,7 @@ export interface BinaryDraft extends BinaryDraftReference {
 }
 
 export interface BinaryEviction {
+  /** Runs without a storage lock, so it may read the storage. */
   remoteAvailable(reference: SealedBinaryReference): boolean | Promise<boolean>;
 }
 
@@ -185,6 +186,8 @@ export interface BinaryCollectionResult {
   readonly orphans: readonly string[];
   readonly busy: readonly SealedBinaryReference[];
   readonly invalid: readonly string[];
+  /** Ids of the drafts removed, present only with `draftsBefore`. */
+  readonly drafts?: readonly string[];
 }
 
 /** Identity keys `${hash}-${digest}` of the referenced binaries. */
@@ -195,6 +198,12 @@ export type BinaryMark = (
 export interface BinaryCollectionOptions {
   /** Collect only these binaries of the namespace. */
   references?: Iterable<BinaryReference>;
+  /**
+   * Also removes drafts last written before this time, in ms since the
+   * epoch, that no handle holds open. With `references: []` only drafts
+   * are collected, without the reference scan.
+   */
+  draftsBefore?: number;
   signal?: AbortSignal;
 }
 

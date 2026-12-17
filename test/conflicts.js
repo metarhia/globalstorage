@@ -646,7 +646,8 @@ test('Annotations follow the heads, list conflicts, skip damage', async () => {
   assert.equal(doc.stale, true);
   const drafts = seen.filter((item) => item.id !== 'doc');
   assert.ok(drafts.every((item) => item.since === 20 && !item.stale));
-  await assert.rejects(annotations.page('cursor', 2), TypeError);
+  const invalid = { cursor: 'cursor', limit: 2 };
+  await assert.rejects(annotations.list(readMeta, invalid), TypeError);
   await assert.rejects(annotations.list(readMeta, { limit: 0 }), RangeError);
 
   await annotations.clear('doc');
