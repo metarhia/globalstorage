@@ -16297,8 +16297,10 @@ const binaryReclaim = (files, namespace, body) => {
 
 // Equal identities name equal bytes, so a digest published before keeps its
 // manifest: peers can be streaming against its chunk boundaries. The
-// publication is one protected boundary inside the descriptor lock
-const binaryPublish = (files, receipt, rechunk, signal) => {
+// publication is one protected boundary inside the descriptor lock. With
+// `reuse` a body published before stays, held before the lock is left so
+// that no removal comes between, and the caller drops the draft's bytes
+const binaryPublish = (files, receipt, rechunk, signal, reuse) => {
   const { namespace, body, manifest } = receipt;
   const ref = binaryRefOf(receipt);
   const folder = binaryFolder(namespace, 'sealed');
@@ -16325,6 +16327,11 @@ const binaryPublish = (files, receipt, rechunk, signal) => {
         );
       }
       if (current.body === body) return current;
+      if (reuse) {
+        const retention = binaryRetentionKey(namespace, current.body);
+        const release = await binaryHold(files, retention);
+        return { ...current, release };
+      }
     }
     const text = JSON.stringify({
       version: BINARY_VERSION,
@@ -17001,6 +17008,9 @@ class BinaryDraft {
         'Binary publication requires an authorization callback',
       );
     }
+    if (options.reuse !== undefined && typeof options.reuse !== 'boolean') {
+      throw new TypeError('Invalid binary reuse option');
+    }
     if (this.#sealing) throw binaryBusy();
     this.#sealing = this.#seal(options).finally(() => {
       this.#sealing = null;
@@ -17010,8 +17020,10 @@ class BinaryDraft {
 
   // Under the exclusive mutation lock the draft is frozen, its descriptor
   // is published and then its receipt is retired: three protected
-  // boundaries, with authorize and published called between them
-  async #seal({ signal, authorize, published }) {
+  // boundaries, with authorize and published called between them. With
+  // `reuse` a body already published under the identity is kept, and the
+  // draft goes with its bytes after `published`
+  async #seal({ signal, authorize, published, reuse = false }) {
     const seal = async () => {
       signal?.throwIfAborted();
       if (this.#reader !== null) {
@@ -17037,17 +17049,36 @@ class BinaryDraft {
       await binaryAuthorize(authorize, binaryRefOf(receipt), read);
       const rechunk = (chunkSize) =>
         this.#scan({ ...receipt, chunkSize, manifest: null }, null, signal);
-      const descriptor = await binaryPublish(files, receipt, rechunk, signal);
-      signal?.throwIfAborted();
-      await published?.(binaryRefOf(receipt));
-      const retire = () => binaryRemoveReceipt(files, this.namespace, this.id);
-      await files.protect(retire);
+      const descriptor = await binaryPublish(
+        files,
+        receipt,
+        rechunk,
+        signal,
+        reuse,
+      );
+      const reused = descriptor.release ?? null;
+      // Collection reclaims bytes that no receipt or descriptor names, if
+      // their removal fails here
+      const retire = async () => {
+        await binaryRemoveReceipt(files, this.namespace, this.id);
+        if (reused === null) return;
+        await files.binary.remove(this.#bodies, this.id).catch(() => {});
+      };
+      try {
+        signal?.throwIfAborted();
+        await published?.(binaryRefOf(receipt));
+        await files.protect(retire);
+      } catch (error) {
+        await reused?.();
+        throw error;
+      }
+      if (reused !== null) await this.#release();
       const { body, manifest } = descriptor;
       this.#reader = new BinaryReader(
         this.#context,
         body,
         binaryRefOf(descriptor),
-        this.#release,
+        reused ?? this.#release,
         manifest,
       );
       this.#release = null;
@@ -24227,18 +24258,29 @@ const replicaOf = (options) => {
   return replica;
 };
 
+// A grant that requires an upload of its own keeps the drafts of its
+// transfers by namespace, identity and size, so they are its own
+const uploadsOf = (options) => {
+  const { requireUpload } = options;
+  if (requireUpload === undefined || requireUpload === false) return null;
+  if (requireUpload === true) return new Map();
+  throw new TypeError('Invalid upload option');
+};
+
 class GrantSession {
   token = '';
   replica = null;
   client = null;
   cipher = null;
   rules = [];
+  uploads = null;
   controller = new AbortController();
   release = null;
 
   constructor(token, rules, options) {
     this.token = token;
     this.replica = replicaOf(options);
+    this.uploads = uploadsOf(options);
     this.rules = rules;
     this.validate = options.validate;
     this.filter = options.filter;
@@ -24323,6 +24365,7 @@ const createAccess = (session) => {
     binary,
     verifyBinary: session.verifyBinary,
     publishedBinary: session.publishedBinary,
+    uploads: session.uploads,
   };
 };
 
@@ -27092,10 +27135,37 @@ const localBinaryRef = (remote, value) => {
   return { ...local, size };
 };
 
-const openTransfer = async (binary, ref, manifest, signal, wait) => {
+// The draft of a grant's transfer: by default one per identity, shared by
+// every grant, so a transfer resumes across grants. A grant that requires
+// an upload of its own names a new draft of its own for each identity in
+// `prepare` (with a manifest), finds it again later and forgets it once it
+// is sealed, so the next upload of the identity starts a new one
+const uploadName = (ref, size) =>
+  `${ref.namespace}:${binaryIdentity(ref)}:${size}`;
+
+const forgetUpload = (uploads, ref) => {
+  uploads?.delete(uploadName(ref, ref.size));
+};
+
+const transferId = async (ref, size, manifest, uploads) => {
+  if (!uploads) {
+    const key = [ref.hash, ref.digest, size];
+    return uuidFromDigest(await digest('gs:binary:transfer:2', key));
+  }
+  const name = uploadName(ref, size);
+  const known = uploads.get(name);
+  if (known !== undefined || manifest === undefined) {
+    return known ?? createUuid();
+  }
+  const id = createUuid();
+  uploads.set(name, id);
+  return id;
+};
+
+const openTransfer = async (binary, ref, manifest, settings) => {
+  const { signal, wait, uploads } = settings;
   const size = manifest?.size ?? ref.size;
-  const key = [ref.hash, ref.digest, size];
-  const id = uuidFromDigest(await digest('gs:binary:transfer:2', key));
+  const id = await transferId(ref, size, manifest, uploads);
   return binary.open({
     namespace: ref.namespace,
     id,
@@ -27112,9 +27182,10 @@ const withTransfer = async (
   ref,
   manifest,
   operation,
-  { retainPartial = true, signal, wait } = {},
+  { retainPartial = true, signal, wait, uploads = null } = {},
 ) => {
-  const draft = await openTransfer(binary, ref, manifest, signal, wait);
+  const settings = { signal, wait, uploads };
+  const draft = await openTransfer(binary, ref, manifest, settings);
   let complete = false;
   try {
     const result = await operation(draft);
@@ -29354,6 +29425,13 @@ const settleWithin = async (tasks, ms) => {
 // Routes never wait for unlock: a locked namespace answers ELOCKED at once
 const routeEntry = (signal) => ({ wait: false, signal });
 
+// A grant that requires an upload of its own transfers into its own drafts
+// and never learns whether the binary was there before
+const uploadEntry = (signal, access) => ({
+  ...routeEntry(signal),
+  uploads: access.uploads,
+});
+
 const streamsOf = (context) => {
   const hasStreams = typeof context.getStream === 'function';
   return hasStreams ? context : context.client;
@@ -29724,9 +29802,12 @@ const registerStorage = (host, storage, options = {}) => {
       await access.binary('write', ref);
       const manifest = await binary.validateManifest(ref, args.manifest);
       const target = { ...ref, size: manifest.size };
-      if (await binary.has(target, routeEntry(signal))) return [];
+      if (!access.uploads) {
+        const isPresent = await binary.has(target, routeEntry(signal));
+        if (isPresent) return [];
+      }
       const missing = async (draft) => missingRanges(await draft.progress());
-      const settings = routeEntry(signal);
+      const settings = uploadEntry(signal, access);
       return withTransfer(binary, target, manifest, missing, settings);
     }),
     readRanges: route(async (args, context, access, signal) => {
@@ -29771,7 +29852,7 @@ const registerStorage = (host, storage, options = {}) => {
         await transfer(readable, plan, lane, keyed);
       };
       try {
-        const settings = routeEntry(signal);
+        const settings = uploadEntry(signal, access);
         return await withTransfer(binary, ref, undefined, receive, settings);
       } catch (error) {
         await stopStream(readable);
@@ -29794,7 +29875,11 @@ const registerStorage = (host, storage, options = {}) => {
         return true;
       };
       const published = access.publishedBinary;
-      if (await binary.has(ref, routeEntry(signal))) {
+      const reuse = Boolean(access.uploads);
+      const isPresent = reuse
+        ? false
+        : await binary.has(ref, routeEntry(signal));
+      if (isPresent) {
         const reader = await binary.openSealed(ref, routeEntry(signal));
         try {
           const sealed = { ...ref, size: reader.size };
@@ -29807,8 +29892,12 @@ const registerStorage = (host, storage, options = {}) => {
           await reader.close();
         }
       }
-      const seal = (draft) => draft.seal({ signal, authorize, published });
-      return withTransfer(binary, ref, undefined, seal, routeEntry(signal));
+      const seal = (draft) =>
+        draft.seal({ signal, authorize, published, reuse });
+      const settings = uploadEntry(signal, access);
+      const sealed = await withTransfer(binary, ref, undefined, seal, settings);
+      forgetUpload(access.uploads, ref);
+      return sealed;
     }),
   };
   const recordRoutes = {

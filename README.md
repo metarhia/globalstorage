@@ -1153,6 +1153,22 @@ receiver tracks incomplete fragments separately until it verifies a whole chunk.
 resumption. Use `retainPartial: false` when a transient peer transfer must
 discard its incomplete local draft on failure.
 
+Uploads of one binary share a draft whatever grant sends them, so a
+transfer resumes under a new grant, and `prepare` answers no missing
+ranges and `finish` publishes at once when the binary is already present.
+So whoever knows a digest can publish it under a write grant without its
+bytes. `permissions.grant(rules, { requireUpload: true })` closes that:
+`prepare` opens a draft of this grant alone and answers the ranges it
+misses, `writeRanges` writes into it and `finish` seals only it, checking
+the received bytes against the reference. When the binary is present by
+then, the seal keeps the published body and removes the draft with its
+bytes (`draft.seal({ reuse: true })`), so the disk holds one copy, and
+`verifyBinary` and `publishedBinary` run as for a new body. Nothing in the
+answers shows whether the binary was there: `finish` without such a draft
+fails with `ENOTFOUND`, and with a draft missing bytes with `ECONFLICT`, in
+both cases. The drafts live with the grant: a new grant uploads again, and
+`collectBinary(namespace, { draftsBefore })` removes those left behind.
+
 ### Synchronization policies
 
 A collection's `sync` option names what leaves the installation. Grants

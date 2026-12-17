@@ -754,6 +754,14 @@ export interface GrantOptions {
     read: import('./lib/binary').BinaryRead,
   ): Awaitable<boolean>;
   publishedBinary?(ref: SealedBinaryReference): Awaitable<void>;
+  /**
+   * `finish` publishes only bytes this grant uploaded into a draft of its
+   * own, checked against the reference, also when the binary is already
+   * present: that body is kept and the draft removed. `prepare` answers
+   * the ranges this grant's draft misses, and `finish` without such a
+   * draft fails with `ENOTFOUND`, whether the binary is present or not.
+   */
+  requireUpload?: boolean;
 }
 export interface Access {
   readonly token: string;

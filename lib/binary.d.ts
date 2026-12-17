@@ -120,6 +120,13 @@ export interface BinarySealOptions {
     read: BinaryRead,
   ) => boolean | Promise<boolean>;
   published?: (reference: SealedBinaryReference) => unknown;
+  /**
+   * When a body is already published under the identity, keeps it and
+   * removes the draft with its bytes once `published` has run, instead of
+   * publishing the draft's bytes in its place. The bytes are checked as
+   * always.
+   */
+  reuse?: boolean;
 }
 
 export interface BinaryReadHandle {

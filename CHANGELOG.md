@@ -101,6 +101,12 @@ because no migration or reader for earlier roots is provided.
   a failed write first; `binary.evict` asks `remoteAvailable` without a
   lock. A journal reset removes the old files before writing its marker,
   so it works on a full disk
+- Grant option `requireUpload`: `prepare`, `writeRanges` and `finish` use
+  a draft of the grant alone, and `finish` publishes only bytes it
+  received, also when the binary is present, which then keeps its body
+  while the draft goes (`draft.seal({ reuse: true })`). The answers do not
+  show whether the binary was there. Without it uploads share one draft
+  per binary and `finish` publishes a present binary without bytes
 - `collectBinary(namespace, { draftsBefore })` and `binary.gc` also remove
   drafts last written before that time that no handle holds open, and list
   them in `drafts`; with `references: []` only drafts, without reading the
