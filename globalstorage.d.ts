@@ -8,6 +8,21 @@ export * from './lib/binary';
 export * from './lib/media';
 export { KeyStore, verifyKeyHistory } from './lib/keys';
 export type * from './lib/keys';
+export { verifyEntries, entryPath, skipOf } from './lib/entries';
+export type * from './lib/entries';
+export type * from './lib/entry-copies';
+export {
+  periodHash,
+  verifyPeriodRecord,
+  verifyEntryProof,
+  comparePeriodRecords,
+  compareRecordReference,
+  verifyNodeKeys,
+  nodeKeyLink,
+  endorseNodeKey,
+  signRestart,
+} from './lib/periods';
+export type * from './lib/periods';
 export {
   generateKeys,
   importKey,
@@ -95,6 +110,8 @@ export function attachStorageIo(
 ): { detach(): void };
 /** Serves delegated binary part writes inside a Dedicated Worker. */
 export function serveStorageIo(): { close(): Promise<void> };
+export type JSONSafe =
+  null | boolean | number | string | JSONSafe[] | { [key: string]: JSONSafe };
 export type FileMeasure =
   | { name: string; kind: 'folder' }
   | { name: string; kind: 'file'; size: number; allocated: number | null };

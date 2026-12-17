@@ -6,6 +6,11 @@ const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');
 const { BinaryStore } = require('./lib/binary.js');
 const { serveMedia } = require('./lib/media.js');
 const { Permissions } = require('./lib/permissions.js');
+const { verifyEntries, entryPath, skipOf } = require('./lib/entries.js');
+const periods = require('./lib/periods.js');
+const { periodHash, verifyPeriodRecord, verifyEntryProof } = periods;
+const { comparePeriodRecords, compareRecordReference } = periods;
+const { verifyNodeKeys, nodeKeyLink, endorseNodeKey, signRestart } = periods;
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { compoundId } = require('./lib/format.js');
 const { createMemoryFiles } = require('./lib/fsi-memory.js');
@@ -29,6 +34,18 @@ module.exports = {
   BinaryStore,
   serveMedia,
   Permissions,
+  verifyEntries,
+  entryPath,
+  skipOf,
+  periodHash,
+  verifyPeriodRecord,
+  verifyEntryProof,
+  comparePeriodRecords,
+  compareRecordReference,
+  verifyNodeKeys,
+  nodeKeyLink,
+  endorseNodeKey,
+  signRestart,
   canonical,
   compoundId,
   digest,
