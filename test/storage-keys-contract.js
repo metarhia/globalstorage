@@ -60,7 +60,6 @@ test('contract routes answer 423 at once while locked', async (t) => {
     contract,
     target,
     invocation: crypto.randomUUID(),
-    block: contract,
     revision: contract,
   });
   assert.equal(await isSettled(evidence), true);
@@ -78,7 +77,16 @@ test('contract routes answer 423 at once while locked', async (t) => {
   await local.sync.detach();
 });
 
-const auditBlocks = async (storage) => (await storage.chain.head()).sequence;
+// The calls of a contract are entries of its list
+const callCount = async (storage, contract) =>
+  (await storage.invocations(contract).head()).seq;
+
+const lastStatus = async (storage, contract) => {
+  const log = storage.invocations(contract);
+  const { seq } = await log.head();
+  const { entries } = await log.read({ after: seq - 1, limit: 1 });
+  return entries[0].content.status;
+};
 
 test('a procedure cannot veto its failure audit with ELOCKED', async (t) => {
   const unlockKey = await createUnlockKey();
@@ -92,15 +100,12 @@ test('a procedure cannot veto its failure audit with ELOCKED', async (t) => {
   const definition = { name: 'forged', version: 1 };
   const hash = await SmartContract.save(storage, forged, definition);
   const contract = await SmartContract.load(storage, hash);
-  const before = await auditBlocks(storage);
+  const before = await callCount(storage, hash);
   await assert.rejects(contract.execute(storage, { target }), {
     code: 'ELOCKED',
   });
-  assert.equal(await auditBlocks(storage), before + 1);
-  const { hash: head } = await storage.chain.head();
-  const { data } = await storage.chain.readBlock(head);
-  assert.equal(data.status, 'failed');
-  assert.equal(data.contract, hash);
+  assert.equal(await callCount(storage, hash), before + 1);
+  assert.equal(await lastStatus(storage, hash), 'failed');
 });
 
 test('a lock during a remote call leaves it unaudited', async (t) => {
@@ -140,14 +145,14 @@ test('a lock during a remote call leaves it unaudited', async (t) => {
   const access = Permissions.local(rules);
   const options = { token, key, peer: 'remote', mode: 'manual', access };
   await local.sync.attach(connection, options);
-  const before = await auditBlocks(remote);
+  const before = await callCount(remote, contract);
   const invoking = local.sync.invokeContract({ contract, target, input: 1 });
   await started.promise;
   await remote.keys.lock();
   resume.resolve();
   await assert.rejects(invoking, { code: 423 });
   await remote.keys.unlock(unlockKey);
-  assert.equal(await auditBlocks(remote), before);
+  assert.equal(await callCount(remote, contract), before);
   assert.deepEqual(await remote.get(target), { count: 1 });
 });
 
@@ -183,11 +188,6 @@ const contractPeer = async (t, unlockKey) => {
 const forgedLock = () =>
   Object.assign(new Error('Storage is locked'), { code: 'ELOCKED' });
 
-const lastStatus = async (storage) => {
-  const { hash } = await storage.chain.head();
-  return (await storage.chain.readBlock(hash)).data.status;
-};
-
 test('a forged ELOCKED is audited while the store is locked', async (t) => {
   const unlockKey = await createUnlockKey();
   const storage = await open({ memory: true, schema, unlockKey });
@@ -201,12 +201,12 @@ test('a forged ELOCKED is audited while the store is locked', async (t) => {
   const hash = await SmartContract.save(storage, forged, definition);
   const contract = await SmartContract.load(storage, hash);
   await storage.keys.lock();
-  const before = await auditBlocks(storage);
+  const before = await callCount(storage, hash);
   await assert.rejects(contract.execute(storage, { target }), {
     code: 'ELOCKED',
   });
-  assert.equal(await auditBlocks(storage), before + 1);
-  assert.equal(await lastStatus(storage), 'failed');
+  assert.equal(await callCount(storage, hash), before + 1);
+  assert.equal(await lastStatus(storage, hash), 'failed');
 });
 
 test('a forged ELOCKED on a locked route is audited', async (t) => {
@@ -219,11 +219,11 @@ test('a forged ELOCKED on a locked route is audited', async (t) => {
   const definition = { name: 'forged', version: 1 };
   const contract = await SmartContract.save(remote, forged, definition);
   await remote.keys.lock();
-  const before = await auditBlocks(remote);
+  const before = await callCount(remote, contract);
   const invoking = local.sync.invokeContract({ contract, target });
   await assert.rejects(invoking, { code: 423 });
-  assert.equal(await auditBlocks(remote), before + 1);
-  assert.equal(await lastStatus(remote), 'failed');
+  assert.equal(await callCount(remote, contract), before + 1);
+  assert.equal(await lastStatus(remote, contract), 'failed');
 });
 
 test('a forged ELOCKED after a lock cycle is audited', async (t) => {
@@ -242,15 +242,15 @@ test('a forged ELOCKED after a lock cycle is audited', async (t) => {
   const definition = { name: 'cycled', version: 1 };
   const hash = await SmartContract.save(storage, forged, definition);
   const contract = await SmartContract.load(storage, hash);
-  const before = await auditBlocks(storage);
+  const before = await callCount(storage, hash);
   const running = contract.execute(storage, { target });
   await started.promise;
   await storage.keys.lock();
   await storage.keys.unlock(unlockKey);
   resume.resolve();
   await assert.rejects(running, { code: 'ELOCKED' });
-  assert.equal(await auditBlocks(storage), before + 1);
-  assert.equal(await lastStatus(storage), 'failed');
+  assert.equal(await callCount(storage, hash), before + 1);
+  assert.equal(await lastStatus(storage, hash), 'failed');
 });
 
 test('a lock before an encrypted contract read is not audited', async (t) => {
@@ -268,12 +268,12 @@ test('a lock before an encrypted contract read is not audited', async (t) => {
   };
   const definition = { name: 'reading', version: 1 };
   const contract = await SmartContract.save(remote, reading, definition);
-  const before = await auditBlocks(remote);
+  const before = await callCount(remote, contract);
   const request = { contract, target, input: secret };
   const invoking = local.sync.invokeContract(request);
   await started.promise;
   await remote.keys.lock();
   resume.resolve();
   await assert.rejects(invoking, { code: 423 });
-  assert.equal(await auditBlocks(remote), before);
+  assert.equal(await callCount(remote, contract), before);
 });

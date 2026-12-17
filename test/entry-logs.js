@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const { open, createMemoryFiles, Permissions } = require('..');
 const { skipOf, entryPath, verifyEntries } = require('..');
 const { operationBucket } = require('../lib/entry-index.js');
+const { EntryFiles, changeList } = require('../lib/entries.js');
 const { crashed, crashable } = require('./utils/crash.js');
 const { fill, listFolder, contents } = require('./utils/entries.js');
 
@@ -194,8 +195,61 @@ test('verify walks the skip path and reports a damaged file', async (t) => {
   const damaged = await log.verify({ to: 50 });
   assert.equal(damaged.valid, false);
   assert.equal(damaged.seq, onPath);
+  const links = await log.verify({ to: 50, links: true });
+  assert.deepEqual(links, damaged);
   await files.write(folder, 'head.json', '{"broken":');
   await assert.rejects(log.head(), { code: 'ECORRUPT' });
+});
+
+test('a path of links carries no content or erasure state', async (t) => {
+  const storage = await openMemory(t);
+  const log = storage.entryLog('Message', 'room');
+  await fill(log, 0, 35);
+  await log.erase(1, { mark: 35 });
+  const { seq: from, hash } = await log.head();
+  const path = await log.verify({ from, hash, to: 1, links: true });
+  assert.equal(path.valid, true);
+  const whole = await log.verify();
+  const fields = [
+    'seq',
+    'period',
+    'prev',
+    'skip',
+    'digest',
+    'hash',
+    'operation',
+  ];
+  const link = (entry) => Object.fromEntries(fields.map((k) => [k, entry[k]]));
+  assert.deepEqual(path.entries, whole.entries.map(link));
+  const mixed = path.entries.with(1, whole.entries[1]);
+  const options = { hash, entity: 'Message', scope: 'room' };
+  assert.equal((await verifyEntries(mixed, options)).valid, true);
+  const bad = { ...mixed[1], content: null };
+  const check = await verifyEntries(mixed.with(1, bad), options);
+  assert.equal(check.reason, 'Content digest mismatch');
+  const foreign = await verifyEntries(mixed, { ...options, scope: 'other' });
+  assert.equal(foreign.reason, 'Wrong list start');
+  await assert.rejects(log.verify({ links: 1 }), TypeError);
+});
+
+test('a partial entry cannot pass for a link or an erasure', async (t) => {
+  const storage = await openMemory(t);
+  const log = storage.entryLog('Message', 'room');
+  const { entries } = await log.append(item('one'));
+  const [entry] = entries;
+  const { content, salt, erased, ...link } = entry;
+  for (const extra of [
+    { erased: true },
+    { content },
+    { salt },
+    { erased },
+    { ...entry, erased: true },
+    { body: null },
+  ]) {
+    const result = await verifyEntries([{ ...link, ...extra }]);
+    assert.equal(result.valid, false);
+  }
+  assert.equal((await verifyEntries([link])).valid, true);
 });
 
 test('erasure keeps links, marks and the position', async (t) => {
@@ -286,6 +340,64 @@ test('grants select the log by entity and scope', async (t) => {
   });
 });
 
+test('a list refuses grant callbacks, asks a grant in the lock', async (t) => {
+  const storage = await openMemory(t);
+  const log = storage.entryLog('Message', 'room');
+  await log.append(item('private'));
+  const rules = [{ entity: 'Message', scope: 'room', read: true, write: true }];
+  // A list has no record for a filter or a validation to look at
+  const callbacks = { filter: () => false, validate: () => false };
+  const filtered = Permissions.local(rules, callbacks);
+  const refused = { code: 'EACCESS', message: /no grant with filter/ };
+  await assert.rejects(log.read({ access: filtered }), refused);
+  await assert.rejects(log.append(item('b'), { access: filtered }), refused);
+  const copy = storage.entryCopy('Message', 'copied');
+  await assert.rejects(copy.read({ access: filtered }), refused);
+  const permissions = new Permissions();
+  const client = { on() {}, off() {} };
+  const use = () => permissions.use(permissions.grant(rules), { client });
+  // Revoked while its validation runs, before the record lock
+  const early = use();
+  const head = await log.head();
+  const validate = async () => permissions.revoke(early.token);
+  await assert.rejects(
+    log.append(item('c'), { access: early, head, validate }),
+    {
+      code: 'EACCESS',
+    },
+  );
+  // Revoked while a shared append waits for the lock
+  const queued = use();
+  const writing = log.append(item('d'));
+  const access = queued;
+  const waiting = assert.rejects(log.append(item('e'), { access }), {
+    code: 'EACCESS',
+  });
+  permissions.revoke(queued.token);
+  await writing;
+  await waiting;
+  assert.equal((await log.head()).seq, 2);
+});
+
+test('a lost head with blocks is damage, not an empty list', async (t) => {
+  const files = createMemoryFiles();
+  const storage = await open({ files, schema });
+  t.after(() => storage.close());
+  const log = storage.entryLog('Message', 'room');
+  await fill(log, 0, 20);
+  const folder = await listFolder(files, 'Message', 'room');
+  await files.remove(folder, 'head.json');
+  const damaged = { code: 'ECORRUPT', message: /head is missing/ };
+  await assert.rejects(log.head(), damaged);
+  await assert.rejects(log.append(item('new')), damaged);
+  await assert.rejects(log.read(), damaged);
+  const block = await files.read(folder, '0.json');
+  assert.equal(typeof block, 'string');
+  // A list that never had a block is empty
+  const fresh = storage.entryLog('Message', 'fresh');
+  assert.equal((await fresh.head()).seq, 0);
+});
+
 test('encrypted entries are sealed at rest and checked on open', async (t) => {
   const initial = await crashable();
   const storage = await open({ files: initial.files, schema: secret });
@@ -312,6 +424,12 @@ test('encrypted entries are sealed at rest and checked on open', async (t) => {
   await assert.rejects(again.read({ after: 0, limit: 5 }), {
     code: 'ECORRUPT',
   });
+  const from = 3;
+  const { hash } = stored.entries[2];
+  assert.equal((await again.verify({ from, hash })).valid, false);
+  const path = await again.verify({ from, hash, links: true });
+  assert.equal(path.valid, true);
+  assert.equal('content' in path.entries[0], false);
 });
 
 test('periods never go back when the clock does', async (t) => {
@@ -416,6 +534,98 @@ test('a crash at every write of an append keeps the list whole', async () => {
   const names = steps.map((step) => step.slice(step.lastIndexOf('/') + 1));
   assert.ok(names.includes('operations-1.json'), 'the append splits');
   assert.equal(names.at(-1), 'head.json');
+});
+
+// Every cut of a first append leaves an empty list, never a damaged one,
+// and the same append then stores what it stores without a crash
+const cutFirst = async (start, append, read) => {
+  const complete = await crashable();
+  const reference = await start(complete.files);
+  complete.crashAfter();
+  await append(reference);
+  const steps = complete.changes.slice();
+  const expected = await read(reference);
+  await reference.close();
+  for (let count = 0; count < steps.length; count++) {
+    const context = `crash after ${steps.slice(0, count).join(', ')}`;
+    const run = await crashable();
+    const crashing = await start(run.files);
+    run.crashAfter(count);
+    await assert.rejects(append(crashing), crashed, context);
+    await crashing.close().catch(() => {});
+    const { files } = await crashable(run.disk);
+    const target = await start(files);
+    try {
+      assert.deepEqual(await read(target), [], context);
+      await append(target);
+      assert.deepEqual(await read(target), expected, context);
+    } finally {
+      await target.close();
+    }
+  }
+  return steps.map((step) => step.slice(step.lastIndexOf('/') + 1));
+};
+
+const ledgers = {
+  entities: { Payment: { strategy: 'log', ledger: true } },
+};
+
+test('a crash in a first append leaves an empty list', async () => {
+  const room = (storage) => storage.entryLog('Message', 'room');
+  const start = (files) => open({ files, schema });
+  const read = (storage) => contents(room(storage));
+  const batch = (size) =>
+    Array.from({ length: size }, (_, i) => item(`first-${i}`));
+  const steps = await cutFirst(
+    start,
+    (storage) => room(storage).append(batch(40)),
+    read,
+  );
+  // The empty head goes before the blocks, the head after them
+  assert.equal(steps[0], 'head.json');
+  assert.ok(steps.indexOf('0.json') > 0 && steps.indexOf('1.json') > 0);
+  assert.equal(steps.at(-1), 'head.json');
+  // A ledger takes 16 entries at most, which fill a block
+  const account = (storage) => storage.entryLog('Payment', 'account');
+  const sealed = await cutFirst(
+    (files) => open({ files, schema: ledgers }),
+    async (storage) => {
+      const log = account(storage);
+      return log.append(batch(16), { head: await log.head() });
+    },
+    (storage) => contents(account(storage)),
+  );
+  assert.deepEqual(
+    sealed.filter((name) => name === 'head.json'),
+    ['head.json', 'head.json'],
+  );
+  // A change list gets one entry for each write, but its files keep any
+  // first append the same way
+  const list = changeList('room', 'node-1');
+  const changes = await cutFirst(
+    async (files) => ({
+      entries: new EntryFiles(files, null, () => 3e12, null),
+      close: async () => {},
+    }),
+    async ({ entries }) => {
+      const part = { list, batches: [batch(40)] };
+      const [outcome] = await entries.appendLists([part]);
+      if (outcome.error !== null) throw outcome.error;
+    },
+    async ({ entries }) => {
+      const page = await entries.read(list, { after: 0, limit: 64 });
+      return page.entries.map(({ seq, operation }) => [seq, operation]);
+    },
+  );
+  assert.equal(changes[0], 'head.json');
+  // The usual first append fills no block and writes its head once
+  const usual = await crashable();
+  const storage = await start(usual.files);
+  usual.crashAfter();
+  await room(storage).append(batch(15));
+  await storage.close();
+  const heads = usual.changes.filter((step) => step.endsWith('/head.json'));
+  assert.equal(heads.length, 1);
 });
 
 test('a crash at every write of an erasure keeps or erases', async () => {

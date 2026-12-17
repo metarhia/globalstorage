@@ -214,10 +214,7 @@ test('schema upgrades publish equal values and retain history', async (t) => {
   const strategies = ['mutable', 'versioned', 'immutable'];
   const schema = (version) => ({
     entities: Object.fromEntries(
-      strategies.map((strategy) => [
-        strategy,
-        { version, strategy, audit: true },
-      ]),
+      strategies.map((strategy) => [strategy, { version, strategy }]),
     ),
   });
   const source = await open({ path: root, schema: schema(1) });
@@ -240,7 +237,6 @@ test('schema upgrades publish equal values and retain history', async (t) => {
     const current = await store.metadata(id);
     assert.equal(current.schema, 2);
     assert.notEqual(current.revision, previous.revision);
-    assert.notEqual(current.audit, previous.audit);
   }
   const [head] = await store.heads(draft);
   assert.notEqual(head, oldHead);
@@ -387,13 +383,12 @@ test('interrupted commits recover once', async (t) => {
     },
   };
   const schema = {
-    entities: { Note: { fields: {}, audit: true, indexes: ['count'] } },
+    entities: { Note: { fields: {}, indexes: ['count'] } },
   };
   const db = await open({ files, schema });
   t.after(() => db.close());
   const id = await db.insert({ count: 0 }, { entity: 'Note' });
   const view = await db.record(id);
-  const initialAudit = (await db.metadata(id)).audit;
   const generations = [];
   const changes = [];
   db.on('recover', (event) => generations.push(event.generation));
@@ -418,9 +413,6 @@ test('interrupted commits recover once', async (t) => {
       assert.deepEqual(generations, []);
     }
     assert.deepEqual(await db.get(id), { count });
-    const { audit } = await db.metadata(id);
-    assert.equal(audit === initialAudit, count === 0);
-    assert.equal((await db.chain.head()).hash, audit);
     assert.equal((await db.validate()).valid, true);
   }
   assert.deepEqual(generations, [db.generation]);

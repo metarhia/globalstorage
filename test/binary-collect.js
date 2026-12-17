@@ -84,33 +84,6 @@ test('a write during the mark goes first and is not swept', async (t) => {
   assert.deepEqual(await storage.get(id), { file: fresh });
 });
 
-test('an audit chain marks in one scan under the lock', async (t) => {
-  const { files, state } = hooked();
-  const schema = { entities: { Note: { audit: true } } };
-  const storage = await open({ files, schema });
-  t.after(() => storage.close());
-  const note = { entity: 'Note' };
-  const kept = await seal(storage, 1);
-  const orphan = await seal(storage, 2);
-  await storage.insert({ file: kept }, note);
-  for (let n = 0; n < 80; n++) await storage.insert({ n }, note);
-  const order = [];
-  let writing = null;
-  state.reads = 0;
-  state.at = 40;
-  state.hook = () => {
-    writing = storage.insert({ n: 80 }, note);
-    writing.then(() => order.push('write'));
-  };
-  const { removed } = await storage.collectBinary(namespace);
-  order.push('collect');
-  await writing;
-  assert.deepEqual(order, ['collect', 'write']);
-  assert.deepEqual(removed, [orphan]);
-  assert.equal(await storage.binary.has(kept), true);
-  assert.equal((await storage.validate()).valid, true);
-});
-
 test('remoteAvailable may read the storage', { timeout: 10000 }, async (t) => {
   const storage = await open({ memory: true });
   t.after(() => storage.close());

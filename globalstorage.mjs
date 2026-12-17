@@ -2332,6 +2332,12 @@ const createHash = (algorithm) => {
   };
 };
 
+// clock-browser.js
+
+// A page has no clock of its own that goes on in a suspend: after one
+// the wall clock may seem to jump and the periods wait for a confirm
+const systemElapsed = () => performance.now();
+
 // crdt.js
 
 const TAG_KINDS = {
@@ -5483,8 +5489,6 @@ const recordMetaOf = (fields) => {
     revision: fields.revision ?? '',
     heads: fields.heads?.slice() ?? [],
     sync: fields.sync,
-    audit: fields.audit ?? null,
-    audited: fields.audited,
     encrypted: fields.encrypted ?? null,
     ...proof,
     checksum: fields.checksum ?? '',
@@ -5518,7 +5522,7 @@ const recordHeader = (meta) => {
   const keys = Object.keys(meta);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    if (key === 'checksum' || key === 'audit') continue;
+    if (key === 'checksum') continue;
     header[key] = meta[key];
   }
   return header;
@@ -5590,7 +5594,7 @@ const checkMeta = (meta, id) => {
   if (typeof meta.deleted !== 'boolean' || !isDigest(meta.revision)) {
     throw corrupted(id, 'revision');
   }
-  const { heads, sync, audit, encrypted, checksum } = meta;
+  const { heads, sync, encrypted, checksum } = meta;
   if (
     !isSortedDigests(heads) ||
     (meta.strategy === 'versioned') !== !!heads.length
@@ -5600,10 +5604,6 @@ const checkMeta = (meta, id) => {
   const isHistory = sync === 'history' && meta.strategy !== 'versioned';
   if (!SYNC_POLICIES.includes(sync) || isHistory) {
     throw corrupted(id, 'policy');
-  }
-  if (audit !== null && !isDigest(audit)) throw corrupted(id, 'audit');
-  if (meta.audited !== (audit !== null)) {
-    throw corrupted(id, 'audit link');
   }
   if (encrypted !== null && !isSegment(encrypted)) {
     throw corrupted(id, 'encryption key');
@@ -5705,10 +5705,9 @@ const freezeRecord = (value) => {
   return Object.freeze(value);
 };
 
-// Links a created envelope to its audit block, ready for RecordFiles.write
-const prepareRecord = (envelope, audit) => {
+// A created envelope, checked and ready for RecordFiles.write
+const prepareRecord = (envelope) => {
   const { meta, state, stored } = envelope;
-  meta.audit = audit;
   checkMeta(meta, meta.id);
   return {
     envelope: freezeRecord({ meta, state }),
@@ -5728,7 +5727,6 @@ class RecordFiles {
   #access = null;
   #entities = null;
   #verifyRecord = null;
-  #verifyAudit = null;
 
   constructor(files, options = {}) {
     this.#files = files;
@@ -5737,7 +5735,6 @@ class RecordFiles {
     this.#access = options.keys ? keyAccess(options.keys) : null;
     this.#entities = options.entities ?? null;
     this.#verifyRecord = options.verifyRecord ?? null;
-    this.#verifyAudit = options.verifyAudit ?? null;
     if (
       !Number.isSafeInteger(this.#cacheLimit) ||
       this.#cacheLimit < 0 ||
@@ -5865,7 +5862,6 @@ class RecordFiles {
       text = await this.#files.read(recordFolder(slot), `${slot}.json`);
     }
     const envelope = text === undefined ? null : await this.#open(text, id);
-    await this.#verifyAudit?.(id, envelope);
     if (envelope !== null) this.#remember(envelope, text.length * 2);
     return envelope;
   }
@@ -6368,7 +6364,6 @@ const ENTITY_OPTIONS = new Set([
   'strategy',
   'version',
   'indexes',
-  'audit',
   'strict',
   'sign',
   'encrypt',
@@ -6378,6 +6373,8 @@ const ENTITY_OPTIONS = new Set([
   'bounds',
   'conflicts',
   'scope',
+  'changes',
+  'ledger',
 ]);
 const FIELD_OPTIONS = new Set([
   'type',
@@ -6515,7 +6512,6 @@ class EntityDefinition {
   fields = new Map();
   references = [];
   indexes = [];
-  isAudited = false;
   sign = false;
   encrypt = '';
   authority = null;
@@ -6525,17 +6521,25 @@ class EntityDefinition {
   conflicts = null;
   scope = 'default';
   isStrict = false;
+  // Writes of its synchronized records go into the change lists
+  hasChanges = true;
+  // A log whose entries are never erased, appended against a named head
+  isLedger = false;
 
   constructor(name, raw, names = new Set()) {
     this.name = name;
     const options = entityOptions(raw, names);
-    const audit = options.audit;
-    const strict = options.strict;
+    const { strict, changes, ledger } = options;
     if (
-      (audit !== undefined && typeof audit !== 'boolean') ||
-      (strict !== undefined && typeof strict !== 'boolean')
+      (strict !== undefined && typeof strict !== 'boolean') ||
+      (changes !== undefined && typeof changes !== 'boolean') ||
+      (ledger !== undefined && typeof ledger !== 'boolean')
     ) {
       throw schemaError(`Invalid settings of ${name}`);
+    }
+    // The audit chain is gone: a collection kept as audited would not be
+    if (options.audit !== undefined) {
+      throw schemaError(`Removed option audit of ${name}`);
     }
     this.strategy = options.strategy ?? 'mutable';
     this.version = options.version ?? 1;
@@ -6543,7 +6547,6 @@ class EntityDefinition {
       throw schemaError(`Invalid indexes of ${name}`);
     }
     this.indexes = copyJson(options.indexes ?? []);
-    this.isAudited = options.audit === true;
     this.sign = options.sign ?? false;
     this.encrypt = options.encrypt ?? '';
     this.authority = options.authority ?? null;
@@ -6559,6 +6562,8 @@ class EntityDefinition {
     this.conflicts = isPolicy ? Object.freeze({ ...conflicts }) : conflicts;
     this.scope = options.scope ?? 'default';
     this.isStrict = options.strict === true;
+    this.hasChanges = changes !== false;
+    this.isLedger = ledger === true;
     this.fields = normalizeFields(options.fields);
   }
 }
@@ -6611,7 +6616,6 @@ const checkLog = (entity) => {
   const isPlain =
     entity.fields.size === 0 &&
     entity.indexes.length === 0 &&
-    !entity.isAudited &&
     !entity.isStrict &&
     entity.sign === false &&
     entity.authority === null &&
@@ -6627,6 +6631,9 @@ const checkEntity = (entity, names) => {
     throw schemaError(`Unknown strategy of ${entity.name}`);
   }
   if (entity.strategy === 'log') checkLog(entity);
+  if (entity.isLedger && entity.strategy !== 'log') {
+    throw schemaError(`A ledger is a log: ${entity.name}`);
+  }
   const isVersion = Number.isSafeInteger(entity.version) && entity.version > 0;
   if (!isVersion) throw schemaError(`Invalid version of ${entity.name}`);
   if (!SIGN_POLICIES.includes(entity.sign)) {
@@ -6715,7 +6722,7 @@ const normalizeSchema = (schema, reserved = []) => {
   }
   for (let i = 0; i < SYSTEM_ENTITIES.length; i++) {
     const name = SYSTEM_ENTITIES[i];
-    const options = { fields: {}, strategy: 'immutable', audit: true };
+    const options = { fields: {}, strategy: 'immutable' };
     entities.set(name, new EntityDefinition(name, options));
   }
   return entities;
@@ -8281,6 +8288,8 @@ class IndexSet {
 const IDB_DOMAIN = 'gs:index:5';
 const IDB_VERSION = 3;
 const IDB_BATCH = 200;
+// Rows of all indexes one scan page reads in one transaction
+const IDB_ROWS = 4096;
 // IndexedDB orders every array after every string, so an empty array is
 // above any slot or id; a string sentinel would be below some strings
 const IDB_ABOVE = [];
@@ -8431,22 +8440,27 @@ const rowsOf = (id, keys, scope, ordered) => {
   return rows;
 };
 
-// Up to IDB_BATCH distinct ids in slot order after `after`, and the slot of
-// the last one
+// Up to IDB_BATCH distinct ids in slot order after `after`, from about
+// IDB_ROWS rows of any index at most: a page ends between slots, at
+// `last`, and `more` tells whether rows follow
 const idbSlotPage = async (store, name, matches, after) => {
   const hasAfter = after !== undefined;
   const range = hasAfter ? IDBKeyRange.lowerBound(after, true) : undefined;
   const ids = [];
   let last = after;
+  let rows = 0;
+  let more = false;
   await idbWalk(store.index('slot').openKeyCursor(range), (cursor) => {
     const [index, key, slot, id] = cursor.primaryKey;
-    if (index === name && matches(key) && id !== ids.at(-1)) {
-      ids.push(id);
-      last = slot;
-    }
-    return ids.length < IDB_BATCH;
+    const isFull = ids.length >= IDB_BATCH || rows >= IDB_ROWS;
+    more = isFull && slot !== last;
+    if (more) return false;
+    rows++;
+    last = slot;
+    if (index === name && matches(key) && id !== ids.at(-1)) ids.push(id);
+    return true;
   });
-  return { ids, last };
+  return { ids, last, more };
 };
 
 const idbTextLookup = async (store, name, query, limit) => {
@@ -8639,7 +8653,7 @@ class IdbIndex {
       const scan = (store) => idbSlotPage(store, name, matches, from);
       const page = await observe(() => this.read(scan));
       yield* page.ids;
-      if (page.ids.length < IDB_BATCH) return;
+      if (!page.more) return;
       after = page.last;
     }
   }
@@ -8725,6 +8739,8 @@ const BUILD_FILL = 56;
 // contents, even when a power cut keeps some of them and loses others
 const PAGE_ID_RESERVE = 2 ** 24;
 const SCAN_BATCH = 200;
+// Rows of all indexes one scan page reads under one lock
+const SCAN_ROWS = 4096;
 // Above every string in a tuple: bounds all extensions of a prefix. Only
 // searches use it; it is never stored
 const TUPLE_TOP = Symbol('top');
@@ -9802,24 +9818,28 @@ class DiskIndex {
     return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
   }
 
-  // Up to SCAN_BATCH distinct ids in slot order after the `r` tuple `from`
+  // Up to SCAN_BATCH distinct ids in slot order after the `r` tuple `from`,
+  // from about SCAN_ROWS rows of any index at most: a page ends between
+  // slots, at `last`, and `more` tells whether rows follow
   async #slotPage(from, name, matches) {
     const ids = [];
     let last = '';
+    let rows = 0;
     for await (const { page, start } of this.#tree.leaves(from)) {
       const { keys } = page;
       for (let i = start; i < keys.length; i++) {
         const tuple = keys[i];
-        if (tuple[0] !== 'r') return { ids, last };
+        if (tuple[0] !== 'r') return { ids, last, more: false };
+        const slot = tuple[1];
+        const isFull = ids.length >= SCAN_BATCH || rows >= SCAN_ROWS;
+        if (isFull && slot !== last) return { ids, last, more: true };
+        rows++;
+        last = slot;
         const isMatch = tuple[3] === name && matches(tuple[4]);
-        if (isMatch && tuple[2] !== ids.at(-1)) {
-          ids.push(tuple[2]);
-          last = tuple[1];
-        }
-        if (ids.length >= SCAN_BATCH) return { ids, last };
+        if (isMatch && tuple[2] !== ids.at(-1)) ids.push(tuple[2]);
       }
     }
-    return { ids, last };
+    return { ids, last, more: false };
   }
 
   async *scanIds(name, query, observe = (read) => read()) {
@@ -9829,7 +9849,7 @@ class DiskIndex {
       const from = after === undefined ? ['r'] : ['r', after, TUPLE_TOP];
       const page = await observe(() => this.#slotPage(from, name, matches));
       yield* page.ids;
-      if (page.ids.length < SCAN_BATCH) return;
+      if (!page.more) return;
       after = page.last;
     }
   }
@@ -9876,7 +9896,7 @@ const TOP_AREAS = new Map([
   ['records', 'records'],
   ['revisions', 'revisions'],
   ['entries', 'entries'],
-  ['periods', 'checkpoints'],
+  ['periods', 'periods'],
   ['indexes', 'indexes'],
   ['staging', 'temporary'],
   ['journal', 'journals'],
@@ -9913,8 +9933,7 @@ const usageAreas = () => ({
   entries: emptyArea(),
   binaries: emptyArea(),
   drafts: emptyArea(),
-  audit: emptyArea(),
-  checkpoints: emptyArea(),
+  periods: emptyArea(),
   indexes: emptyArea(),
   keys: emptyArea(),
   journals: emptyArea(),
@@ -9922,11 +9941,6 @@ const usageAreas = () => ({
   temporary: emptyArea(),
   unrecognized: { ...emptyArea(), paths: [] },
 });
-
-const auditAreaOf = (parts) => {
-  if (parts[1] !== 'periods') return 'audit';
-  return parts[2] === 'scan' ? 'temporary' : 'checkpoints';
-};
 
 // Bodies keep the body id in the folder name, the name or the name sans .bin
 const bodyIdOf = (parts, name) => parts[3] ?? name.replace(/\.bin$/, '');
@@ -9939,7 +9953,6 @@ const binaryAreaOf = (parts, name, drafts) => {
 
 const areaOf = (parts, name, drafts) => {
   if (name.startsWith(TEMP_PREFIX)) return 'temporary';
-  if (parts[0] === 'audit') return auditAreaOf(parts);
   if (parts[0] === 'binaries') return binaryAreaOf(parts, name, drafts);
   return TOP_AREAS.get(parts[0]) ?? 'unrecognized';
 };
@@ -10937,6 +10950,40 @@ const verify = async (publicKey, domain, value, signature) => {
     return false;
   }
   return crypto.subtle.verify(ECDSA_PARAMS, publicKey, bytes, data);
+};
+
+// The purpose of a signing key by its algorithm: ECDSA P-256 or Ed25519
+const signingPurpose = (key, type) => {
+  const purpose = key?.algorithm?.name === 'Ed25519' ? 'ed25519' : 'sign';
+  assertKey(key, purpose, type);
+  return purpose;
+};
+
+const SIGNING_PARAMS = { sign: ECDSA_PARAMS, ed25519: 'Ed25519' };
+
+// As `sign` and `verify`, with the algorithm of the key: ECDSA P-256 or
+// Ed25519, both 64-byte signatures over the same domain bytes
+const signAs = async (privateKey, domain, value) => {
+  const purpose = signingPurpose(privateKey, 'private');
+  const data = signedBytes(domain, value);
+  const params = SIGNING_PARAMS[purpose];
+  const signature = await crypto.subtle.sign(params, privateKey, data);
+  return cryptoBase64Url(signature);
+};
+
+const verifyAs = async (publicKey, domain, value, signature) => {
+  const purpose = signingPurpose(publicKey, 'public');
+  const data = signedBytes(domain, value);
+  const isText = typeof signature === 'string';
+  if (!isText || signature.length !== CRYPTO_SIGNATURE_LENGTH) return false;
+  let bytes;
+  try {
+    bytes = cryptoFromBase64Url(signature);
+  } catch {
+    return false;
+  }
+  const params = SIGNING_PARAMS[purpose];
+  return crypto.subtle.verify(params, publicKey, bytes, data);
 };
 
 const deriveDirectionKey = (material, salt, sender, usage) => {
@@ -12728,10 +12775,9 @@ const historyResult = (reason, versions, endorsed, keyOf) => {
     const { version, created, publicKey } = item;
     return { version, created, publicKey, endorsed: endorsed[i] === true };
   });
-  // A version signs the periods that end, at `end`, by the time the next
-  // one was created, as every period the node closed with it does; a later
-  // version may sign an earlier period, of a close that waited. False for
-  // a version replaced before the period ended, or without an end
+  // A version signs what was signed, at `end`, by the time the next one
+  // was created; a later version may sign earlier. False for a version
+  // replaced before `end`, or without one
   const publicKey = async (record, end) => {
     const version = record?.signerVersion;
     const at = list.findIndex((item) => item.version === version);
@@ -12747,12 +12793,13 @@ const historyResult = (reason, versions, endorsed, keyOf) => {
   return { valid, reason: reason || problem, versions: list, publicKey };
 };
 
-// A history a node gives, checked from `trusted`, a version the client
-// kept with its public key, in both directions: a later version counts
-// when every link from the trusted one up to it is signed by both sides,
-// an earlier one when every link down to it is. Each version says whether
-// it is endorsed, and `publicKey(record)` finds the key of a period
-// record's `signerVersion` among the endorsed ones
+// The public history of a `sign` key, checked from `trusted`, a version
+// the client kept with its public key, in both directions: a later version
+// counts when every link from the trusted one up to it is signed by both
+// sides, an earlier one when every link down to it is. Each version says
+// whether it is endorsed, and `publicKey(record, end)` finds the key of a
+// `signerVersion` among the endorsed ones. Period records take the lookup
+// of `verifyNodeKeys` instead
 const verifyKeyHistory = async (history, trusted) => {
   if (!isTrustedVersion(trusted)) {
     throw new TypeError('Invalid trusted key version');
@@ -12996,6 +13043,8 @@ const MAX_GROUP_LISTS = 256;
 const MAX_WRITES = 64;
 const MAX_PAGE = 1024;
 const DEFAULT_PAGE = 50;
+// Entries one checked append stores together against one head
+const MAX_CHECKED = 16;
 // Canonical content of one entry. The head keeps the up to 15 newest
 // entries, so each append writes them again until their block is sealed
 const MAX_CONTENT_BYTES = 512 * 1024;
@@ -13004,7 +13053,7 @@ const MAX_CONTENT_BYTES = 512 * 1024;
 const HASHES_AT_ONCE = 16;
 const SALT_BYTES = 16;
 const SALT = /^[0-9a-f]{32}$/;
-const STORED_ENTRY = [
+const LINK_FIELDS = [
   'seq',
   'period',
   'prev',
@@ -13012,8 +13061,8 @@ const STORED_ENTRY = [
   'digest',
   'hash',
   'operation',
-  'body',
 ];
+const STORED_ENTRY = LINK_FIELDS.concat('body');
 const HEAD_FIELDS = [
   'entity',
   'scope',
@@ -13024,6 +13073,7 @@ const HEAD_FIELDS = [
   'salt',
 ];
 const BLOCK_FIELDS = ['entity', 'scope', 'block', 'entries'];
+const EMPTY_FIELDS = ['entity', 'scope', 'seq'];
 
 // The position the second link of entry n names; 0 is the list's start.
 // Skew binary jumps (Myers, 1983): n splits into the largest 2^k - 1
@@ -13079,9 +13129,10 @@ const blockName = (block) => `${block}.json`;
 const createSalt = () =>
   toHex(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
 
-// The value of entry 0: the start of the list, bound to its identity
-const entryGenesis = (entity, scope) =>
-  digest(ENTRY_GENESIS_DOMAIN, [entity, scope]);
+// The value of entry 0: the start of the list, bound to its identity, the
+// entity, the scope and the node that orders it
+const entryGenesis = (list) =>
+  digest(ENTRY_GENESIS_DOMAIN, [list.entity, list.scope, list.node]);
 
 // The salt is erased with the content, so the digest of an erased entry
 // cannot be matched against guessed contents
@@ -13116,14 +13167,27 @@ const isStoredEntry = (entry) =>
   isEntryLinks(entry) &&
   (entry.body === null || isPlainObject(entry.body));
 
+const isEntryProofLink = (entry) =>
+  hasExactKeys(entry, LINK_FIELDS) && isEntryLinks(entry);
+
 // An erased body keeps only `mark`: the later entry that asked for it
 const isErased = (entry) =>
   entry.body === null || hasExactKeys(entry.body, ['mark']);
 
 const isEntryView = (entry) => {
-  if (!isPlainObject(entry) || !isEntryLinks(entry)) return false;
-  if (entry.erased === true) return true;
-  return entry.erased === false && SALT.test(entry.salt);
+  if (!isPlainObject(entry)) return false;
+  if (!Object.hasOwn(entry, 'erased')) return isEntryProofLink(entry);
+  if (!isEntryLinks(entry)) return false;
+  const { erased, salt, content } = entry;
+  if (erased === true) {
+    return (salt === '' || salt === null) && content === null;
+  }
+  return (
+    erased === false &&
+    typeof salt === 'string' &&
+    SALT.test(salt) &&
+    isJson(content)
+  );
 };
 
 // Stored entries of consecutive positions from `first`
@@ -13152,6 +13216,11 @@ const isHead = (head, list) => {
   return tail.length === 0 || tail.at(-1).hash === hash;
 };
 
+// The head a first append writes before it seals blocks: the list stays
+// empty until the append writes its head
+const isEmptyHead = (head, list) =>
+  isListFile(head, EMPTY_FIELDS, list) && head.seq === 0;
+
 const isBlock = (stored, list, block) =>
   isListFile(stored, BLOCK_FIELDS, list) &&
   stored.block === block &&
@@ -13168,10 +13237,25 @@ const linkTo = (newer, older) => {
   return '';
 };
 
+// One head commits through `prev` and `skip` to one entry per position: a
+// position that both routes of the given entries reach must hold the same
+// entry by each. The position that differs, 0 when none does
+const otherRoute = (entries) => {
+  const hashes = new Map(entries.map((entry) => [entry.seq, entry.hash]));
+  for (const entry of entries) {
+    const before = hashes.get(entry.seq - 1);
+    if (before !== undefined && before !== entry.prev) return entry.seq - 1;
+    const position = skipOf(entry.seq);
+    const skipped = position === 0 ? undefined : hashes.get(position);
+    if (skipped !== undefined && skipped !== entry.skip) return position;
+  }
+  return 0;
+};
+
 const entryProblem = async (entry, genesis) => {
   const hash = await entryHash(entry);
   if (hash !== entry.hash) return 'Entry hash mismatch';
-  if (!entry.erased) {
+  if (entry.erased === false) {
     const expected = await contentDigest(entry.salt, entry.content);
     if (expected !== entry.digest) return 'Content digest mismatch';
   }
@@ -13183,14 +13267,15 @@ const entryProblem = async (entry, genesis) => {
 
 // Entries, each named by a link of the next newer one: a contiguous page
 // or a path through skip links. The newest one must have the trusted
-// `hash` when it is given; `entity` and `scope` check the list's start
+// `hash` when it is given; `entity`, `scope` and `node` (default '') check
+// the list's start
 const verifyEntries = async (entries, options = {}) => {
   const isList = Array.isArray(entries) && entries.every(isEntryView);
   if (!isList) return invalidEntry(0, 'Invalid entries');
   const newest = entries.toSorted((a, b) => b.seq - a.seq);
-  const { hash, entity, scope } = options;
+  const { hash, entity, scope, node = '' } = options;
   const hasList = entity !== undefined && scope !== undefined;
-  const genesis = hasList ? await entryGenesis(entity, scope) : '';
+  const genesis = hasList ? await entryGenesis({ entity, scope, node }) : '';
   const checks = newest.map((entry) => () => entryProblem(entry, genesis));
   const problems = await runAll(checks, HASHES_AT_ONCE);
   for (let i = 0; i < newest.length; i++) {
@@ -13205,6 +13290,8 @@ const verifyEntries = async (entries, options = {}) => {
       return invalidEntry(entry.seq, 'Period goes back');
     }
   }
+  const differs = otherRoute(newest);
+  if (differs > 0) return invalidEntry(differs, 'Links to the entry differ');
   return { valid: true, seq: 0, reason: '' };
 };
 
@@ -13261,6 +13348,19 @@ const settleCall = (call, error, value) => {
   else call.resolve(value);
 };
 
+// In the record lock a call whose grant no longer allows it leaves
+const isGranted = (call) => {
+  try {
+    call.check();
+    return true;
+  } catch (error) {
+    settleCall(call, error);
+    return false;
+  }
+};
+
+const isStarting = (call) => isWaiting(call) && isGranted(call);
+
 // A call may leave only before an attempt starts or between attempts
 const watchAbort = (call) => {
   const { signal } = call;
@@ -13292,7 +13392,7 @@ const parkCalls = (run, state, list, calls) => {
     if (state.parked.get(list.folder) === parked) {
       state.parked.delete(list.folder);
     }
-    const waiting = parked.calls.filter(isWaiting);
+    const waiting = parked.calls.filter(isStarting);
     parked.calls = waiting;
     if (waiting.length === 0) return;
     for (const call of waiting) call.started = true;
@@ -13323,7 +13423,7 @@ const startGroup = (run, state, group) => {
     if (state.open === group) state.open = null;
     const parts = [];
     for (const part of group.lists.values()) {
-      const calls = part.calls.filter(isWaiting);
+      const calls = part.calls.filter(isStarting);
       part.calls = [];
       if (calls.length === 0) continue;
       if (state.parked.has(part.list.folder)) {
@@ -13364,12 +13464,13 @@ const startGroup = (run, state, group) => {
 // Joins the open group, or opens one that starts at once when the lock is
 // free: calls that queue meanwhile form the next group. A group holds up
 // to MAX_GROUP_LISTS lists and MAX_APPEND new entries a list
-const appendTogether = (run, list, batch, signal) =>
+const appendTogether = (run, list, batch, signal, check) =>
   new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const call = {
       batch,
       signal,
+      check,
       abort: null,
       started: false,
       settled: false,
@@ -13460,7 +13561,12 @@ const headView = (head, genesis) =>
     ? { seq: 0, hash: genesis, period: 0 }
     : { seq: head.seq, hash: head.hash, period: head.period };
 
-const entryView = (entry, salt, content, erased) => ({
+const isSameHead = (a, b) => a.seq === b.seq && a.hash === b.hash;
+
+const movedOn = (list) =>
+  codedError('EPRIOR', `Entry log ${list.entity} ${list.scope} moved on`);
+
+const entryProofLink = (entry) => ({
   seq: entry.seq,
   period: entry.period,
   prev: entry.prev,
@@ -13468,20 +13574,76 @@ const entryView = (entry, salt, content, erased) => ({
   digest: entry.digest,
   hash: entry.hash,
   operation: entry.operation,
+});
+
+const entryView = (entry, salt, content, erased) => ({
+  ...entryProofLink(entry),
   salt,
   content,
   erased,
 });
 
-// Identity and folder of the list of an entity in a scope
-const entryList = (entity, scope) => {
+// Identity and folder of the list of an entity in a scope that a node
+// orders: the node of the periods, '' without them
+const entryList = (entity, scope, node = '') => {
   if (typeof scope !== 'string' || !isJson(scope)) {
     throw new TypeError('Invalid log scope');
   }
-  const slot = slotOf(ENTRY_LIST_DOMAIN, [entity.name, scope]);
+  if (typeof node !== 'string' || !isJson(node)) {
+    throw new TypeError('Invalid log node');
+  }
+  const slot = slotOf(ENTRY_LIST_DOMAIN, [entity.name, scope, node]);
   const folder = listFolder(slot);
-  return { entity: entity.name, scope, encrypt: entity.encrypt, folder };
+  const { encrypt } = entity;
+  const isLedger = entity.isLedger === true;
+  return { entity: entity.name, scope, node, encrypt, isLedger, folder };
 };
+
+// The writes of synchronized records in one scope, as `{ id, revision }`
+// under the sequence of the write, kept by a storage with period hashes
+const CHANGE_ENTITY = Object.freeze({ name: 'changes', encrypt: '' });
+
+const changeList = (scope, node) => entryList(CHANGE_ENTITY, scope, node);
+
+// Application events of `storage.audit()`, by scope
+const AUDIT_ENTITY = Object.freeze({ name: 'audit', encrypt: '' });
+
+const auditList = (scope, node) => entryList(AUDIT_ENTITY, scope, node);
+
+// The calls of a contract, scoped by its hash: each the result digest and
+// the revisions it read, or the status of a failure
+const INVOCATION_ENTITY = Object.freeze({ name: 'invocations', encrypt: '' });
+
+const invocationList = (contract, node) =>
+  entryList(INVOCATION_ENTITY, contract, node);
+
+// Lists only the storage writes, with their names in a refusal
+const SYSTEM_LISTS = new Map([
+  [CHANGE_ENTITY.name, 'change lists'],
+  [AUDIT_ENTITY.name, 'audit lists'],
+  [INVOCATION_ENTITY.name, 'invocation lists'],
+]);
+
+// A grant selects a list by entity and scope. A list has no record for
+// the grant's `filter` or `validate`, so a grant with either is refused
+// rather than taken without them. Its signal ends the call, and `check`
+// asks it again in the record lock before a write
+const listGrant = (right, list, options) => {
+  const { access, signal } = options;
+  if (access === undefined) return { signal, check: () => {} };
+  if (access.hasReadFilter || access.hasValidator) {
+    const message = 'Entry lists take no grant with filter or validate';
+    throw codedError('EACCESS', message);
+  }
+  const resource = { entity: list.entity, scope: list.scope, id: '' };
+  const check = () => access.assert(right, resource);
+  check();
+  return { signal: combinedSignal(signal, access.signal), check };
+};
+
+// The position and hash that name an entry, null without one
+const entryReference = (entry) =>
+  entry === null ? null : { seq: entry.seq, hash: entry.hash };
 
 const kindError = (list, kind) =>
   codedError('EINVALID', `Entry log ${list.entity} ${list.scope} is ${kind}`);
@@ -13530,8 +13692,8 @@ const openEntry = async (keys, list, entry) => {
 // Every entry the caller reads is checked by its own hash and content,
 // and by the link of the entry after it
 const checkedViews = async (list, views, hash) => {
-  const { entity, scope } = list;
-  const result = await verifyEntries(views, { hash, entity, scope });
+  const { entity, scope, node } = list;
+  const result = await verifyEntries(views, { hash, entity, scope, node });
   if (!result.valid) {
     throw corruptedLog(list, `entry ${result.seq}: ${result.reason}`);
   }
@@ -13555,6 +13717,16 @@ const pathViews = async (seqs, viewAt) => {
   }
   await runAll(reads);
   return views;
+};
+
+const pathOptions = ({ from, to, hash, links = false }) => {
+  if (from !== undefined) checkSeq(from);
+  if (to !== undefined) checkSeq(to);
+  if (from !== undefined && !isDigest(hash)) {
+    throw new TypeError('A path from an entry needs its trusted hash');
+  }
+  if (typeof links !== 'boolean') throw new TypeError('Invalid links option');
+  return { from, to, hash, links };
 };
 
 // The skip path from `from` (the head by default) down to `to` (1 by
@@ -13581,8 +13753,8 @@ const verifyPath = async (list, head, options, viewAt) => {
       return { valid: false, entries: [], seq, reason: error.message };
     }
   }
-  const { entity, scope } = list;
-  const result = await verifyEntries(views, { hash, entity, scope });
+  const { entity, scope, node } = list;
+  const result = await verifyEntries(views, { hash, entity, scope, node });
   return { ...result, entries: result.valid ? views : [] };
 };
 
@@ -13612,10 +13784,21 @@ class EntryFiles {
   async #head(list) {
     const files = this.#files;
     const head = await readJsonState(files, list.folder, ENTRY_HEAD);
-    if (head === undefined) return null;
+    if (head === undefined) return this.#noHead(list);
     if (head?.copy === true) throw kindError(list, 'a copy');
+    if (isEmptyHead(head, list)) return null;
     if (!isHead(head, list)) throw corruptedLog(list, 'head');
     return head;
+  }
+
+  // A list without a head is empty while it has no block: a block without
+  // a head is history whose head was lost, which an append would write
+  // over. A first append writes an empty head before any block, so a
+  // crash in it never leaves a block without a head
+  async #noHead(list) {
+    const block = await this.#files.read(list.folder, blockName(0));
+    if (block !== undefined) throw corruptedLog(list, 'head is missing');
+    return null;
   }
 
   async #block(list, block, blocks) {
@@ -13707,7 +13890,7 @@ class EntryFiles {
     const created = [];
     const plains = [];
     const blocks = new Map();
-    const genesis = await entryGenesis(list.entity, list.scope);
+    const genesis = await entryGenesis(list);
     let seq = head?.seq ?? 0;
     let prev = head?.hash ?? genesis;
     for (const item of items) {
@@ -13784,16 +13967,30 @@ class EntryFiles {
     if (periods && head?.period !== period) {
       tasks.push(async () => periods.changed(list, period));
     }
-    return { list, next, tasks };
+    // A first append that seals blocks writes an empty head before them
+    const isFirst = head === null && sealedCount > 0;
+    const empty = isFirst ? { entity, scope, seq: 0 } : null;
+    return { list, next, tasks, empty };
   }
 
-  // The files before the heads of every list and the period floor go
-  // together, then the heads together. A list whose files fail keeps its
-  // head and gets its error; null for a list committed
+  // The empty heads of first appends go first, then the files before the
+  // heads of every list and the period floor together, then the heads
+  // together. A list whose files fail keeps its head and gets its error;
+  // null for a list committed
   async #commitAll(commits) {
     const files = this.#files;
     const failures = commits.map(() => null);
     const write = async () => {
+      const firsts = [];
+      for (let i = 0; i < commits.length; i++) {
+        if (commits[i].empty !== null) firsts.push(i);
+      }
+      const empties = firsts.map((i) => () => {
+        const { list, empty } = commits[i];
+        return writeJsonState(files, list.folder, ENTRY_HEAD, empty);
+      });
+      const started = await runAll(empties.map(caught), MAX_WRITES);
+      for (let i = 0; i < started.length; i++) failures[firsts[i]] = started[i];
       const floor = this.#floor;
       let period = floor;
       for (let i = 0; i < commits.length; i++) {
@@ -13809,6 +14006,7 @@ class EntryFiles {
         owners.push(-1);
       }
       for (let i = 0; i < commits.length; i++) {
+        if (failures[i] !== null) continue;
         const listTasks = commits[i].tasks;
         for (let j = 0; j < listTasks.length; j++) {
           tasks.push(listTasks[j]);
@@ -13842,6 +14040,40 @@ class EntryFiles {
     };
     await files.protect(write);
     return failures;
+  }
+
+  // Before validation and again in the lock. A retry of a stored batch
+  // needs neither validation nor a matching head.
+  async priorView(list, items, expected) {
+    const head = await this.#head(list);
+    const isStored = await this.#storedBatch(list, head, items);
+    if (isStored) return null;
+    const view = headView(head, await entryGenesis(list));
+    if (!isSameHead(expected, view)) throw movedOn(list);
+    return view;
+  }
+
+  // Whether the list holds every operation of a batch, which then gives
+  // its stored entries; `ECONFLICT` when it holds only some
+  async #storedBatch(list, head, items) {
+    const blocks = new Map();
+    let count = 0;
+    for (let i = 0; i < items.length; i++) {
+      const { operation } = items[i];
+      const stored = await this.#lookup(list, head, operation, blocks);
+      if (stored !== null) count++;
+    }
+    if (count === 0 || count === items.length) return count > 0;
+    const message = `Entry log ${list.entity} ${list.scope} holds a part`;
+    throw codedError('ECONFLICT', `${message} of the batch`);
+  }
+
+  async appendChecked(list, items, expected) {
+    await this.priorView(list, items, expected);
+    const parts = [{ list, batches: [items] }];
+    const [outcome] = await this.appendLists(parts);
+    if (outcome.error !== null) throw outcome.error;
+    return outcome.results[0];
   }
 
   // Calls to several lists in one commit. Each list gets the results of
@@ -13899,7 +14131,7 @@ class EntryFiles {
         owners.set(operation, call);
       }
     }
-    const genesis = await entryGenesis(list.entity, list.scope);
+    const genesis = await entryGenesis(list);
     let last = headView(head, genesis);
     let created = [];
     let commit = null;
@@ -13934,7 +14166,7 @@ class EntryFiles {
 
   async head(list) {
     const head = await this.#head(list);
-    const genesis = head ? '' : await entryGenesis(list.entity, list.scope);
+    const genesis = head ? '' : await entryGenesis(list);
     return headView(head, genesis);
   }
 
@@ -13942,7 +14174,7 @@ class EntryFiles {
   // position or the page after one
   async read(list, range) {
     const head = await this.#head(list);
-    const genesis = await entryGenesis(list.entity, list.scope);
+    const genesis = await entryGenesis(list);
     const view = headView(head, genesis);
     const { from, to } = pageWindow(range, view.seq);
     if (from > to) return { entries: [], head: view };
@@ -13970,9 +14202,17 @@ class EntryFiles {
 
   // The body goes; position, period, operation, digests and links stay,
   // so the entries around it still verify. The body keeps `mark`, the
-  // later entry that asked for the erasure; the periods may hold the
-  // erasure until the period of the entry is closed
-  async erase(list, seq, mark) {
+  // later entry that asked for the erasure; with periods the erasure
+  // waits under a mark of theirs, and `eraseMarked` makes it
+  erase(list, seq, mark) {
+    return this.#erase(list, seq, mark, this.#periods !== null);
+  }
+
+  eraseMarked(list, seq, mark) {
+    return this.#erase(list, seq, mark, false);
+  }
+
+  async #erase(list, seq, mark, isHeld) {
     const head = await this.#head(list);
     if (head === null || seq > head.seq) throw missingEntry(seq);
     if (mark > head.seq) throw missingEntry(mark);
@@ -13981,7 +14221,7 @@ class EntryFiles {
     if (seq > sealed) {
       const entry = head.tail[seq - sealed - 1];
       if (isErased(entry)) return 'erased';
-      if (await this.#periods?.hold(list, entry, mark)) return 'marked';
+      if (isHeld) return this.#hold(list, entry, mark);
       entry.body = { mark };
       const write = () => writeJsonState(files, list.folder, ENTRY_HEAD, head);
       await files.protect(write);
@@ -13991,7 +14231,7 @@ class EntryFiles {
     const entries = await this.#block(list, block, new Map());
     const entry = entries[seq - block * BLOCK_ENTRIES - 1];
     if (isErased(entry)) return 'erased';
-    if (await this.#periods?.hold(list, entry, mark)) return 'marked';
+    if (isHeld) return this.#hold(list, entry, mark);
     entry.body = { mark };
     const { entity, scope } = list;
     const stored = { entity, scope, block, entries };
@@ -14000,13 +14240,29 @@ class EntryFiles {
     return 'erased';
   }
 
+  async #hold(list, entry, mark) {
+    await this.#periods.hold(list, entry, mark);
+    return 'marked';
+  }
+
   // Takes back an erasure the periods hold; false when there is none
   async restore(list, seq) {
+    const entry = await this.#marked(list, seq);
+    return entry === null ? false : this.#periods.release(list, entry);
+  }
+
+  // Until when `restore` works, null when there is nothing to restore
+  async restoreUntil(list, seq) {
+    const entry = await this.#marked(list, seq);
+    return entry === null ? null : this.#periods.releaseUntil(list, entry);
+  }
+
+  // An entry whose erasure the periods may still hold
+  async #marked(list, seq) {
     const head = await this.#head(list);
     if (head === null || seq > head.seq) throw missingEntry(seq);
     const entry = await this.#entryAt(list, head, seq, new Map());
-    if (isErased(entry) || this.#periods === null) return false;
-    return this.#periods.release(list, entry);
+    return isErased(entry) || this.#periods === null ? null : entry;
   }
 
   // The path from the newest entry, or from `from` with its trusted
@@ -14017,11 +14273,74 @@ class EntryFiles {
     const blocks = new Map();
     const viewAt = async (seq) => {
       const entry = await this.#entryAt(list, head, seq, blocks);
-      return this.#view(list, entry);
+      return options.links ? entryProofLink(entry) : this.#view(list, entry);
     };
     return verifyPath(list, head, options, viewAt);
   }
 }
+
+const ledgerKept = () => codedError('EINVALID', 'A ledger keeps its entries');
+
+// Keep the head the author named apart from the view given to validate.
+const priorHead = (list, batch, head, validate) => {
+  if (head === undefined || head === null) {
+    if (list.isLedger) throw new TypeError('A ledger append names its head');
+    throw new TypeError('An append with validate needs a head');
+  }
+  if (batch.length > MAX_CHECKED) {
+    throw new RangeError(`Append 1 to ${MAX_CHECKED} entries with a head`);
+  }
+  const operations = new Set(batch.map((item) => item.operation));
+  if (operations.size !== batch.length) {
+    throw new TypeError('Repeated entry operation');
+  }
+  const isHead =
+    isPlainObject(head) && isNatural(head.seq) && isDigest(head.hash);
+  if (!isHead) throw new TypeError('Invalid entry head');
+  if (validate !== undefined && typeof validate !== 'function') {
+    throw new TypeError('Invalid entry validation');
+  }
+  return { seq: head.seq, hash: head.hash };
+};
+
+// Calls `validate(entry, head)` for each entry after `after` up to the
+// head at the start, in order, with the head before the entry as an
+// append calls it. A refusal ends the replay with the error it threw
+const replayEntries = async (log, validate, options) => {
+  if (typeof validate !== 'function') {
+    throw new TypeError('Invalid entry validation');
+  }
+  const { after = 0, access, signal } = options;
+  if (!isNatural(after)) throw new TypeError('Invalid entry position');
+  const reading = { access, signal };
+  const last = await log.head(reading);
+  if (after > last.seq) throw missingEntry(after);
+  let head = after === 0 ? null : last;
+  if (after > 0 && after < last.seq) {
+    const page = await log.read({ ...reading, after: after - 1, limit: 1 });
+    const entry = page.entries[0];
+    if (entry?.seq !== after) throw missingEntry(after);
+    head = { seq: entry.seq, hash: entry.hash, period: entry.period };
+  }
+  let seq = after;
+  while (seq < last.seq) {
+    const limit = Math.min(MAX_PAGE, last.seq - seq);
+    const page = await log.read({ ...reading, after: seq, limit });
+    for (const entry of page.entries) {
+      if (entry.seq !== seq + 1) throw missingEntry(seq + 1);
+      head ??= { seq: 0, hash: entry.prev, period: 0 };
+      try {
+        await validate(entry, head);
+      } catch (error) {
+        return { valid: false, seq: entry.seq, error, head };
+      }
+      head = { seq: entry.seq, hash: entry.hash, period: entry.period };
+      seq++;
+    }
+    if (page.entries.length === 0) throw missingEntry(seq + 1);
+  }
+  return { valid: true, seq: 0, error: null, head: head ?? last };
+};
 
 // The entries of one log entity in one scope. A grant given as `access`
 // selects the log by entity and scope: appends need `write`, erasure
@@ -14030,9 +14349,9 @@ class EntryLog {
   #run = null;
   #list = null;
 
-  constructor(run, entity, scope) {
+  constructor(run, entity, scope, node) {
     this.#run = run;
-    this.#list = entryList(entity, scope);
+    this.#list = entryList(entity, scope, node);
   }
 
   get entity() {
@@ -14043,23 +14362,58 @@ class EntryLog {
     return this.#list.scope;
   }
 
-  #allow(right, access) {
-    if (access === undefined) return;
-    const { entity, scope } = this.#list;
-    access.assert(right, { entity, scope, id: '' });
+  // Only the storage writes its system lists
+  #allow(right, options) {
+    const system = SYSTEM_LISTS.get(this.#list.entity);
+    if (right !== 'read' && system !== undefined) {
+      throw codedError('EINVALID', `The storage writes its ${system}`);
+    }
+    return listGrant(right, this.#list, options);
   }
 
   #read(options, operation) {
-    this.#allow('read', options.access);
+    const { signal } = this.#allow('read', options);
     const isProtected = this.#list.encrypt !== '';
-    return this.#run.read(options.signal, operation, isProtected);
+    return this.#run.read(signal, operation, isProtected);
   }
 
+  // The grant is asked again in the record lock, before the write
+  #write(right, options, operation) {
+    const { signal, check } = this.#allow(right, options);
+    const write = (files) => {
+      check();
+      return operation(files);
+    };
+    return this.#run.write(signal, write);
+  }
+
+  // Validation runs before the record lock, so it may read this list.
   async append(items, options = {}) {
     const batch = appendItems(items);
-    this.#allow('write', options.access);
+    const grant = this.#allow('write', options);
     const list = this.#list;
-    return appendTogether(this.#run, list, batch, options.signal);
+    const { head, validate } = options;
+    const { signal, check } = grant;
+    const isChecked =
+      head !== undefined || validate !== undefined || list.isLedger;
+    if (!isChecked) {
+      return appendTogether(this.#run, list, batch, signal, check);
+    }
+    const expected = priorHead(list, batch, head, validate);
+    if (validate !== undefined) {
+      const look = (files) => files.priorView(list, batch, expected);
+      const view = await this.#run.read(signal, look, list.encrypt !== '');
+      if (view !== null) {
+        const value = Array.isArray(items) ? batch : batch[0];
+        await validate(copyJson(value), view);
+      }
+    }
+    const append = (files) => files.appendChecked(list, batch, expected);
+    return this.#write('write', options, append);
+  }
+
+  async replay(validate, options = {}) {
+    return replayEntries(this, validate, options);
   }
 
   async head(options = {}) {
@@ -14085,36 +14439,45 @@ class EntryLog {
     checkSeq(seq);
     checkSeq(mark);
     if (mark <= seq) throw new RangeError('A mark is a later entry');
-    this.#allow('delete', options.access);
     const list = this.#list;
+    if (list.isLedger) throw ledgerKept();
     const erase = (files) => files.erase(list, seq, mark);
-    return this.#run.write(options.signal, erase);
+    return this.#write('delete', options, erase);
   }
 
   async restore(seq, options = {}) {
     checkSeq(seq);
-    this.#allow('delete', options.access);
     const list = this.#list;
     const restore = (files) => files.restore(list, seq);
-    return this.#run.write(options.signal, restore);
+    return this.#write('delete', options, restore);
   }
 
-  // A proof of the entry in the newest closed period
+  async restoreUntil(seq, options = {}) {
+    checkSeq(seq);
+    const list = this.#list;
+    return this.#read(options, (files) => files.restoreUntil(list, seq));
+  }
+
+  // A proof of the entry in the newest closed period, or by the record
+  // `options.record` that pinned the list
   async prove(seq, options = {}) {
     checkSeq(seq);
-    this.#allow('read', options.access);
-    return this.#run.prove(options.signal, this.#list, seq);
+    const { record } = options;
+    if (record !== undefined) checkSeq(record);
+    const { signal } = this.#allow('read', options);
+    return this.#run.prove(signal, this.#list, seq, record);
+  }
+
+  // The record that closes the open period keeps a proof of the list, for
+  // a check by the period that decides an entry. Returns the period
+  async pin(options = {}) {
+    const { signal, check } = this.#allow('write', options);
+    return this.#run.pin(signal, this.#list, check);
   }
 
   async verify(options = {}) {
-    const { from, to, hash } = options;
-    if (from !== undefined) checkSeq(from);
-    if (to !== undefined) checkSeq(to);
-    if (from !== undefined && !isDigest(hash)) {
-      throw new TypeError('A path from an entry needs its trusted hash');
-    }
+    const settings = pathOptions(options);
     const list = this.#list;
-    const settings = { from, to, hash };
     return this.#read(options, (files) => files.verify(list, settings));
   }
 }
@@ -14166,10 +14529,12 @@ const markBlock = (mask, index, isStored) => {
   mask[digit] = isStored ? mask[digit] | bit : mask[digit] & ~bit;
 };
 
+const isMarked = (mask, index) => (mask[index >> 2] & (1 << (index & 3))) !== 0;
+
 // The highest marked index at or below `index`, -1 when none
 const markedBelow = (mask, index) => {
   for (let i = index; i >= 0; i--) {
-    if ((mask[i >> 2] & (1 << (i & 3))) !== 0) return i;
+    if (isMarked(mask, i)) return i;
   }
   return -1;
 };
@@ -14199,8 +14564,8 @@ const isCopyBlock = (stored, list, block) => {
   let previous = block * BLOCK_ENTRIES;
   for (let i = 0; i < items.length; i++) {
     const entry = items[i];
-    if (!isStoredEntry(entry) || entry.seq <= previous) return false;
-    if (blockOf(entry.seq) !== block) return false;
+    if (!isStoredEntry(entry) && !isEntryProofLink(entry)) return false;
+    if (entry.seq <= previous || blockOf(entry.seq) !== block) return false;
     previous = entry.seq;
   }
   return true;
@@ -14218,11 +14583,6 @@ const isTrustedHead = (head) =>
   isDigest(head.hash) &&
   isNatural(head.period);
 
-const isIncoming = (entry) =>
-  isEntryView(entry) &&
-  isRecordId(entry.operation) &&
-  (entry.erased || isJson(entry.content));
-
 // Entries as `read` and `verify` of the owner return them and the head the
 // caller trusts, copied before the caller can change them
 const incomingPage = (page) => {
@@ -14233,16 +14593,14 @@ const incomingPage = (page) => {
   if (!Array.isArray(items) || items.length > MAX_STORE) {
     throw new RangeError(`Store up to ${MAX_STORE} entries`);
   }
-  if (!items.every(isIncoming)) throw new TypeError('Invalid log entry');
-  for (const entry of items) {
-    if (!entry.erased) checkContentSize(entry.content);
-  }
+  if (!items.every(isEntryView)) throw new TypeError('Invalid log entry');
   const { seq, hash, period } = page.head;
-  const copied = items.map((entry) =>
-    entry.erased
-      ? entryView(entry, '', null, true)
-      : entryView(entry, entry.salt, copyJson(entry.content), false),
-  );
+  const copied = items.map((entry) => {
+    if (entry.erased === undefined) return entryProofLink(entry);
+    if (entry.erased) return entryView(entry, '', null, true);
+    checkContentSize(entry.content);
+    return entryView(entry, entry.salt, copyJson(entry.content), false);
+  });
   return { entries: copied, head: { seq, hash, period } };
 };
 
@@ -14254,21 +14612,14 @@ const copyRange = (range) => {
   return { first: range.first, last: range.last };
 };
 
+// Every field the hash covers, so neither of two copies is taken unchecked
 const isSameEntry = (stored, entry) =>
   stored.hash === entry.hash &&
   stored.digest === entry.digest &&
-  stored.operation === entry.operation;
-
-const storedEntry = (entry, body) => ({
-  seq: entry.seq,
-  period: entry.period,
-  prev: entry.prev,
-  skip: entry.skip,
-  digest: entry.digest,
-  hash: entry.hash,
-  operation: entry.operation,
-  body,
-});
+  stored.operation === entry.operation &&
+  stored.period === entry.period &&
+  stored.prev === entry.prev &&
+  stored.skip === entry.skip;
 
 // Maximal runs of positions from `first` to `last` without an entry
 const absentRanges = (stored, first, last) => {
@@ -14334,22 +14685,28 @@ const checkHead = (list, stored, trusted, genesis) => {
   }
 };
 
-// Entries by position, newest first. A page and a path read apart may
-// give one entry twice, once erased: the erased one is kept when the
-// sender may erase, else the one with content
-const newestFirst = (list, page, erasures) => {
+// Check even duplicates. An allowed erasure wins over content, content
+// over a link, and a link over an erasure from another sender.
+const newestFirst = async (list, page, erasures, genesis) => {
   const found = new Map();
+  const priority = (entry) => {
+    if (entry.erased) return erasures ? 3 : 0;
+    return entry.erased === false ? 2 : 1;
+  };
   for (let i = 0; i < page.entries.length; i++) {
     const entry = page.entries[i];
     if (entry.seq > page.head.seq) {
       throw untrustedEntry(list, entry.seq, 'after the trusted head');
     }
+    const problem = await entryProblem(entry, genesis);
+    if (problem !== '') throw untrustedEntry(list, entry.seq, problem);
     const known = found.get(entry.seq);
     if (known !== undefined && !isSameEntry(known, entry)) {
       throw untrustedEntry(list, entry.seq, 'given twice, differently');
     }
-    const isPreferred = entry.erased === erasures;
-    if (known === undefined || isPreferred) found.set(entry.seq, entry);
+    if (!known || priority(entry) > priority(known)) {
+      found.set(entry.seq, entry);
+    }
   }
   return [...found.values()].sort((a, b) => b.seq - a.seq);
 };
@@ -14362,6 +14719,16 @@ const expectLink = (list, expected, seq, hash, period) => {
   if (known === undefined) return void expected.set(seq, { hash, period });
   if (known.hash !== hash) throw rewrittenLog(list, `links to ${seq} differ`);
   known.period = Math.min(known.period, period);
+};
+
+// The positions up to `top` whose skip link names `seq`: `seq` plus a
+// part of the skew binary form that ends there, a few per position
+const skipSources = (seq, top) => {
+  const sources = [];
+  for (let part = 1; seq + part <= top; part = part * 2 + 1) {
+    if (skipOf(seq + part) === seq) sources.push(seq + part);
+  }
+  return sources;
 };
 
 // A head that moved on must name the stored head through the given entries:
@@ -14398,7 +14765,7 @@ class CopyFiles {
   async #head(list) {
     const files = this.#files;
     const head = await readJsonState(files, list.folder, ENTRY_HEAD);
-    if (head === undefined) return null;
+    if (head === undefined || isEmptyHead(head, list)) return null;
     if (head?.copy !== true) throw kindError(list, 'not a copy');
     if (!isCopyHead(head, list)) throw corruptedLog(list, 'head');
     return head;
@@ -14425,6 +14792,18 @@ class CopyFiles {
   async #entryAt(list, seq, blocks) {
     const found = await this.#block(list, blockOf(seq), blocks);
     return found.get(seq) ?? null;
+  }
+
+  // A stored entry far from a page: its block is read only when marked as
+  // holding entries, which it is before it is written
+  async #markedAt(list, head, seq, blocks, masks) {
+    const block = blockOf(seq);
+    const bitmap = bitmapOf(block);
+    if (head === null || !head.bitmaps.includes(bitmap)) return null;
+    const mask = await this.#mask(list, bitmap, masks);
+    const index = block - bitmap * BITMAP_BLOCKS;
+    if (mask === null || !isMarked(mask, index)) return null;
+    return this.#entryAt(list, seq, blocks);
   }
 
   async #mask(list, bitmap, masks) {
@@ -14466,8 +14845,8 @@ class CopyFiles {
   // back. Stored entries next to it must agree, or the history was
   // rewritten; nothing is written then
   async #check(list, sorted, trusted, head, blocks) {
-    const genesis = await entryGenesis(list.entity, list.scope);
     const expected = new Map();
+    const masks = new Map();
     const positions = new Set(sorted.map((entry) => entry.seq));
     expectLink(list, expected, trusted.seq, trusted.hash, trusted.period);
     let isJoined = head === null || head.seq === trusted.seq;
@@ -14478,8 +14857,6 @@ class CopyFiles {
         checkJoin(list, expected, head);
         isJoined = true;
       }
-      const problem = await entryProblem(entry, genesis);
-      if (problem !== '') throw untrustedEntry(list, seq, problem);
       const stored = await this.#entryAt(list, seq, blocks);
       if (stored !== null && !isSameEntry(stored, entry)) {
         throw rewrittenLog(list, `entry ${seq} differs from the stored one`);
@@ -14487,6 +14864,12 @@ class CopyFiles {
       if (!positions.has(seq + 1)) {
         const after = await this.#entryAt(list, seq + 1, blocks);
         if (after) expectLink(list, expected, seq, after.prev, after.period);
+      }
+      // Stored entries whose skip names this position name it too
+      for (const source of skipSources(seq, trusted.seq)) {
+        if (positions.has(source)) continue;
+        const above = await this.#markedAt(list, head, source, blocks, masks);
+        if (above) expectLink(list, expected, seq, above.skip, above.period);
       }
       const link = expected.get(seq);
       if (link === undefined && stored === null) {
@@ -14503,7 +14886,23 @@ class CopyFiles {
         throw untrustedEntry(list, seq, 'period differs from the head');
       }
       expectLink(list, expected, seq - 1, entry.prev, entry.period);
-      expectLink(list, expected, skipOf(seq), entry.skip, entry.period);
+      const position = skipOf(seq);
+      expectLink(list, expected, position, entry.skip, entry.period);
+      if (position > 0 && !positions.has(position)) {
+        const skipped = await this.#markedAt(
+          list,
+          head,
+          position,
+          blocks,
+          masks,
+        );
+        if (skipped !== null && skipped.hash !== entry.skip) {
+          throw rewrittenLog(list, `entry ${seq} skips to another entry`);
+        }
+        if (skipped !== null && skipped.period > entry.period) {
+          throw untrustedEntry(list, seq, 'period goes back');
+        }
+      }
       if (seq === 1 || positions.has(seq - 1)) continue;
       const before = await this.#entryAt(list, seq - 1, blocks);
       if (before !== null && before.hash !== entry.prev) {
@@ -14523,14 +14922,13 @@ class CopyFiles {
     return sealEntry(this.#keys, list, entry.seq, plain);
   }
 
-  // New entries are added. An erased entry erases its stored copy only
-  // from a sender that may erase, and is stored for a hole only then:
-  // otherwise it is just a link. An erased stored entry never gets its
-  // content back
+  // A stored link has no body. Content fills it, an erasure replaces
+  // either, and nothing replaces an erasure.
   async #merge(list, sorted, blocks, erasures) {
     const changed = new Set();
     const created = new Set();
-    const added = [];
+    const operations = [];
+    let added = 0;
     let erased = 0;
     for (let i = 0; i < sorted.length; i++) {
       const entry = sorted[i];
@@ -14538,16 +14936,22 @@ class CopyFiles {
       const block = blockOf(entry.seq);
       const found = await this.#block(list, block, blocks);
       const stored = found.get(entry.seq);
-      const isErasure = stored && stored.body !== null && entry.erased;
-      if (stored && !isErasure) continue;
-      const body = await this.#bodyOf(list, entry);
+      const isLink = entry.erased === undefined;
+      if (stored && isLink) continue;
+      if (stored?.body === null) continue;
+      if (stored?.body && !entry.erased) continue;
+      const value = entryProofLink(entry);
+      if (!isLink) {
+        value.body = await this.#bodyOf(list, entry);
+        if (stored?.body) erased++;
+        else added++;
+      }
       if (found.size === 0) created.add(block);
-      found.set(entry.seq, storedEntry(entry, body));
+      if (!stored) operations.push(entry);
+      found.set(entry.seq, value);
       changed.add(block);
-      if (stored) erased++;
-      else added.push(entry);
     }
-    return { changed, created, added, erased };
+    return { changed, created, operations, added, erased };
   }
 
   // Marks new blocks in their bitmaps; a new bitmap joins the head's list
@@ -14589,14 +14993,15 @@ class CopyFiles {
     for (let i = 0; i < stored.length; i++) {
       views.push(await openEntry(this.#keys, list, stored[i]));
     }
-    const { entity, scope } = list;
+    const { entity, scope, node } = list;
     const runs = runsOf(views);
     for (let i = 0; i < runs.length; i++) {
       const top = runs[i].at(-1).seq;
       const above = top < head.seq ? top + 1 : 0;
       const after = above ? await this.#entryAt(list, above, blocks) : null;
       const hash = above ? after?.prev : head.hash;
-      const result = await verifyEntries(runs[i], { hash, entity, scope });
+      const check = { hash, entity, scope, node };
+      const result = await verifyEntries(runs[i], check);
       if (!result.valid) {
         throw corruptedLog(list, `entry ${result.seq}: ${result.reason}`);
       }
@@ -14630,19 +15035,19 @@ class CopyFiles {
     const head = await this.#head(list);
     if (head === null) await this.#clear(list);
     const trusted = page.head;
-    const genesis = await entryGenesis(list.entity, list.scope);
+    const genesis = await entryGenesis(list);
     checkHead(list, head, trusted, genesis);
-    const sorted = newestFirst(list, page, erasures);
+    const sorted = await newestFirst(list, page, erasures, genesis);
     const blocks = new Map();
     await this.#check(list, sorted, trusted, head, blocks);
     const merged = await this.#merge(list, sorted, blocks, erasures);
-    const { changed, created, added, erased } = merged;
+    const { changed, created, operations, added, erased } = merged;
     const masks = new Map();
     const { bitmaps, marked } = await this.#mark(list, head, created, masks);
     const isMoved = trusted.seq > (head?.seq ?? 0);
     const isListed = bitmaps.length !== (head?.bitmaps.length ?? 0);
     const view = headView(trusted, '');
-    const result = { head: view, added: added.length, erased };
+    const result = { head: view, added, erased };
     if (!isMoved && changed.size === 0) return result;
     const files = this.#files;
     const salt = head?.salt ?? createSalt();
@@ -14654,7 +15059,7 @@ class CopyFiles {
     // the index names already is not counted again
     const loaded = new Map();
     const fresh = [];
-    for (const entry of added) {
+    for (const entry of operations) {
       const { operation } = entry;
       const seq = await index.lookup(count, operation, rebuild, loaded);
       if (seq !== entry.seq) fresh.push(entry);
@@ -14703,7 +15108,7 @@ class CopyFiles {
 
   async head(list) {
     const head = await this.#head(list);
-    const genesis = head ? '' : await entryGenesis(list.entity, list.scope);
+    const genesis = head ? '' : await entryGenesis(list);
     return headView(head, genesis);
   }
 
@@ -14711,7 +15116,7 @@ class CopyFiles {
   // ascending, and the ranges of it the copy lacks
   async read(list, range) {
     const head = await this.#head(list);
-    const genesis = await entryGenesis(list.entity, list.scope);
+    const genesis = await entryGenesis(list);
     const view = headView(head, genesis);
     const { from, to } = pageWindow(range, view.seq);
     if (from > to) return { entries: [], missing: [], head: view };
@@ -14720,6 +15125,7 @@ class CopyFiles {
     for (let block = blockOf(from); block <= blockOf(to); block++) {
       const found = await this.#block(list, block, blocks);
       for (const entry of found.values()) {
+        if (entry.body === undefined) continue;
         if (entry.seq >= from && entry.seq <= to) stored.push(entry);
       }
     }
@@ -14733,7 +15139,7 @@ class CopyFiles {
   async scan(list, range) {
     const head = await this.#head(list);
     if (head === null) {
-      const genesis = await entryGenesis(list.entity, list.scope);
+      const genesis = await entryGenesis(list);
       return { entries: [], head: headView(null, genesis) };
     }
     const { before, limit } = range;
@@ -14747,7 +15153,8 @@ class CopyFiles {
       const stored = [...(await this.#block(list, block, blocks)).values()];
       for (let i = stored.length - 1; i >= 0; i--) {
         if (found.length === limit) break;
-        if (stored[i].seq <= top) found.push(stored[i]);
+        const entry = stored[i];
+        if (entry.seq <= top && entry.body !== undefined) found.push(entry);
       }
       block = await this.#storedBelow(list, head, block - 1, masks);
     }
@@ -14764,10 +15171,10 @@ class CopyFiles {
     const seq = await index.lookup(head.indexed, operation, rebuild);
     if (seq === 0 || seq > head.seq) return null;
     const entry = await this.#entryAt(list, seq, new Map());
-    if (entry === null || entry.operation !== operation) return null;
+    if (entry?.body === undefined || entry.operation !== operation) return null;
     const view = await openEntry(this.#keys, list, entry);
-    const { entity, scope } = list;
-    const result = await verifyEntries([view], { entity, scope });
+    const { entity, scope, node } = list;
+    const result = await verifyEntries([view], { entity, scope, node });
     if (!result.valid) throw corruptedLog(list, `entry ${seq}`);
     return view;
   }
@@ -14780,7 +15187,7 @@ class CopyFiles {
     const entry = found.get(seq);
     if (entry === undefined) throw notStored(seq);
     if (entry.body === null) return false;
-    found.set(seq, storedEntry(entry, null));
+    entry.body = null;
     await this.#files.protect(() => this.#writeBlock(list, block, found));
     return true;
   }
@@ -14795,19 +15202,19 @@ class CopyFiles {
     const blocks = new Map();
     const changed = [];
     const emptied = [];
-    const removed = [];
+    let removed = 0;
     const lowest = blockOf(range.first);
     let block = await this.#storedBelow(list, head, blockOf(last), masks);
     while (block >= lowest) {
       const found = await this.#block(list, block, blocks);
-      const count = removed.length;
-      for (const entry of [...found.values()]) {
+      const count = found.size;
+      for (const entry of found.values()) {
         if (entry.seq < range.first || entry.seq > last) continue;
         found.delete(entry.seq);
-        removed.push(entry);
+        if (entry.body !== undefined) removed++;
       }
       if (found.size === 0) emptied.push(block);
-      else if (removed.length > count) changed.push(block);
+      else if (found.size < count) changed.push(block);
       block = await this.#storedBelow(list, head, block - 1, masks);
     }
     const cleared = new Set();
@@ -14816,7 +15223,7 @@ class CopyFiles {
       markBlock(masks.get(bitmap), empty - bitmap * BITMAP_BLOCKS, false);
       cleared.add(bitmap);
     }
-    if (removed.length === 0 && cleared.size === 0) return 0;
+    if (changed.length === 0 && cleared.size === 0) return 0;
     const files = this.#files;
     const bitmaps = head.bitmaps.slice();
     await files.protect(async () => {
@@ -14844,7 +15251,7 @@ class CopyFiles {
         await writeJsonState(files, list.folder, ENTRY_HEAD, next);
       }
     });
-    return removed.length;
+    return removed;
   }
 
   // Files a removed copy left behind: a new copy starts in an empty folder.
@@ -14880,6 +15287,8 @@ class CopyFiles {
     const viewAt = async (seq) => {
       const entry = await this.#entryAt(list, seq, blocks);
       if (entry === null) throw notStored(seq);
+      if (options.links) return entryProofLink(entry);
+      if (entry.body === undefined) throw notStored(seq);
       return openEntry(this.#keys, list, entry);
     };
     return verifyPath(list, head, options, viewAt);
@@ -14909,10 +15318,10 @@ class EntryCopy {
   #copies = null;
   #list = null;
 
-  constructor(run, copies, entity, scope) {
+  constructor(run, copies, entity, scope, node) {
     this.#run = run;
     this.#copies = copies;
-    this.#list = entryList(entity, scope);
+    this.#list = entryList(entity, scope, node);
   }
 
   get entity() {
@@ -14923,33 +15332,38 @@ class EntryCopy {
     return this.#list.scope;
   }
 
-  #allow(right, access) {
-    if (access === undefined) return;
-    const { entity, scope } = this.#list;
-    access.assert(right, { entity, scope, id: '' });
-  }
-
   #read(options, operation) {
-    this.#allow('read', options.access);
+    const { signal } = listGrant('read', this.#list, options);
     const isProtected = this.#list.encrypt !== '';
-    return this.#run.read(options.signal, operation, isProtected);
+    return this.#run.read(signal, operation, isProtected);
   }
 
+  // The grant is asked again in the record lock, before the write
   #write(right, options, operation) {
-    this.#allow(right, options.access);
-    return this.#run.write(options.signal, operation);
+    const { signal, check } = listGrant(right, this.#list, options);
+    const write = () => {
+      check();
+      return operation();
+    };
+    return this.#run.write(signal, write);
   }
 
-  // `erasures: true` only for pages of the owner: `erased` is outside the
-  // hash, so any other sender could erase content with it
+  // A page of the list's own node erases what it shows erased, so an
+  // erasure reaches every copy that comes back; `erased` is outside the
+  // hash, so a page from anyone else takes `erasures: false`. A ledger
+  // copy keeps every content.
   async store(page, options = {}) {
     const checked = incomingPage(page);
-    const { erasures = false } = options;
+    const { erasures = true } = options;
     if (typeof erasures !== 'boolean') throw new TypeError('Invalid erasures');
     const list = this.#list;
-    const copies = this.#copies;
-    const store = () => copies.store(list, checked, erasures);
+    const isErasing = erasures && !list.isLedger;
+    const store = () => this.#copies.store(list, checked, isErasing);
     return this.#write('write', options, store);
+  }
+
+  async replay(validate, options = {}) {
+    return replayEntries(this, validate, options);
   }
 
   async head(options = {}) {
@@ -14985,6 +15399,7 @@ class EntryCopy {
   async erase(seq, options = {}) {
     checkSeq(seq);
     const list = this.#list;
+    if (list.isLedger) throw ledgerKept();
     const copies = this.#copies;
     return this.#write('delete', options, () => copies.erase(list, seq));
   }
@@ -14992,20 +15407,15 @@ class EntryCopy {
   async drop(range, options = {}) {
     const checked = copyRange(range);
     const list = this.#list;
+    if (list.isLedger) throw ledgerKept();
     const copies = this.#copies;
     return this.#write('delete', options, () => copies.drop(list, checked));
   }
 
   async verify(options = {}) {
-    const { from, to, hash } = options;
-    if (from !== undefined) checkSeq(from);
-    if (to !== undefined) checkSeq(to);
-    if (from !== undefined && !isDigest(hash)) {
-      throw new TypeError('A path from an entry needs its trusted hash');
-    }
+    const settings = pathOptions(options);
     const list = this.#list;
     const copies = this.#copies;
-    const settings = { from, to, hash };
     return this.#read(options, () => copies.verify(list, settings));
   }
 
@@ -15955,6 +16365,13 @@ const binaryChunkDigests = async (bytes, value) => {
 // the body write and receipt save succeed. Sealing rereads bytes without
 // such a record, including after reopening, to detect damage after a write.
 const binaryHashedFiles = new WeakMap();
+// The chunk each draft's recovery goes on from, by mutation key, since the
+// files were opened: Infinity once its receipt names every byte a hash
+// confirmed. Writes keep the receipt, so only a crash leaves bytes it
+// leaves out. A recovery reads BINARY_RECOVER_BYTES at most in one open
+// and goes on in the next, so no call reads a whole sparse body
+const binaryRecoveredFiles = new WeakMap();
+const BINARY_RECOVER_BYTES = 64 * 1024 * 1024;
 
 // `bytes` at `start` are whole chunks: their digests are given or are the
 // manifest's
@@ -17061,6 +17478,7 @@ class BinaryDraft {
       // their removal fails here
       const retire = async () => {
         await binaryRemoveReceipt(files, this.namespace, this.id);
+        this.#context.recovered.delete(this.#key);
         if (reused === null) return;
         await files.binary.remove(this.#bodies, this.id).catch(() => {});
       };
@@ -17197,7 +17615,11 @@ class BinaryStore {
     const handles = this.#handles;
     if (!binaryHashedFiles.has(files)) binaryHashedFiles.set(files, new Map());
     const hashed = binaryHashedFiles.get(files);
-    const context = { files: this.#files, budget, handles, hashed };
+    if (!binaryRecoveredFiles.has(files)) {
+      binaryRecoveredFiles.set(files, new Map());
+    }
+    const recovered = binaryRecoveredFiles.get(files);
+    const context = { files: this.#files, budget, handles, hashed, recovered };
     this.#context = { ...context, owner: this };
     const access = keyAccess(options.keys);
     this.#keys = access === null ? null : options.keys;
@@ -17409,6 +17831,8 @@ class BinaryStore {
     const { namespace, id, size, manifest, hash, existing } = request;
     const { signal, recover } = request;
     signal?.throwIfAborted();
+    const { recovered } = this.#context;
+    const key = binaryMutationKey(namespace, id);
     const receipt = await binaryReadReceipt(this.#files, namespace, id);
     const recovery = { checked: 0, confirmed: 0, bytes: 0 };
     if (receipt === null) {
@@ -17438,6 +17862,7 @@ class BinaryStore {
         await binaryWriteManifest(this.#files, namespace, id, manifest, signal);
       }
       await binaryWriteReceipt(this.#files, created, signal);
+      recovered.set(key, Infinity);
       return { manifest, recovery, chunkSize };
     }
     const expected = receipt.manifest;
@@ -17449,17 +17874,20 @@ class BinaryStore {
     if (isSizeConflict || isHashConflict || isManifestConflict) {
       throw codedError('ECONFLICT', 'Binary draft options conflict');
     }
-    const restored =
-      recover && expected !== null
-        ? await this.#recover(receipt, signal)
-        : recovery;
     const { chunkSize } = receipt;
-    return { manifest: expected, recovery: restored, chunkSize };
+    const from = recovered.get(key) ?? 0;
+    const isDue = recover && expected !== null && from < Infinity;
+    if (!isDue) return { manifest: expected, recovery, chunkSize };
+    const restored = await this.#recover(receipt, from, signal);
+    recovered.set(key, restored.next);
+    return { manifest: expected, recovery: restored.recovery, chunkSize };
   }
 
   // Bytes present after a crash but absent from the receipt are suspect: only
-  // a matching manifest chunk hash may confirm them
-  async #recover(receipt, signal) {
+  // a matching manifest chunk hash may confirm them. A sparse body reads as
+  // zeros, which confirm nothing. One call reads BINARY_RECOVER_BYTES at
+  // most from chunk `from` and gives the chunk the next one goes on from
+  async #recover(receipt, from, signal) {
     const { namespace, body, manifest } = receipt;
     const { chunkSize, chunks } = manifest;
     const files = this.#files;
@@ -17471,13 +17899,18 @@ class BinaryStore {
     let checked = 0;
     let confirmed = 0;
     let bytes = 0;
+    let next = Infinity;
     const chunkHash = binaryChunkHash(manifest);
-    for (let index = 0; index < chunks.length; index++) {
+    for (let index = from; index < chunks.length; index++) {
       signal?.throwIfAborted();
       const start = index * chunkSize;
       const end = Math.min(start + chunkSize, manifest.size);
       if (end > physical) break;
       if (binaryContains(ranges, start, end)) continue;
+      if (bytes >= BINARY_RECOVER_BYTES) {
+        next = index;
+        break;
+      }
       const count = end - start;
       checked++;
       bytes += count;
@@ -17497,10 +17930,10 @@ class BinaryStore {
       confirmed++;
     }
     const recovery = { checked, confirmed, bytes };
-    if (confirmed === 0) return recovery;
-    const next = { ...receipt, length, ranges, fragments };
-    await binaryWriteReceipt(files, next, signal);
-    return recovery;
+    if (confirmed === 0) return { recovery, next };
+    const restored = { ...receipt, length, ranges, fragments };
+    await binaryWriteReceipt(files, restored, signal);
+    return { recovery, next };
   }
 
   async #find(ref) {
@@ -17733,7 +18166,9 @@ class BinaryStore {
         ? null
         : await binaryReadDescriptor(files, binaryRefOf(receipt));
     await binaryRemoveReceipt(files, namespace, id);
-    this.#context.hashed.delete(binaryMutationKey(namespace, id));
+    const key = binaryMutationKey(namespace, id);
+    this.#context.hashed.delete(key);
+    this.#context.recovered.delete(key);
     if (current?.body !== id) {
       await files.binary.remove(binaryFolder(namespace, 'bodies'), id);
     }
@@ -18086,1404 +18521,6 @@ const serveMedia = async (binary, request, ref, options = {}) => {
   }
 };
 
-// chain.js
-
-const BLOCK_DOMAIN = 'gs:block:2';
-const BLOCK_DATA_DOMAIN = 'gs:block-data:1';
-const ROTATION_DOMAIN = 'gs:key-rotation:1';
-const CHAIN_SERIES = 'chain';
-const SERIES_LENGTH = 256;
-const ROTATION_FIELDS = [
-  'type',
-  'series',
-  'from',
-  'to',
-  'trust',
-  'endorsement',
-  'proof',
-  'until',
-];
-const TAIL_FILE = 'tail.json';
-const CHAIN_FOLDER = 'audit';
-const GENESIS_DATA = { genesis: true };
-const HEADER_CACHE = 256;
-const SLOT_BITS = 256;
-const MARKER_FIELDS = ['chain', 'sequence', 'previous', 'timestamp'];
-
-const blockFolderOf = (folder, hash) => `${folder}/blocks/${hash.slice(0, 2)}`;
-
-const withoutData = (block) => {
-  const header = { ...block };
-  delete header.data;
-  return header;
-};
-
-const hashHeader = (block) => {
-  const body = block.record === true ? withoutData(block) : block;
-  return digest(BLOCK_DOMAIN, withoutSignature(body));
-};
-
-// Hash the supplied payload even if a caller changed it after reading a block.
-const hashBlock = async (block) => {
-  if (block.record !== true) return hashHeader(block);
-  const dataHash = await digest(BLOCK_DATA_DOMAIN, block.data);
-  return hashHeader({ ...block, dataHash });
-};
-
-// A pruning marker repeats the position of the record header it keeps
-const isMarkerOf = (marker, hash, header) =>
-  marker.hash === hash &&
-  header.data === undefined &&
-  MARKER_FIELDS.every((key) => marker[key] === header[key]);
-
-// The authenticated header distinguishes record publication from arbitrary
-// payloads on the same chain.
-const auditRecordData = (data) => {
-  const eviction = data?.operation === 'evict';
-  const valid = eviction ? data.checksum === null : isDigest(data?.checksum);
-  return data?.type === 'record' && isRecordId(data.id) && valid ? data : null;
-};
-
-const checkRouting = (routing) => {
-  if (!routing || !isRecordId(routing.id)) return false;
-  if (routing.checksum !== null && !isDigest(routing.checksum)) return false;
-  if (!isNatural(routing.count)) return false;
-  const { links } = routing;
-  if (!Array.isArray(links) || links.length > SLOT_BITS) return false;
-  let depth = -1;
-  for (const link of links) {
-    if (!Array.isArray(link) || link.length !== 2) return false;
-    const [bit, hash] = link;
-    if (!Number.isInteger(bit) || bit <= depth || bit >= SLOT_BITS) {
-      return false;
-    }
-    if (!isDigest(hash)) return false;
-    depth = bit;
-  }
-  return true;
-};
-
-// The first differing bit of two slots, from the high bit of the first
-// digit; SLOT_BITS when they are equal
-const slotSplit = (left, right) => {
-  let bit = 0;
-  for (let i = 0; i < left.length; i++) {
-    const different = parseInt(left[i], 16) ^ parseInt(right[i], 16);
-    if (different !== 0) return bit + Math.clz32(different) - 28;
-    bit += 4;
-  }
-  return SLOT_BITS;
-};
-
-const isSeries = (value) =>
-  typeof value === 'string' &&
-  value.length > 0 &&
-  value.length <= SERIES_LENGTH;
-
-const hasFields = (value, count) =>
-  typeof value === 'object' &&
-  value !== null &&
-  Object.keys(value).length === count;
-
-const isKeyName = (value, count) =>
-  hasFields(value, count) &&
-  isSegment(value.key) &&
-  isKeyVersion(value.version);
-
-// A rotation names the version trusted until now, signed by it, and the
-// next one, signed by itself. A series root has no previous version.
-const checkRotation = (data) => {
-  if (!hasFields(data, ROTATION_FIELDS.length)) return 'Invalid rotation';
-  if (!ROTATION_FIELDS.every((key) => Object.hasOwn(data, key))) {
-    return 'Invalid rotation';
-  }
-  const { series, from, to, trust, endorsement, proof, until } = data;
-  if (!isSeries(series)) return 'Invalid rotation series';
-  const isBound = Number.isSafeInteger(until);
-  const isPeriodic = from !== null && series !== CHAIN_SERIES;
-  if (until !== null && (!isBound || !isPeriodic)) {
-    return 'Invalid rotation bound';
-  }
-  if (!isKeyName(to, 3) || typeof to.publicKey !== 'string') {
-    return 'Invalid rotation key';
-  }
-  if (typeof proof !== 'string') return 'Invalid rotation proof';
-  if (from === null) {
-    const isRoot = trust === null && endorsement === null;
-    return isRoot && series !== CHAIN_SERIES ? '' : 'Invalid rotation source';
-  }
-  if (!isKeyName(from, 2) || !isDigest(trust)) {
-    return 'Invalid rotation source';
-  }
-  if (typeof endorsement !== 'string') return 'Invalid rotation endorsement';
-  const isOlder = from.key === to.key && to.version <= from.version;
-  return isOlder ? 'Invalid rotation order' : '';
-};
-
-const isRotationData = (data) =>
-  typeof data === 'object' && data !== null && data.type === 'rotation';
-
-// The genesis and rotation blocks decide who signs the blocks after them
-const isAnchorBlock = (block) =>
-  block.sequence === 0 || (block.record !== true && isRotationData(block.data));
-
-// Every block after the genesis names the newest anchor before it
-const anchorAfter = (hash, block) =>
-  isAnchorBlock(block) ? hash : block.rotation;
-
-// Both rotation signatures bind the announcement to its chain position
-// and to the end of the periods the retired checkpoint version sealed
-const rotationDigest = (block) => {
-  const { series, from, to, trust, until } = block.data;
-  const { chain, previous } = block;
-  const body = { chain, previous, series, from, to, trust, until };
-  return digest(ROTATION_DOMAIN, body);
-};
-
-// The end of the last period a retired checkpoint version sealed, asked
-// inside the chain lock; null when it sealed none
-const boundOf = async (until) => {
-  const value = typeof until === 'function' ? await until() : until;
-  if (value === null || value === undefined) return null;
-  if (!Number.isSafeInteger(value)) throw new TypeError('Invalid bound');
-  return value;
-};
-
-const ROOT_HINT = 'open the chain with its root key, or start a new audit root';
-
-const UNSIGNED = Object.freeze({ key: null, version: null, publicKey: null });
-
-const rootName = (state) => `${state.key}\n${state.version}`;
-
-// The version a signer signs with now, and its public key
-const stateOf = async (signer) => {
-  const pinned = await signer.resolve();
-  if (pinned === null) throw signerUnavailable(signer.keyId);
-  const { version, publicKey } = pinned;
-  return { key: signer.keyId, version, publicKey };
-};
-
-const isSameSigner = (left, right) =>
-  left.key === right.key && left.version === right.version;
-
-const isSignatureOf = async (publicKey, hash, signature) => {
-  if (!publicKey || typeof signature !== 'string') return false;
-  try {
-    return await verify(publicKey, ROTATION_DOMAIN, hash, signature);
-  } catch {
-    return false;
-  }
-};
-
-const importPublic = async (text) => {
-  try {
-    return await importKey(cryptoFromBase64Url(text), 'sign', 'public');
-  } catch {
-    return null;
-  }
-};
-
-const exportPublic = async (publicKey) =>
-  cryptoBase64Url(await exportKey(publicKey, 'spki'));
-
-const checkBlock = (block, isHeader) => {
-  if (typeof block !== 'object' || block === null) return 'Not an object';
-  if (block.pruned !== undefined) return 'Unexpected pruning marker';
-  if (!isUuid(block.chain)) return 'Invalid chain id';
-  if (!isNatural(block.sequence)) return 'Invalid sequence';
-  const isRoot = block.previous === null;
-  if (!isRoot && !isDigest(block.previous)) return 'Invalid previous link';
-  if (!Number.isFinite(block.timestamp)) return 'Invalid timestamp';
-  if (!isHeader && block.data === undefined) return 'Missing data';
-  if (block.record === true) {
-    const { routing, dataHash } = block;
-    if (
-      isRoot ||
-      block.recordRoot !== undefined ||
-      !checkRouting(routing) ||
-      !isDigest(dataHash)
-    ) {
-      return 'Invalid record routing header';
-    }
-    if (!isHeader) {
-      const data = auditRecordData(block.data);
-      if (data?.id !== routing.id || data.checksum !== routing.checksum) {
-        return 'Invalid record commitment';
-      }
-    }
-  } else if (
-    isHeader ||
-    block.record !== undefined ||
-    block.routing !== undefined ||
-    block.dataHash !== undefined ||
-    (block.recordRoot !== null && !isDigest(block.recordRoot))
-  ) {
-    return 'Invalid record routing root';
-  }
-  const isSigned = block.signature !== undefined;
-  const names = block.signer !== undefined || block.signerVersion !== undefined;
-  if (isSigned !== names) return 'Incomplete signature';
-  if (isSigned && !isSegment(block.signer)) return 'Invalid signer';
-  if (isSigned && !isKeyVersion(block.signerVersion)) {
-    return 'Invalid signer version';
-  }
-  if ((block.sequence === 0) !== isRoot) return 'Invalid previous link';
-  if (isRoot ? block.rotation !== null : !isDigest(block.rotation)) {
-    return 'Invalid rotation link';
-  }
-  if (!isHeader && block.record !== true && isRotationData(block.data)) {
-    const reason = checkRotation(block.data);
-    if (reason) return reason;
-  }
-  if (
-    isRoot &&
-    (block.recordRoot !== null ||
-      canonical(block.data) !== canonical(GENESIS_DATA))
-  ) {
-    return 'Invalid genesis';
-  }
-  return '';
-};
-
-// A loaded entry must be the verified block at this position
-const linkError = (hash, sequence, entry) => {
-  if (entry.reason) return entry.reason;
-  if (!entry.block) return `Block unavailable: ${hash}`;
-  if (entry.block.sequence !== sequence) return `Sequence mismatch: ${hash}`;
-  return '';
-};
-
-const checkTail = (tail) => {
-  const isObject = typeof tail === 'object' && tail !== null;
-  const isTail = isObject && isUuid(tail.chain) && isNatural(tail.sequence);
-  const hasCandidate = isObject && tail.candidate !== undefined;
-  if (!isTail || !isDigest(tail.hash)) return false;
-  return !hasCandidate || isDigest(tail.candidate);
-};
-
-const auditData = (options) => {
-  const { id, entity, operation, revision, sequence } = options;
-  if (typeof id !== 'string') throw new TypeError('Audit id must be a string');
-  if (typeof operation !== 'string') throw new TypeError('Invalid operation');
-  const previous = options.previous ?? null;
-  const checksum = options.checksum ?? null;
-  const schema = options.schema ?? null;
-  const origin = options.origin ?? null;
-  const next = revision ?? null;
-  const record = { id, entity, operation, previous, revision: next };
-  return { type: 'record', ...record, checksum, schema, origin, sequence };
-};
-
-// The retired version endorses its successor: a given previous signer,
-// or, for a key store signer, that exact version from the key store
-const endorserOf = async (prior, options) => {
-  const { signer, own, previous, store } = options;
-  const named = previous ? await previous.resolve() : null;
-  if (previous?.keyId === prior.key && named?.version === prior.version) {
-    return previous;
-  }
-  if (signer.isStored && store) {
-    const { key: keyId, version } = prior;
-    const stored = keySigner({ keyId, version }, store);
-    const found = await stored.resolve().catch((error) => {
-      const isMissing = error?.code === 'ENOTFOUND' || error?.code === 'EKEY';
-      if (isMissing) return null;
-      throw error;
-    });
-    if (found) return stored;
-  }
-  const message =
-    `Audit key ${prior.key} v${prior.version} is unavailable to announce ` +
-    `${own.key} v${own.version}; without it the storage must start a new ` +
-    'audit root';
-  throw codedError('EUNTRUSTED', message);
-};
-
-class Blockchain {
-  #files = null;
-  #folder = '';
-  #lockKey = '';
-  #id = '';
-  #tail = null;
-  #verifiedTail = null;
-  #confirmed = null;
-  #floor = null;
-  #headers = new Map();
-  #signer = null;
-  #previousSigner = null;
-  #keyStore = null;
-  #verifiedKey = null;
-  #issued = new WeakSet();
-  #keys = null;
-  #rootKeys = new Map();
-  #anchors = new Map();
-  #members = null;
-  #now = null;
-
-  constructor(options) {
-    const { files, folder = CHAIN_FOLDER, signer = null } = options;
-    const keyStore = options.keyStore ?? null;
-    this.#files = files;
-    this.#folder = folder;
-    this.#lockKey = `chain:${folder}`;
-    this.#signer = keySigner(signer, keyStore);
-    this.#previousSigner = keySigner(options.previousSigner, keyStore);
-    this.#keyStore = keyStore;
-    this.#keys = options.keys ?? (keyStore ? publicKeysOf(keyStore) : null);
-    this.#now = options.now ?? Date.now;
-  }
-
-  get id() {
-    return this.#id;
-  }
-
-  get folder() {
-    return this.#folder;
-  }
-
-  get tail() {
-    const { hash, sequence } = this.#tail;
-    return { hash, sequence };
-  }
-
-  // Reads the published tail without recovery, safe inside serialize
-  async head() {
-    const tail = await this.#readTail();
-    if (tail === null || tail.chain !== this.#id) {
-      throw codedError('EINVALID', 'Chain tail is unavailable');
-    }
-    return { hash: tail.hash, sequence: tail.sequence };
-  }
-
-  serialize(fn) {
-    return this.#files.lock(this.#lockKey, 'exclusive', fn);
-  }
-
-  // A chain mutation is one protected boundary inside the chain lock
-  #change(fn) {
-    const files = this.#files;
-    return this.serialize(() => files.protect(fn));
-  }
-
-  open(chain) {
-    return this.#change(async () => {
-      const tail = await this.#readTail();
-      if (tail === null) {
-        await this.#createGenesis(chain);
-        return;
-      }
-      if (chain && chain !== tail.chain) {
-        throw codedError('EINVALID', `Chain id mismatch: ${tail.chain}`);
-      }
-      this.#id = tail.chain;
-      await this.#settleTail(tail);
-      const { head } = await this.#establish(this.#tail);
-      if (this.#signer && head.signing.key === null) {
-        throw codedError('EINVALID', `Missing block signature: ${tail.hash}`);
-      }
-    });
-  }
-
-  async #createGenesis(chain) {
-    const id = chain ?? createUuid();
-    if (!isUuid(id)) throw new TypeError('Chain id must be a UUID');
-    this.#id = id;
-    const signer = this.#signer;
-    const signing = signer ? await stateOf(signer) : UNSIGNED;
-    if (signer) {
-      if (!signing.publicKey) {
-        throw codedError('EUNTRUSTED', 'Audit signer public key required');
-      }
-      this.#rootKeys.set(rootName(signing), signing.publicKey);
-    }
-    const genesis = { hash: null, sequence: -1 };
-    const block = this.#blockOf(genesis, GENESIS_DATA, null, null, signing);
-    const prepared = await this.#finish(block, signer, signing);
-    await this.#writeBlockFile(prepared.hash, prepared.block);
-    await this.#publish(prepared);
-  }
-
-  async #readTail() {
-    const text = await this.#files.read(this.#folder, TAIL_FILE);
-    if (text === undefined) return null;
-    const tail = parseJson(text);
-    if (checkTail(tail)) return tail;
-    throw codedError('EINVALID', 'Corrupted chain tail');
-  }
-
-  async #writeTail(tail) {
-    await this.#files.write(this.#folder, TAIL_FILE, canonical(tail));
-  }
-
-  // A standalone append leaves the candidate in the tail before the block
-  // write: an interrupted append is rolled back and its block unlinked
-  async #settleTail(tail) {
-    const { chain, sequence, hash, candidate } = tail;
-    if (candidate !== undefined) {
-      await this.#header(hash, sequence);
-      const block = await this.#readCandidate(candidate);
-      if (block) {
-        if (block.previous !== hash || block.sequence !== sequence + 1) {
-          throw codedError('EINVALID', 'Invalid standalone append intent');
-        }
-        await this.#removeBlockFile(candidate);
-      }
-      await this.#writeTail({ chain, sequence, hash });
-    }
-    this.#tail = { hash, sequence };
-    return this.#tail;
-  }
-
-  async #refresh() {
-    const tail = await this.#readTail();
-    if (tail === null) throw codedError('EINVALID', 'Chain tail is missing');
-    if (tail.chain !== this.#id) {
-      throw codedError('EINVALID', `Foreign chain tail: ${tail.chain}`);
-    }
-    return this.#settleTail(tail);
-  }
-
-  // A block names the newest anchor before it and the key version that
-  // anchor expects, under the signature
-  #blockOf(tail, data, recordRoot, rotation, signing) {
-    const timestamp = this.#now();
-    const sequence = tail.sequence + 1;
-    const previous = tail.hash;
-    const body = { chain: this.#id, sequence, previous, timestamp };
-    if (recordRoot !== undefined) body.recordRoot = recordRoot;
-    body.rotation = rotation;
-    if (signing.key !== null) {
-      body.signer = signing.key;
-      body.signerVersion = signing.version;
-    }
-    return { ...body, data: copyJson(data) };
-  }
-
-  async #finish(block, signer, signing) {
-    const hash = await hashHeader(block);
-    if (signing.key === null) return { hash, block: copyJson(block) };
-    if (!signer) throw codedError('EUNTRUSTED', 'Audit signer required');
-    const signature = await signer.sign(BLOCK_DOMAIN, hash);
-    const { publicKey } = signing;
-    // The private key matches the announced key once and for all
-    const isOwn = signer === this.#signer;
-    let verified = isOwn && !!publicKey && publicKey === this.#verifiedKey;
-    if (publicKey && !verified) {
-      verified = await verify(publicKey, BLOCK_DOMAIN, hash, signature);
-    }
-    if (!verified) {
-      throw codedError('EUNTRUSTED', 'Audit signer does not match trusted key');
-    }
-    if (isOwn) this.#verifiedKey = publicKey;
-    return { hash, block: { ...block, signature } };
-  }
-
-  #writeBlockFile(hash, block) {
-    const folder = blockFolderOf(this.#folder, hash);
-    return this.#files.write(folder, `${hash}.json`, canonical(block));
-  }
-
-  #removeBlockFile(hash) {
-    this.#headers.delete(hash);
-    const folder = blockFolderOf(this.#folder, hash);
-    return this.#files.remove(folder, `${hash}.json`);
-  }
-
-  async #publish(prepared) {
-    const { hash, block } = prepared;
-    const { sequence } = block;
-    await this.#writeTail({ chain: this.#id, sequence, hash });
-    if (this.#verifiedTail === block.previous) {
-      this.#verifiedTail = hash;
-      this.#confirmed = { hash, sequence };
-    }
-    this.#tail = { hash, sequence };
-    this.#remember(hash, block);
-    return hash;
-  }
-
-  // A standalone append is rolled back at open until the tail names it
-  async #appendStandalone(tail, block, signer, signing) {
-    const prepared = await this.#finish(block, signer, signing);
-    const { hash, sequence } = tail;
-    const candidate = prepared.hash;
-    await this.#writeTail({ chain: this.#id, sequence, hash, candidate });
-    await this.#writeBlockFile(prepared.hash, prepared.block);
-    return this.#publish(prepared);
-  }
-
-  // The verified tail, with the own key announced first when the chain
-  // still expects another key or version
-  async #ready() {
-    let tail = await this.#refresh();
-    await this.#confirm(tail);
-    let { head } = await this.#establish(tail);
-    const signer = this.#signer;
-    if (!signer) {
-      if (head.signing.key !== null) {
-        throw codedError('EUNTRUSTED', 'Audit signer required');
-      }
-      const rotation = await this.#pointer(tail);
-      return { tail, rotation, signing: UNSIGNED };
-    }
-    const own = await stateOf(signer);
-    if (!isSameSigner(head.signing, own)) {
-      const previous = this.#previousSigner;
-      const store = this.#keyStore;
-      const options = { signer, own, previous, store };
-      await this.#rotate(tail, CHAIN_SERIES, options);
-      tail = this.#tail;
-      ({ head } = await this.#establish(tail));
-    }
-    const rotation = await this.#pointer(tail);
-    return { tail, rotation, signing: head.signing };
-  }
-
-  async #pointer(tail) {
-    return anchorAfter(tail.hash, await this.#header(tail.hash, tail.sequence));
-  }
-
-  // Appends a rotation of `series` to the own state. The block is signed
-  // by the chain's current key: for the chain series, the one it retires.
-  async #rotate(tail, series, options) {
-    const { signer, own } = options;
-    const { head } = await this.#establish(tail);
-    const { signing } = head;
-    const trust = head.heads.get(series) ?? null;
-    const prior = trust === null ? null : this.#anchors.get(trust);
-    if (prior?.key === null) {
-      throw codedError('EUNTRUSTED', 'An unsigned audit chain stays unsigned');
-    }
-    if (prior && prior.key === own.key && own.version < prior.version) {
-      const named = `${own.key} v${own.version}`;
-      const message = `Audit key ${named} is older than v${prior.version}`;
-      throw codedError('EUNTRUSTED', message);
-    }
-    if (!own.publicKey) {
-      throw codedError('EUNTRUSTED', 'Audit signer public key required');
-    }
-    const endorser = prior ? await endorserOf(prior, options) : null;
-    const from = prior ? { key: prior.key, version: prior.version } : null;
-    const publicKey = await exportPublic(own.publicKey);
-    const to = { key: own.key, version: own.version, publicKey };
-    const isPeriodic = prior !== null && series !== CHAIN_SERIES;
-    const until = isPeriodic ? await boundOf(options.until) : null;
-    const data = { type: 'rotation', series, from, to, trust, until };
-    const { hash: root } = await this.#root(tail);
-    const rotation = await this.#pointer(tail);
-    const blockSigning = series === CHAIN_SERIES ? prior : signing;
-    const blockSigner = series === CHAIN_SERIES ? endorser : this.#signer;
-    const block = this.#blockOf(tail, data, root, rotation, blockSigning);
-    const hash = await rotationDigest(block);
-    let endorsement = null;
-    if (endorser) {
-      endorsement = await endorser.sign(ROTATION_DOMAIN, hash);
-      const valid = await isSignatureOf(prior.publicKey, hash, endorsement);
-      if (!valid) {
-        const named = `${prior.key} v${prior.version}`;
-        const message = `Audit key ${named} differs from the announced key`;
-        throw codedError('EUNTRUSTED', message);
-      }
-    }
-    const proof = await signer.sign(ROTATION_DOMAIN, hash);
-    const isProven = await isSignatureOf(own.publicKey, hash, proof);
-    if (!isProven) {
-      throw codedError('EUNTRUSTED', 'Audit signer does not match its key');
-    }
-    block.data = { ...data, endorsement, proof };
-    return this.#appendStandalone(tail, block, blockSigner, blockSigning);
-  }
-
-  addBlock(data) {
-    if (isRotationData(data)) throw new TypeError('Reserved rotation data');
-    return this.#change(async () => {
-      const { tail, rotation, signing } = await this.#ready();
-      const { hash: root } = await this.#root(tail);
-      const block = this.#blockOf(tail, data, root, rotation, signing);
-      return this.#appendStandalone(tail, block, this.#signer, signing);
-    });
-  }
-
-  // The record frontier remains the sole recovery intent. A candidate is
-  // durable before the callback publishes the referencing record.
-  publishRecord(data, callback) {
-    return this.#change(async () => {
-      const { tail, rotation, signing } = await this.#ready();
-      const block = this.#blockOf(tail, data, undefined, rotation, signing);
-      const record = auditRecordData(block.data);
-      if (!record) throw new TypeError('Invalid record publication');
-      const { id, checksum } = record;
-      block.record = true;
-      block.routing = await this.#nextRouting(tail, id, checksum);
-      block.dataHash = await digest(BLOCK_DATA_DOMAIN, block.data);
-      const prepared = await this.#finish(block, this.#signer, signing);
-      await this.#writeBlockFile(prepared.hash, prepared.block);
-      const result = await callback(copyJson(prepared));
-      await this.#publish(prepared);
-      return result;
-    });
-  }
-
-  // Announces the own key first when the chain expects another one
-  async prepare(data) {
-    if (isRotationData(data)) throw new TypeError('Reserved rotation data');
-    const ready = await this.#change(() => this.#ready());
-    const { tail, rotation, signing } = ready;
-    const { hash: root } = await this.#root(tail);
-    const block = this.#blockOf(tail, data, root, rotation, signing);
-    return this.#finish(block, this.#signer, signing);
-  }
-
-  commit(prepared) {
-    return this.#change(async () => {
-      const { hash, block } = copyJson(prepared);
-      const tail = await this.#refresh();
-      if (tail.hash === hash) return hash;
-      const isNext = tail.sequence + 1 === block.sequence;
-      if (!isNext || tail.hash !== block.previous) {
-        throw codedError('ECONFLICT', 'Chain tail moved since prepare');
-      }
-      await this.#confirm(tail);
-      const reason = await this.#check(hash, block);
-      const { hash: root } = await this.#root(tail);
-      const pointer = await this.#pointer(tail);
-      const isLinked = block.rotation === pointer;
-      const isValid = !reason && block.recordRoot === root && isLinked;
-      if (!isValid || isRotationData(block.data)) {
-        throw codedError('EINVALID', 'Prepared block is not valid');
-      }
-      await this.#writeBlockFile(hash, block);
-      return this.#publish({ hash, block });
-    });
-  }
-
-  recover(candidate, isCommitted, options = {}) {
-    return this.#change(async () => {
-      const tail = await this.#refresh();
-      if (!candidate) return this.tail;
-      if (!isDigest(candidate)) {
-        throw codedError('EINVALID', 'Invalid audit hash');
-      }
-      if (tail.hash === candidate) {
-        const entry = await this.#load(candidate);
-        const reason = linkError(candidate, tail.sequence, entry);
-        if (reason) throw codedError('EINVALID', reason);
-        if (!isCommitted) {
-          throw codedError('EINVALID', 'Audit tail is ahead of the record');
-        }
-        options.verify?.(entry.block.data, entry.block);
-        return this.tail;
-      }
-      const block = await this.#readCandidate(candidate);
-      const isNext = block !== null && block.sequence === tail.sequence + 1;
-      const isLinked = isNext && block.previous === tail.hash;
-      if (isCommitted) {
-        if (block) options.verify?.(block.data, block);
-        if (isLinked) {
-          await this.#checkNextRouting(tail, block);
-          const pointer = await this.#pointer(tail);
-          if (block.rotation !== pointer) {
-            throw codedError('EINVALID', `Invalid rotation link: ${candidate}`);
-          }
-          await this.#publish({ hash: candidate, block });
-        } else if (!block) {
-          throw codedError('EINVALID', 'Committed audit block is missing');
-        } else if ((await this.#root(tail)).hash !== candidate) {
-          // Only plain blocks may follow the latest record publication
-          const reason = 'Committed audit block is not the record root';
-          throw codedError('ECORRUPT', reason);
-        }
-        return this.tail;
-      }
-      const isAhead = block === null || block.sequence > tail.sequence;
-      if (isAhead) {
-        await this.#removeBlockFile(candidate);
-        return this.tail;
-      }
-      const isMember = await this.#isMember(candidate, block.sequence);
-      if (!isMember) return this.tail;
-      throw codedError('EINVALID', 'Uncommitted audit block is linked');
-    });
-  }
-
-  async #readCandidate(hash) {
-    const entry = await this.#load(hash);
-    if (entry.reason || entry.marker) {
-      throw codedError('EINVALID', entry.reason || 'Candidate block is pruned');
-    }
-    return entry.block;
-  }
-
-  async #isMember(hash, sequence, tail = this.#tail, checkpoints) {
-    let current = tail.hash;
-    let position = tail.sequence;
-    while (position > sequence) {
-      const entry = await this.#load(current);
-      if (entry.marker && checkpoints) {
-        const isCovered = await this.#checkMarker(
-          current,
-          entry.marker,
-          position,
-          checkpoints,
-        );
-        return (
-          isCovered && checkpoints.covers({ hash, sequence, chain: this.#id })
-        );
-      }
-      const reason = linkError(current, position, entry);
-      if (reason || entry.block.previous === null) return false;
-      current = entry.block.previous;
-      position--;
-    }
-    return position === sequence && current === hash;
-  }
-
-  // The latest record block heads the routing; a plain block names it
-  async #root(tail) {
-    const header = await this.#header(tail.hash, tail.sequence);
-    if (header.record === true) return { hash: tail.hash, header };
-    const hash = header.recordRoot;
-    if (hash === null) return { hash, header: null };
-    return { hash, header: await this.#routing(hash, tail.sequence) };
-  }
-
-  // A routing link names an older record block of this chain
-  async #routing(hash, below) {
-    const header = await this.#header(hash);
-    if (header.record !== true || header.sequence >= below) {
-      throw codedError('EINVALID', 'Invalid audit routing link');
-    }
-    return header;
-  }
-
-  // Only the link for the first differing bit of the slots can lead to the
-  // target. Every step must match at least one more bit and follow an older
-  // block. Equal slots of different ids are a hash collision: never merged
-  async #path(tail, id, root) {
-    const target = recordSlot(id);
-    let { hash, header } =
-      root === undefined
-        ? await this.#root(tail)
-        : { hash: root, header: null };
-    let below = tail.sequence + 1;
-    let depth = -1;
-    const steps = [];
-    while (hash !== null) {
-      header ??= await this.#routing(hash, below);
-      const { routing } = header;
-      const split = slotSplit(target, recordSlot(routing.id));
-      if (split <= depth) {
-        throw codedError('EINVALID', 'Invalid audit routing prefix');
-      }
-      if (split === SLOT_BITS && routing.id !== id) {
-        throw codedError('EINVALID', 'Audit routing identity collision');
-      }
-      steps.push({ hash, routing, depth, split });
-      if (split === SLOT_BITS) break;
-      hash = routing.links.find(([bit]) => bit === split)?.[1] ?? null;
-      below = header.sequence;
-      depth = split;
-      header = null;
-    }
-    return steps;
-  }
-
-  // Re-root the index at the new record. Links encountered before its
-  // split keep their subtrees. The old node heads the opposite subtree.
-  async #nextRouting(tail, id, checksum, root) {
-    const links = [];
-    let count = 0;
-    const steps = await this.#path(tail, id, root);
-    for (const { hash, routing, depth, split } of steps) {
-      if (depth === -1) count = routing.count;
-      if (split === SLOT_BITS && routing.checksum !== null) count--;
-      for (const link of routing.links) {
-        const [bit] = link;
-        if (bit > depth && bit < split) links.push(link);
-      }
-      if (split < SLOT_BITS) links.push([split, hash]);
-    }
-    if (checksum !== null) count++;
-    return { id, checksum, count, links };
-  }
-
-  async #checkNextRouting(tail, block, root) {
-    if (block.record === true) {
-      const { id, checksum } = block.routing;
-      const expected = await this.#nextRouting(tail, id, checksum, root);
-      if (canonical(block.routing) === canonical(expected)) return;
-    } else {
-      const expected =
-        root === undefined ? (await this.#root(tail)).hash : root;
-      if (block.recordRoot === expected) return;
-    }
-    throw codedError('EINVALID', 'Invalid next audit routing commitment');
-  }
-
-  async latestRecord(id) {
-    if (!isRecordId(id)) return null;
-    await this.#confirm(this.#tail);
-    const last = (await this.#path(this.#tail, id)).at(-1);
-    if (last?.split !== SLOT_BITS) return null;
-    return { hash: last.hash, checksum: last.routing.checksum };
-  }
-
-  async recordRoot() {
-    return (await this.#root(this.#tail)).hash;
-  }
-
-  async recordCount() {
-    const { header } = await this.#root(this.#tail);
-    return header ? header.routing.count : 0;
-  }
-
-  // Walks the tail back to the last verified position, or to the sealed
-  // floor named by `verifyTail`, or to the genesis
-  // A chain pruned by checkpoints is walked to their sealed floor only:
-  // `Checkpoints#requireTail` names it. Without it the walk cannot tell a
-  // pruned block from deleted detail, and refuses.
-  async #confirm(tail) {
-    if (this.#verifiedTail === tail.hash) return;
-    try {
-      await this.verifyTail(this.#floor);
-    } catch (error) {
-      const isPruned = error.message?.startsWith('Audit header unavailable');
-      if (!isPruned || this.#floor !== null) throw error;
-      const hint = 'verify a pruned chain with Checkpoints#requireTail first';
-      throw codedError('EINVALID', `${error.message}: ${hint}`);
-    }
-  }
-
-  // Recheck the unsealed suffix once on open. A signed checkpoint commits
-  // its last block, its record root and the anchor after it even after
-  // detail is pruned. Each block names the anchor its predecessor leads to.
-  async verifyTail(sealed) {
-    const head = this.#tail;
-    let { hash, sequence } = head;
-    const floor = sealed?.sequence ?? -1;
-    if (sequence < floor) {
-      throw codedError('EINVALID', 'Chain is behind the sealed range');
-    }
-    await this.#establish(head);
-    const stop = this.#confirmed;
-    let block = await this.#header(hash, sequence);
-    let isStopped = false;
-    while (sequence > floor) {
-      if (stop?.sequence === sequence) {
-        if (stop.hash !== hash) {
-          throw codedError('EINVALID', 'Verified audit history changed');
-        }
-        isStopped = true;
-        break;
-      }
-      if (sequence === 0) break;
-      const previous = { hash: block.previous, sequence: sequence - 1 };
-      const isFloor = previous.sequence === floor;
-      const root = isFloor ? sealed.recordRoot : undefined;
-      await this.#checkNextRouting(previous, block, root);
-      const prior = isFloor
-        ? null
-        : await this.#header(previous.hash, previous.sequence);
-      const expected = isFloor
-        ? sealed.rotation
-        : anchorAfter(previous.hash, prior);
-      if (block.rotation !== expected) {
-        throw codedError('EINVALID', `Invalid rotation link: ${hash}`);
-      }
-      ({ hash, sequence } = previous);
-      block = prior;
-    }
-    if (sealed && !isStopped && hash !== sealed.hash) {
-      throw codedError('EINVALID', 'Chain does not extend sealed range');
-    }
-    // A floor checked once stays checked: its header is content-addressed,
-    // and checkpoint pruning may later leave only a marker of it
-    const isChecked =
-      sealed?.hash === this.#floor?.hash &&
-      sealed?.sequence === this.#floor?.sequence &&
-      sealed?.rotation === this.#floor?.rotation;
-    if (sealed && !isChecked) await this.#checkFloor(sealed);
-    this.#floor = sealed ?? null;
-    this.#verifiedTail = head.hash;
-    this.#confirmed = { hash: head.hash, sequence: head.sequence };
-  }
-
-  // A checkpoint names the anchor after its floor. The floor, which
-  // pruning keeps, must lead to it, and follow its predecessor while kept.
-  async #checkFloor(sealed) {
-    const header = await this.#keptHeader(sealed.hash);
-    const unavailable = `Sealed floor unavailable: ${sealed.hash}`;
-    if (header === null) throw codedError('EINVALID', unavailable);
-    const after = anchorAfter(sealed.hash, header);
-    if (header.sequence !== sealed.sequence || after !== sealed.rotation) {
-      const reason = `Sealed range names another anchor: ${sealed.hash}`;
-      throw codedError('EINVALID', reason);
-    }
-    if (header.previous === null) return;
-    const prior = await this.#keptHeader(header.previous);
-    if (prior && header.rotation !== anchorAfter(header.previous, prior)) {
-      const reason = `Invalid rotation link: ${sealed.hash}`;
-      throw codedError('EINVALID', reason);
-    }
-  }
-
-  // The authenticated header of a block or of its kept marker; null when
-  // nothing kept it
-  async #keptHeader(hash) {
-    const known = this.#headers.get(hash);
-    if (known) return known;
-    const entry = await this.#load(hash);
-    if (entry.reason) throw codedError('EINVALID', entry.reason);
-    return entry.block ?? entry.marker?.header ?? null;
-  }
-
-  // The anchors the tail leads to, oldest first: the member genesis and
-  // every rotation of every series. Each is verified once, by hash.
-  async #establish(tail) {
-    const members = this.#members;
-    if (members?.tail === tail.hash) return members;
-    const header = await this.#header(tail.hash, tail.sequence);
-    const head = await this.#anchor(anchorAfter(tail.hash, header));
-    const genesis = members?.list[0].hash ?? head.genesis;
-    if (head.genesis !== genesis) {
-      throw codedError('EINVALID', 'Audit chain root changed');
-    }
-    const list = [head];
-    while (list[0].sequence > 0) {
-      list.unshift(this.#anchors.get(list[0].previous));
-    }
-    const next = new Map();
-    for (let i = 0; i < list.length; i++) {
-      next.set(list[i].hash, list[i + 1] ?? null);
-    }
-    // A later tail never drops an anchor this instance already knew
-    for (const known of members?.list ?? []) {
-      if (known.sequence <= tail.sequence && !next.has(known.hash)) {
-        const reason = `Audit anchor withdrawn: ${known.hash}`;
-        throw codedError('EINVALID', reason);
-      }
-    }
-    this.#members = { tail: tail.hash, head, list, next };
-    return this.#members;
-  }
-
-  // A verified anchor: who signs the blocks after it
-  async #anchor(hash) {
-    const known = this.#anchors.get(hash);
-    if (known) return known;
-    const invalid = `Invalid rotation link: ${hash}`;
-    if (!isDigest(hash)) throw codedError('EINVALID', invalid);
-    const entry = await this.#load(hash);
-    const { block } = entry;
-    if (!block || !isAnchorBlock(block)) {
-      throw codedError('EINVALID', entry.reason || invalid);
-    }
-    const anchor =
-      block.sequence === 0
-        ? await this.#genesisAnchor(hash, block)
-        : await this.#rotationAnchor(hash, block);
-    this.#anchors.set(hash, anchor);
-    return anchor;
-  }
-
-  async #genesisAnchor(hash, block) {
-    const key = block.signer ?? null;
-    const version = block.signerVersion ?? null;
-    const publicKey = key === null ? null : await this.#rootKey(key, version);
-    const anchor = { hash, sequence: 0, previous: null, series: CHAIN_SERIES };
-    Object.assign(anchor, { key, version, publicKey, genesis: hash });
-    anchor.until = null;
-    anchor.heads = new Map([[CHAIN_SERIES, hash]]);
-    anchor.signing = anchor;
-    return anchor;
-  }
-
-  // The announcement continues the series it names: the version that
-  // series trusts at this position endorses it, and the new key proves
-  // itself. A series root only proves its key.
-  async #rotationAnchor(hash, block) {
-    const base = await this.#anchor(block.rotation);
-    const { series, from, to, trust, endorsement, proof } = block.data;
-    const fail = (reason) => codedError('EINVALID', `${reason}: ${hash}`);
-    const current = base.heads.get(series) ?? null;
-    const prior = current === null ? null : this.#anchors.get(current);
-    if (from === null ? prior !== null : prior === null) {
-      throw fail('Unannounced rotation source');
-    }
-    if (prior && (trust !== current || !isSameSigner(from, prior))) {
-      throw fail('Unannounced rotation source');
-    }
-    const signed = await rotationDigest(block);
-    if (prior) {
-      const { publicKey } = prior;
-      const isEndorsed = await isSignatureOf(publicKey, signed, endorsement);
-      if (!isEndorsed) throw fail('Invalid rotation endorsement');
-    }
-    const publicKey = await importPublic(to.publicKey);
-    const isProven = await isSignatureOf(publicKey, signed, proof);
-    if (!isProven) throw fail('Invalid rotation proof');
-    const { sequence } = block;
-    const anchor = { hash, sequence, previous: block.rotation, series };
-    Object.assign(anchor, { key: to.key, version: to.version, publicKey });
-    anchor.until = block.data.until;
-    anchor.genesis = base.genesis;
-    anchor.heads = new Map(base.heads).set(series, hash);
-    anchor.signing = series === CHAIN_SERIES ? anchor : base.signing;
-    return anchor;
-  }
-
-  // The root version is the one key read from outside the chain, pinned
-  // for the life of this instance: the own key, a given previous one, or
-  // the key store's public entry
-  async #rootKey(key, version) {
-    const name = rootName({ key, version });
-    const known = this.#rootKeys.get(name);
-    if (known) return known;
-    let publicKey = null;
-    for (const signer of [this.#signer, this.#previousSigner]) {
-      if (publicKey || signer?.keyId !== key || !signer.publicKey) continue;
-      const pinned = await signer.resolve();
-      if (pinned?.version === version) publicKey = pinned.publicKey;
-    }
-    if (!publicKey && this.#keys && isKeyVersion(version)) {
-      const found = await this.#keys(key, version);
-      publicKey = found ?? null;
-    }
-    if (publicKey) this.#rootKeys.set(name, publicKey);
-    return publicKey;
-  }
-
-  // The signer a block's anchor expects at its position
-  async #signingOf(hash, block) {
-    if (block.sequence === 0) {
-      const genesis = this.#members?.list[0].hash ?? hash;
-      if (hash !== genesis) return { reason: `Foreign genesis: ${hash}` };
-      const key = block.signer ?? null;
-      if (key === null) return { signing: UNSIGNED };
-      const version = block.signerVersion;
-      const publicKey = await this.#rootKey(key, version);
-      return { signing: { key, version, publicKey } };
-    }
-    try {
-      const anchor = await this.#anchor(block.rotation);
-      if (anchor.sequence >= block.sequence) {
-        return { reason: `Invalid rotation link: ${hash}` };
-      }
-      return { signing: anchor.signing };
-    } catch (error) {
-      if (error.code === 'EINVALID') return { reason: error.message };
-      throw error;
-    }
-  }
-
-  // A single block outside a walk belongs to this chain's anchors, within
-  // the era of the anchor it names
-  async #checkMember(hash, header, head = null) {
-    const tail = head === null ? await this.head() : head;
-    const members = await this.#establish(tail);
-    if (header.sequence === 0) {
-      if (hash === members.list[0].hash) return;
-      throw codedError('EINVALID', `Foreign genesis: ${hash}`);
-    }
-    const isMember = members.next.has(header.rotation);
-    const after = members.next.get(header.rotation);
-    if (!isMember || (after && header.sequence > after.sequence)) {
-      throw codedError('EINVALID', `Unannounced block signer: ${hash}`);
-    }
-  }
-
-  // Reads and authenticates a block, or the record header its pruning
-  // marker keeps. A pruned block without a header is returned unverified.
-  async #load(hash) {
-    const folder = blockFolderOf(this.#folder, hash);
-    const text = await this.#files.read(folder, `${hash}.json`);
-    if (text === undefined) {
-      const pruned = await this.#files.read(folder, `${hash}.pruned`);
-      const marker =
-        pruned === '' ? { pruned: true, hash, chain: this.#id } : null;
-      const reason = pruned ? `Invalid pruning marker: ${hash}` : '';
-      return { block: null, marker, reason };
-    }
-    const value = parseJson(text);
-    if (typeof value !== 'object' || value === null) {
-      return { block: null, marker: null, reason: `Corrupted block: ${hash}` };
-    }
-    const isMarker = value.pruned === true;
-    const header = isMarker ? value.header : value;
-    if (isMarker && header === undefined) {
-      return { block: null, marker: value, reason: '' };
-    }
-    let reason = await this.#check(hash, header, isMarker);
-    if (isMarker && !reason && !isMarkerOf(value, hash, header)) {
-      reason = `Invalid pruned audit routing header: ${hash}`;
-    }
-    if (reason) return { block: null, marker: null, reason };
-    this.#remember(hash, header);
-    if (isMarker) return { block: null, marker: value, reason: '' };
-    return { block: value, marker: null, reason: '' };
-  }
-
-  // Content-addressed headers stay authentic once verified: announced
-  // keys are content-addressed too and the root key is pinned. Anchors
-  // keep their data, which names the keys they announce.
-  #remember(hash, block) {
-    const header = isAnchorBlock(block) ? block : withoutData(block);
-    this.#headers.delete(hash);
-    this.#headers.set(hash, copyJson(header));
-    trimOldest(this.#headers, HEADER_CACHE);
-  }
-
-  // Routing and tail reads need only the authenticated header
-  async #header(hash, sequence) {
-    let header = this.#headers.get(hash);
-    if (header) {
-      this.#headers.delete(hash);
-      this.#headers.set(hash, header);
-    } else {
-      const entry = await this.#load(hash);
-      header = entry.block ?? entry.marker?.header;
-      if (!header) {
-        const reason = `Audit header unavailable: ${hash}`;
-        throw codedError('EINVALID', entry.reason || reason);
-      }
-    }
-    if (sequence !== undefined && header.sequence !== sequence) {
-      throw codedError('EINVALID', `Sequence mismatch: ${hash}`);
-    }
-    return header;
-  }
-
-  // A walk that holds the chain lock passes the head it has read
-  async readBlock(hash, head) {
-    if (!isDigest(hash)) throw new TypeError(`Invalid block hash: ${hash}`);
-    const entry = await this.#load(hash);
-    if (entry.block) {
-      await this.#checkMember(hash, entry.block, head);
-      this.#issued.add(entry.block);
-      return entry.block;
-    }
-    if (entry.marker?.hash === hash) {
-      const { header } = entry.marker;
-      if (header) await this.#checkMember(hash, header, head);
-      return entry.marker;
-    }
-    if (entry.reason) throw codedError('EINVALID', entry.reason);
-    throw codedError('ENOTFOUND', `Block not found: ${hash}`);
-  }
-
-  // Content-addressed write, the block does not become a chain member
-  async writeBlock(block) {
-    const isObject = typeof block === 'object' && block !== null;
-    if (!isObject || Object.hasOwn(block, 'pruned')) {
-      throw new TypeError('Block must be a plain object without pruned mark');
-    }
-    const value = copyJson(block);
-    const hash = await hashHeader(value);
-    const reason = await this.#check(hash, value);
-    if (reason) throw codedError('EINVALID', reason);
-    await this.#checkMember(hash, value);
-    await this.#change(async () => {
-      const existing = await this.#load(hash);
-      if (existing.marker || existing.block) return;
-      if (existing.reason) throw codedError('EINVALID', existing.reason);
-      await this.#writeBlockFile(hash, value);
-    });
-    return hash;
-  }
-
-  // The keys announced for a series, oldest first, as the tail leads to
-  // them. A checkpoint series starts with its root announcement.
-  async announcements(series) {
-    const members = await this.#establish(await this.head());
-    const result = [];
-    for (const anchor of members.list) {
-      if (anchor.series !== series) continue;
-      const { hash, sequence, key, version, publicKey, until } = anchor;
-      result.push({ hash, sequence, key, version, publicKey, until });
-    }
-    return result;
-  }
-
-  // Announces a series signer at the tail unless the series already trusts
-  // exactly its version: a root announcement for a new series, otherwise a
-  // rotation endorsed by the version it retires
-  announce(series, signer, options = {}) {
-    if (!isSeries(series) || series === CHAIN_SERIES) {
-      throw new TypeError('Invalid announcement series');
-    }
-    const store = options.keyStore ?? this.#keyStore;
-    const own = keySigner(signer, store);
-    if (!own) throw new TypeError('Announcement signer required');
-    const previous = keySigner(options.previousSigner ?? null, store);
-    return this.#change(async () => {
-      const { tail } = await this.#ready();
-      const state = await stateOf(own);
-      const { head } = await this.#establish(tail);
-      const current = this.#anchors.get(head.heads.get(series));
-      if (!current || !isSameSigner(current, state)) {
-        const { until } = options;
-        const rotating = { signer: own, own: state, previous, store, until };
-        await this.#rotate(tail, series, rotating);
-      }
-      return (await this.announcements(series)).at(-1);
-    });
-  }
-
-  // Replaces a block by a pruned marker; used by checkpoint pruning only
-  // A block this chain returned from readBlock may be passed back: it is
-  // checked against its hash instead of being read and verified again
-  async markPruned(hash, marker, known = undefined) {
-    let block = null;
-    if (this.#issued.delete(known)) {
-      const actual = await hashHeader(known);
-      if (actual === hash) block = known;
-    }
-    block ??= await this.readBlock(hash);
-    if (block.pruned) return;
-    if (isAnchorBlock(block)) {
-      throw codedError('EINVALID', `Audit anchors are never pruned: ${hash}`);
-    }
-    const folder = blockFolderOf(this.#folder, hash);
-    if (block.record !== true) this.#headers.delete(hash);
-    if (!marker && block.record !== true) {
-      // The filename identifies deliberately unavailable detail. Only a
-      // validation boundary needs sequence metadata and a signed proof.
-      await this.#files.protect(async () => {
-        await this.#files.write(folder, `${hash}.pruned`, '');
-        await this.#removeBlockFile(hash);
-      });
-      return;
-    }
-    const { chain, sequence, previous, timestamp } = block;
-    const head = { pruned: true, hash, chain, sequence, previous, timestamp };
-    if (block.record === true) head.header = withoutData(block);
-    const text = canonical({ ...marker, ...head });
-    await this.#files.write(folder, `${hash}.json`, text);
-  }
-
-  // A block is signed exactly as its anchor expects: by the announced
-  // key and version, or unsigned in an unsigned chain
-  async #checkSignature(hash, block) {
-    const { signing, reason } = await this.#signingOf(hash, block);
-    if (reason) return reason;
-    const { signer, signerVersion, signature } = block;
-    if (signing.key === null) {
-      return signature === undefined ? '' : `Unexpected signature: ${hash}`;
-    }
-    if (signature === undefined) return `Missing block signature: ${hash}`;
-    if (signer !== signing.key || signerVersion !== signing.version) {
-      return `Unannounced block signer: ${signer} v${signerVersion}`;
-    }
-    if (!signing.publicKey) {
-      // Only the root version is read from outside the chain
-      const named = `${signer} v${signerVersion}`;
-      return `Signer key unavailable: ${named}; ${ROOT_HINT}`;
-    }
-    const isValid = await verify(
-      signing.publicKey,
-      BLOCK_DOMAIN,
-      hash,
-      signature,
-    );
-    return isValid ? '' : 'Invalid block signature';
-  }
-
-  // Structure, identity, content and signature of a block or kept header
-  async #check(hash, block, isHeader = false) {
-    const reason = checkBlock(block, isHeader);
-    if (reason) return `${reason}: ${hash}`;
-    if (block.chain !== this.#id) return `Foreign chain block: ${hash}`;
-    const actual = await hashHeader(block);
-    if (actual !== hash) return `Block hash mismatch: ${hash}`;
-    if (!isHeader && block.record === true) {
-      const dataHash = await digest(BLOCK_DATA_DOMAIN, block.data);
-      if (block.dataHash !== dataHash) {
-        return `Block data hash mismatch: ${hash}`;
-      }
-    }
-    return this.#checkSignature(hash, block);
-  }
-
-  async #checkMarker(hash, marker, sequence, checkpoints) {
-    if (marker.hash !== hash) return false;
-    const isOwn = marker.chain === this.#id && marker.sequence === sequence;
-    if (!isOwn) return false;
-    if (!checkpoints) return false;
-    return checkpoints.covers(marker);
-  }
-
-  async #startOf(from, tail, checkpoints) {
-    if (!from) return { hash: tail.hash, sequence: tail.sequence, reason: '' };
-    const entry = await this.#load(from);
-    const sequence = entry.block?.sequence ?? entry.marker?.sequence;
-    if (!isNatural(sequence) || sequence > tail.sequence) {
-      const reason = `Not a chain member: ${from}`;
-      return { hash: from, sequence: -1, reason };
-    }
-    const isMember = await this.#isMember(from, sequence, tail, checkpoints);
-    const reason = isMember ? '' : `Not a chain member: ${from}`;
-    return { hash: from, sequence, reason };
-  }
-
-  async validate(options = {}) {
-    const { last = Infinity, from = null, checkpoints = null } = options;
-    if (last !== Infinity && (!isNatural(last) || !last)) {
-      throw new RangeError('Invalid validation length');
-    }
-    if (from !== null && !isDigest(from)) {
-      throw new TypeError('Invalid start hash');
-    }
-    const tail = await this.#readTail();
-    if (tail === null || tail.chain !== this.#id) {
-      return { valid: false, count: 0, detail: 'missing', reason: 'No tail' };
-    }
-    const start = await this.#startOf(from, tail, checkpoints);
-    let { hash, sequence } = start;
-    let count = 0;
-    const result = (valid, detail, reason) =>
-      reason ? { valid, count, detail, reason } : { valid, count, detail };
-    if (start.reason) return result(false, 'missing', start.reason);
-    let later = null;
-    while (count < last) {
-      const entry = await this.#load(hash);
-      if (entry.marker) {
-        const { marker } = entry;
-        const covers = this.#checkMarker(hash, marker, sequence, checkpoints);
-        const isCovered = await covers;
-        if (isCovered) return result(true, 'summarized', '');
-        const reason = `Pruned block is not covered by a checkpoint: ${hash}`;
-        return result(false, 'missing', reason);
-      }
-      const isMissing = !entry.block && !entry.reason;
-      const absent = `Block not found: ${hash}`;
-      if (isMissing) return result(false, 'missing', absent);
-      const reason = linkError(hash, sequence, entry);
-      if (reason) return result(false, 'full', reason);
-      if (later && later.block.rotation !== anchorAfter(hash, entry.block)) {
-        const link = `Invalid rotation link: ${later.hash}`;
-        return result(false, 'full', link);
-      }
-      count++;
-      if (sequence === 0) break;
-      later = { hash, block: entry.block };
-      hash = entry.block.previous;
-      sequence--;
-    }
-    return result(true, 'full', '');
-  }
-}
-
-const openChain = async (options) => {
-  const chain = new Blockchain(options);
-  await chain.open(options.chain);
-  return chain;
-};
-
-const chainExists = async (files, folder = CHAIN_FOLDER) => {
-  const tail = await files.read(folder, TAIL_FILE);
-  return tail !== undefined;
-};
-
 // merkle.js
 
 const MERKLE_LEAF = 0x00;
@@ -19579,1805 +18616,45 @@ const verifyInclusion = async ({ leaf, index, size, path, root }) => {
   return sn === 0 && hash === root;
 };
 
-const leafHashesOf = (leaves) =>
-  Promise.all(leaves.map(([kind, hash]) => leafHash(kind, hash)));
-
-const EPOCH_PAGE = 256;
-
-const treeError = () => codedError('EINVALID', 'Invalid epoch tree');
-
-const epochPageName = (depth, number) => `${depth}-${number}.json`;
-
-// Full pages form perfectly balanced RFC 9162 subtrees. The last page
-// at each level may be shorter. Combining its root preserves the same
-// split points as a single tree over the original ordered leaves.
-class EpochPages {
-  #files;
-  #folder;
-  #tree;
-  #name;
-  #levels = [];
-  #numbers = [];
-  #count = 0;
-  #source;
-  #published;
-
-  constructor(files, folder, start, published = false) {
-    this.#published = published;
-    this.#files = files;
-    this.#folder = folder;
-    this.#tree = `${folder}/${start}.tree`;
-    this.#name = `${start}.leaves.json`;
-  }
-
-  async #save(folder, name, value) {
-    const text = canonical(value);
-    if (this.#published) {
-      const stored = await this.#files.read(folder, name);
-      if (stored !== text) throw treeError();
-    } else {
-      await this.#files.write(folder, name, text);
-    }
-  }
-
-  async #flush(depth) {
-    const page = this.#levels[depth];
-    const number = this.#numbers[depth] ?? 0;
-    const name = epochPageName(depth, number);
-    await this.#save(this.#tree, name, page);
-    const hashes = depth === 0 ? await leafHashesOf(page) : page;
-    const root = await merkleRoot(hashes);
-    this.#numbers[depth] = number + 1;
-    this.#levels[depth] = [];
-    await this.#push(depth + 1, root);
-  }
-
-  async #push(depth, value) {
-    this.#levels[depth] ??= [];
-    const page = this.#levels[depth];
-    page.push(value);
-    if (page.length === EPOCH_PAGE) await this.#flush(depth);
-  }
-
-  async append(row) {
-    this.#count++;
-    await this.#push(0, row);
-  }
-
-  async finish() {
-    const count = this.#count;
-    if (!count) return { count, root: MERKLE_EMPTY };
-    if (count < EPOCH_PAGE) {
-      const rows = this.#levels[0];
-      await this.#save(this.#folder, this.#name, rows);
-      return { count, root: await merkleRoot(await leafHashesOf(rows)) };
-    }
-    let depth = 0;
-    while (true) {
-      const page = this.#levels[depth];
-      if (depth > 0 && !this.#numbers[depth] && page.length === 1) {
-        await this.#save(this.#folder, this.#name, { count });
-        return { count, root: page[0] };
-      }
-      if (page.length) await this.#flush(depth);
-      depth++;
-    }
-  }
-
-  async #manifest() {
-    if (this.#source === undefined) {
-      const raw = await this.#files.read(this.#folder, this.#name);
-      this.#source = raw === undefined ? null : JSON.parse(raw);
-    }
-    return this.#source;
-  }
-
-  async #page(depth, number, total) {
-    const manifest = await this.#manifest();
-    const width = Math.ceil(total / EPOCH_PAGE ** depth);
-    const size = Math.min(EPOCH_PAGE, width - number * EPOCH_PAGE);
-    if (size < 1) throw treeError();
-    if (total < EPOCH_PAGE) {
-      if (
-        depth ||
-        number ||
-        !Array.isArray(manifest) ||
-        manifest.length !== total
-      ) {
-        throw treeError();
-      }
-      return manifest;
-    }
-    if (manifest?.count !== total) throw treeError();
-    const text = await this.#files.read(
-      this.#tree,
-      epochPageName(depth, number),
-    );
-    const page = text === undefined ? null : JSON.parse(text);
-    if (!Array.isArray(page) || page.length !== size) throw treeError();
-    return page;
-  }
-
-  async page(checkpoint, number) {
-    const { count } = checkpoint;
-    const leaves = await this.#page(0, number, count);
-    const hashes = await leafHashesOf(leaves);
-    let root = await merkleRoot(hashes);
-    let width = Math.ceil(count / EPOCH_PAGE);
-    const path = [];
-    let cursor = number;
-    for (let depth = 1; width > 1; depth++) {
-      const index = cursor % EPOCH_PAGE;
-      cursor = Math.floor(cursor / EPOCH_PAGE);
-      const upper = await this.#page(depth, cursor, count);
-      if (upper[index] !== root) throw treeError();
-      const memo = new Map();
-      const siblings = await inclusionProof(upper, index, memo);
-      path.push(...siblings);
-      root = await merkleRoot(upper, memo);
-      width = Math.ceil(width / EPOCH_PAGE);
-    }
-    if (root !== checkpoint.root) throw treeError();
-    return { leaves, hashes, path };
-  }
-
-  async remove() {
-    const manifest = await this.#manifest();
-    if (manifest && !Array.isArray(manifest)) {
-      let width = manifest.count;
-      if (!Number.isSafeInteger(width) || width < EPOCH_PAGE) throw treeError();
-      for (let depth = 0; width > 1; depth++) {
-        width = Math.ceil(width / EPOCH_PAGE);
-        for (let page = 0; page < width; page++) {
-          await this.#files.remove(this.#tree, epochPageName(depth, page));
-        }
-      }
-    }
-    await this.#files.remove(this.#folder, this.#name);
-  }
-}
-
-// checkpoints.js
-
-const CHECKPOINT_DOMAIN = 'gs:checkpoint:1';
-const CHECKPOINT_PROTOCOL = 1;
-const INVOCATION_DOMAIN = 'gs:invocation-receipt:1';
-const SCAN_DOMAIN = 'gs:checkpoint-scan:1';
-const PERIOD_LEVELS = ['epoch', 'hour', 'day', 'month', 'year'];
-const PERIOD_SHARD = { epoch: 'day', hour: 'day', day: 'year', month: 'year' };
-const LEAF_KINDS = ['block', 'commitment', 'checkpoint'];
-const EPOCH_MS = 300000;
-const HOUR_MS = 3600000;
-const DAY_MS = 86400000;
-const MAX_PENDING_BYTES = 1048576;
-const BLOCK_SCAN_PAGE = 256;
-const fixedPeriod = (timeMs, sizeMs) => {
-  const start = Math.floor(timeMs / sizeMs) * sizeMs;
-  return { start, end: start + sizeMs };
-};
-
-const monthPeriod = (timeMs) => {
-  const date = new Date(timeMs);
-  const year = date.getUTCFullYear();
-  const month = date.getUTCMonth();
-  return { start: Date.UTC(year, month, 1), end: Date.UTC(year, month + 1, 1) };
-};
-
-const yearPeriod = (timeMs) => {
-  const year = new Date(timeMs).getUTCFullYear();
-  return { start: Date.UTC(year, 0, 1), end: Date.UTC(year + 1, 0, 1) };
-};
-
-const PERIOD_BOUNDS = {
-  epoch: fixedPeriod,
-  hour: (timeMs) => fixedPeriod(timeMs, HOUR_MS),
-  day: (timeMs) => fixedPeriod(timeMs, DAY_MS),
-  month: monthPeriod,
-  year: yearPeriod,
-};
-
-const periodOf = (level, timeMs, epochMs = EPOCH_MS) => {
-  const bounds = PERIOD_BOUNDS[level];
-  if (!bounds) throw new TypeError(`Unknown period level: ${level}`);
-  if (!Number.isFinite(timeMs)) throw new TypeError('Invalid period time');
-  const { start, end } = bounds(timeMs, epochMs);
-  return { level, start, end };
-};
-
-// The next coarser (step 1) or finer (step -1) level, undefined past the ends
-const levelAt = (level, step) => {
-  const index = PERIOD_LEVELS.indexOf(level);
-  return index < 0 ? undefined : PERIOD_LEVELS[index + step];
-};
-
-const parentPeriod = (period) => {
-  const level = levelAt(period.level, 1);
-  return level ? periodOf(level, period.start) : null;
-};
-
-const isWithin = (outer, inner) =>
-  outer.start <= inner.start && inner.end <= outer.end;
-
-const isParentOf = (parent, child) =>
-  levelAt(child.level, 1) === parent.level && isWithin(parent, child);
-
-const hashCheckpoint = (checkpoint) =>
-  digest(CHECKPOINT_DOMAIN, withoutSignature(checkpoint));
-
-const checkpointLeaves = (hashes) => hashes.map((hash) => ['checkpoint', hash]);
-
-const isPosition = (value) => value === null || isNatural(value);
-
-const isCheckpoint = (value) => {
-  if (typeof value !== 'object' || value === null) return false;
-  const { level, start, end, count, previous, children } = value;
-  const isPeriod = PERIOD_LEVELS.includes(level) && Number.isFinite(start);
-  if (!isPeriod || !Number.isFinite(end) || end <= start) return false;
-  if (!isUuid(value.chain) || value.protocol !== CHECKPOINT_PROTOCOL) {
-    return false;
-  }
-  if (!isNatural(count) || !isDigest(value.root)) return false;
-  const { first, last, signer, sealed } = value;
-  if (
-    sealed !== null &&
-    (!sealed ||
-      !isNatural(sealed.sequence) ||
-      !isDigest(sealed.hash) ||
-      !isDigest(sealed.rotation) ||
-      (sealed.recordRoot !== null && !isDigest(sealed.recordRoot)))
-  ) {
-    return false;
-  }
-  if (!isSegment(signer) || !isKeyVersion(value.signerVersion)) return false;
-  if (!isDigest(value.signerTrust)) return false;
-  if (!isPosition(first) || !isPosition(last)) return false;
-  if ((first === null) !== (last === null) || first > last) return false;
-  if (
-    first !== null &&
-    (count === 0 || (level === 'epoch' && last - first >= count))
-  ) {
-    return false;
-  }
-  if (count === 0 && value.root !== MERKLE_EMPTY) return false;
-  const duration = end - start;
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return false;
-  if (level === 'epoch' && HOUR_MS % duration !== 0) return false;
-  const period = periodOf(level, start, duration);
-  if (period.start !== start || period.end !== end) return false;
-  if (previous !== null && !isDigest(previous)) return false;
-  if (value.prior !== undefined) {
-    const prior = value.prior;
-    if (
-      !prior ||
-      !isDigest(prior.hash) ||
-      !PERIOD_LEVELS.includes(prior.level) ||
-      !Number.isSafeInteger(prior.start)
-    ) {
-      return false;
-    }
-  }
-  const hasChildren = children !== undefined;
-  if (hasChildren && !isDigestList(children)) return false;
-  if (level === 'epoch') return !hasChildren;
-  return hasChildren ? children.length === count : count === 0;
-};
-
-// A key lookup is asked for the exact signer version of that checkpoint;
-// a fixed key is the one pinned key
-const isSignedBy = async (checkpoint, hash, publicKey) => {
-  const { signature, signer, signerVersion } = checkpoint;
-  if (typeof signature !== 'string') return false;
-  const key =
-    typeof publicKey === 'function'
-      ? await publicKey(signer, signerVersion, checkpoint)
-      : publicKey;
-  return !!key && verify(key, CHECKPOINT_DOMAIN, hash, signature);
-};
-
-const verifyCheckpoint = async (checkpoint, issuer) => {
-  if (!isCheckpoint(checkpoint) || !issuer?.publicKey) return false;
-  const same = checkpoint.chain === issuer.chain;
-  if (!same || checkpoint.signer !== issuer.signer) return false;
-  return isSignedBy(
-    checkpoint,
-    await hashCheckpoint(checkpoint),
-    issuer.publicKey,
-  );
-};
-
-const isProof = (proof) => {
-  const isObject = typeof proof === 'object' && proof !== null;
-  if (!isObject || proof.protocol !== CHECKPOINT_PROTOCOL) return false;
-  const { leaf, steps } = proof;
-  const isLeaf = typeof leaf === 'object' && leaf !== null;
-  if (!isLeaf || !LEAF_KINDS.includes(leaf.kind) || !isDigest(leaf.hash)) {
-    return false;
-  }
-  return (
-    Array.isArray(steps) &&
-    steps.length > 0 &&
-    steps.length <= PERIOD_LEVELS.length &&
-    steps.every((step) => step && typeof step === 'object')
-  );
-};
-
-const verifyProof = async (proof, trusted, publicKey = null) => {
-  if (!isProof(proof) || !isCheckpoint(trusted)) return false;
-  const trustedHash = await hashCheckpoint(trusted);
-  if (publicKey) {
-    const isTrusted = await isSignedBy(trusted, trustedHash, publicKey);
-    if (!isTrusted) return false;
-  }
-  const { steps } = proof;
-  const isCheckpointLeaf = proof.leaf.kind === 'checkpoint';
-  if (!isCheckpointLeaf && steps[0].checkpoint?.level !== 'epoch') return false;
-  let leaf = await leafHash(proof.leaf.kind, proof.leaf.hash);
-  let previous = null;
-  for (const { checkpoint, index, path } of steps) {
-    if (!isCheckpoint(checkpoint) || checkpoint.chain !== trusted.chain) {
-      return false;
-    }
-    if (previous !== null && !isParentOf(checkpoint, previous)) return false;
-    const { count: size, root } = checkpoint;
-    const isIncluded = await verifyInclusion({ leaf, index, size, path, root });
-    if (!isIncluded) return false;
-    const hash = await hashCheckpoint(checkpoint);
-    // The step that repeats the trusted checkpoint was verified with it
-    const isTrusted = hash === trustedHash;
-    if (isTrusted && checkpoint.signature === trusted.signature) return true;
-    if (publicKey) {
-      const isValid = await isSignedBy(checkpoint, hash, publicKey);
-      if (!isValid) return false;
-    }
-    if (isTrusted) return true;
-    leaf = await leafHash('checkpoint', hash);
-    previous = checkpoint;
-  }
-  return false;
-};
-
-// Match the exact submitted signed child header before trusting its inclusion.
-const verifyReceipt = async (commitment, proof, trusted, publicKey) => {
-  if (!publicKey || !isCheckpoint(commitment) || !isProof(proof)) return false;
-  if (proof.leaf.kind !== 'commitment' || trusted?.chain === commitment.chain) {
-    return false;
-  }
-  const hash = await hashCheckpoint(commitment);
-  return proof.leaf.hash === hash && verifyProof(proof, trusted, publicKey);
-};
-
-const MAX_CONTINUITY = 128;
-const SIGNED_CACHE = 256;
-
-const anchorGraph = async (evidence, key, chain) => {
-  const headers = new Map();
-  const proofs = new Map();
-  for (const item of evidence) {
-    if (isProof(item) && item.leaf.kind === 'checkpoint') {
-      proofs.set(item.leaf.hash, item);
-    } else if (isCheckpoint(item) && item.chain === chain) {
-      const hash = await hashCheckpoint(item);
-      if (await isSignedBy(item, hash, key)) headers.set(hash, item);
-    }
-  }
-  return { headers, proofs };
-};
-
-const ancestorsOf = async (header, hash, proofs, key) => {
-  const result = new Map([[hash, header]]);
-  const proof = proofs.get(hash);
-  if (!proof) return result;
-  const top = proof.steps.at(-1).checkpoint;
-  const verified = await verifyProof(proof, top, key);
-  if (!verified) return result;
-  let child = header;
-  let digest = hash;
-  for (const { checkpoint, index } of proof.steps) {
-    if (
-      !isParentOf(checkpoint, child) ||
-      checkpoint.children?.[index] !== digest
-    ) {
-      break;
-    }
-    const slot =
-      child.level === 'month'
-        ? new Date(child.start).getUTCMonth()
-        : Math.floor(
-            (child.start - checkpoint.start) / (child.end - child.start),
-          );
-    if (slot !== index) break;
-    digest = await hashCheckpoint(checkpoint);
-    result.set(digest, checkpoint);
-    child = checkpoint;
-  }
-  return result;
-};
-
-const compareAnchor = async (trusted, presented, options = {}) => {
-  const { publicKey = null, evidence = [] } = options;
-  if (!isCheckpoint(trusted)) throw new TypeError('Invalid trusted anchor');
-  if (!isCheckpoint(presented) || presented.chain !== trusted.chain) {
-    return 'unverifiable';
-  }
-  if (!Array.isArray(evidence) || evidence.length > MAX_CONTINUITY) {
-    return 'unverifiable';
-  }
-  const trustedHash = await hashCheckpoint(trusted);
-  const presentedHash = await hashCheckpoint(presented);
-  if (publicKey) {
-    const signed = await isSignedBy(presented, presentedHash, publicKey);
-    if (!signed) return 'unverifiable';
-  }
-  if (presentedHash === trustedHash) return 'same';
-  if (!publicKey) return 'unverifiable';
-  const signed = await isSignedBy(trusted, trustedHash, publicKey);
-  if (!signed) return 'unverifiable';
-  if (presented.level === trusted.level && presented.start === trusted.start) {
-    return 'conflict';
-  }
-  if (presented.end < trusted.end) return 'rollback';
-  const { headers, proofs } = await anchorGraph(
-    evidence,
-    publicKey,
-    trusted.chain,
-  );
-  const known = await ancestorsOf(trusted, trustedHash, proofs, publicKey);
-  for (const [hash, header] of known) headers.set(hash, header);
-  const queue = [[presentedHash, presented]];
-  const checked = new Set();
-  let conflict = false;
-  while (queue.length) {
-    const [hash, head] = queue.pop();
-    if (known.has(hash)) return 'extends';
-    if (checked.has(hash) || head.end < trusted.end) continue;
-    checked.add(hash);
-    const older = await ancestorsOf(head, hash, proofs, publicKey);
-    for (const [parent, header] of older) {
-      if (parent !== hash) queue.push([parent, header]);
-    }
-    for (const retained of known.values()) {
-      if (head.level === retained.level && head.start === retained.start) {
-        conflict = true;
-      }
-    }
-    for (const link of [head.previous, head.prior?.hash]) {
-      const prev = headers.get(link);
-      if (!prev) continue;
-      if (
-        link === head.previous &&
-        (prev.level !== head.level || prev.end > head.start)
-      ) {
-        continue;
-      }
-      if (
-        link === head.prior?.hash &&
-        (prev.level !== head.prior.level ||
-          prev.start !== head.prior.start ||
-          prev.end > head.end)
-      ) {
-        continue;
-      }
-      queue.push([link, prev]);
-    }
-  }
-  return conflict ? 'conflict' : 'unverifiable';
-};
-
-const emptyHeads = () => {
-  const heads = {};
-  for (let i = 0; i < PERIOD_LEVELS.length; i++) {
-    heads[PERIOD_LEVELS[i]] = null;
-  }
-  return heads;
-};
-
-const isPendingEntry = (entry) => {
-  const isObject = typeof entry === 'object' && entry !== null;
-  const isEntry = isObject && isDigest(entry.hash);
-  return isEntry && Number.isFinite(entry.start);
-};
-
-// A period is sealed by its own checkpoint or by an empty one above it
-const isSealed = (heads, depth, end) => {
-  for (let i = depth; i < PERIOD_LEVELS.length; i++) {
-    const head = heads[PERIOD_LEVELS[i]];
-    if (head !== null && head.end >= end) return true;
-  }
-  return false;
-};
-
-const byArrival = (a, b) => {
-  if (a.start !== b.start) return a.start - b.start;
-  if (a.arrival !== b.arrival) return a.arrival - b.arrival;
-  return a.hash < b.hash ? -1 : 1;
-};
-
-const epochContent = async (period, pages, blocks, position, pending) => {
-  const sealed = [];
-  let first = null;
-  let tip = null;
-  while (blocks.current && blocks.current.timestamp < period.end) {
-    const { hash, sequence, recordRoot, rotation } = blocks.current;
-    await pages.append(['block', hash]);
-    if (first === null) first = sequence;
-    tip = { sequence, hash, recordRoot, rotation };
-    await blocks.advance();
-  }
-  let item = position;
-  while (item < pending.length && pending[item].start < period.end) {
-    const entry = pending[item++];
-    await pages.append(['commitment', entry.hash]);
-    sealed.push(entry);
-  }
-  const last = tip?.sequence ?? null;
-  const tree = await pages.finish();
-  const content = { ...tree, first, last, sealed: tip };
-  return { content, entries: sealed, pending: item };
-};
-
-class Checkpoints {
-  #files = null;
-  #chain = null;
-  #folder = '';
-  #signer = null;
-  #previousSigner = null;
-  #keyStore = null;
-  #keys = null;
-  #publicKey = null;
-  #isFixed = false;
-  #signed = new Set();
-  #pairVerified = null;
-  #entry = null;
-  #isLookup = false;
-  #trustedRoot = null;
-  #epochMs = EPOCH_MS;
-  #retention = null;
-  #retainBlock = null;
-  #maxPendingBytes = MAX_PENDING_BYTES;
-  #now = null;
-  #pending = null;
-  #pendingBytes = 0;
-  #arrival = 0;
-
-  constructor(files, chain, options = {}) {
-    const { signer = null, folder = 'audit/periods' } = options;
-    const epochMs = options.epochMs ?? EPOCH_MS;
-    const isEpoch = Number.isSafeInteger(epochMs) && epochMs > 0;
-    if (!isEpoch || HOUR_MS % epochMs !== 0) {
-      throw new RangeError('Epoch must divide one hour');
-    }
-    this.#files = files;
-    this.#chain = chain;
-    this.#folder = folder;
-    const keyStore = options.keyStore ?? null;
-    this.#signer = keySigner(signer, keyStore);
-    this.#previousSigner = keySigner(options.previousSigner, keyStore);
-    this.#keyStore = keyStore;
-    this.#keys = keyStore ? publicKeysOf(keyStore) : null;
-    // An explicit key or lookup is the caller's pin; otherwise each
-    // checkpoint verifies with the key the chain announced for it
-    const trusted = options.keys ?? options.publicKey ?? null;
-    const announced = (signer, version, checkpoint) =>
-      this.#announcedKey(signer, version, checkpoint);
-    this.#publicKey = trusted ?? announced;
-    this.#isFixed = trusted !== null && typeof trusted !== 'function';
-    this.#isLookup = typeof trusted === 'function';
-    this.#epochMs = epochMs;
-    this.#retention = options.retention ?? { level: 'day' };
-    this.#retainBlock = options.retainBlock ?? null;
-    this.#maxPendingBytes = options.maxPendingBytes ?? MAX_PENDING_BYTES;
-    this.#now = options.now ?? Date.now;
-  }
-
-  #periodOf(level, timeMs) {
-    return periodOf(level, timeMs, this.#epochMs);
-  }
-
-  #location(period) {
-    const shardLevel = PERIOD_SHARD[period.level];
-    const shard = shardLevel ? periodOf(shardLevel, period.start).start : 0;
-    return `${this.#folder}/${period.level}/${shard}`;
-  }
-
-  #hashFolder(kind, hash) {
-    return `${this.#folder}/${kind}/${hash.slice(0, 2)}`;
-  }
-
-  async #readJson(folder, name) {
-    const text = await this.#files.read(folder, name);
-    if (text === undefined) return null;
-    const value = parseJson(text);
-    if (value !== null) return value;
-    throw codedError('EINVALID', `Corrupted file: ${folder}/${name}`);
-  }
-
-  #writeJson(folder, name, value) {
-    return this.#files.write(folder, name, canonical(value));
-  }
-
-  async read(level, start) {
-    const folder = this.#location(this.#periodOf(level, start));
-    const checkpoint = await this.#readJson(folder, `${start}.json`);
-    if (checkpoint === null) return null;
-    const isSame = checkpoint.level === level && checkpoint.start === start;
-    if (isCheckpoint(checkpoint) && isSame) return checkpoint;
-    const message = `Corrupted checkpoint: ${level} ${start}`;
-    throw codedError('EINVALID', message);
-  }
-
-  #pages(period, published = false) {
-    return new EpochPages(
-      this.#files,
-      this.#location(period),
-      period.start,
-      published,
-    );
-  }
-
-  async #loadState() {
-    const state = await this.#readJson(this.#folder, 'state.json');
-    if (state !== null && state.chain !== this.#chain.id) {
-      throw codedError('EINVALID', 'Checkpoints belong to another chain');
-    }
-    return state;
-  }
-
-  async #saveState(state) {
-    await this.#writeJson(this.#folder, 'state.json', state);
-    return state;
-  }
-
-  async requireTail() {
-    const state = await this.#loadState();
-    const checkpoint = state ? await this.latest() : null;
-    const sealed = checkpoint?.sealed ?? null;
-    if (
-      state &&
-      (state.sequence !== (sealed?.sequence ?? -1) ||
-        state.hash !== (sealed?.hash ?? null) ||
-        state.recordRoot !== (sealed?.recordRoot ?? null) ||
-        state.rotation !== (sealed?.rotation ?? null))
-    ) {
-      throw codedError(
-        'EINVALID',
-        'Checkpoint state contradicts its signed range',
-      );
-    }
-    await this.#chain.verifyTail(sealed);
-  }
-
-  // Select the earliest remaining signed period with retained detail.
-  async next(after = null) {
-    const state = await this.#loadState();
-    if (!state) return null;
-    const start = after ?? state.origin;
-    if (!Number.isSafeInteger(start) || start < state.origin) {
-      throw new RangeError('Invalid checkpoint cursor');
-    }
-    if (start >= state.cursor) return null;
-    for (const level of PERIOD_LEVELS) {
-      const period = this.#periodOf(level, start);
-      const checkpoint = await this.read(level, period.start);
-      if (!checkpoint || checkpoint.end <= start) continue;
-      const valid = await this.#isVerified(checkpoint);
-      if (!valid) {
-        throw codedError('EINVALID', 'Invalid checkpoint signature');
-      }
-      return checkpoint;
-    }
-    throw codedError('EINVALID', 'Missing sealed checkpoint');
-  }
-
-  // A peer may have missed periods or retained a child of a pruned rollup.
-  // Signed predecessor links and membership paths use the same trust key.
-  async continuity(trusted, presented) {
-    if (!isCheckpoint(trusted) || !isCheckpoint(presented)) return [];
-    if (
-      trusted.chain !== this.#chain.id ||
-      presented.chain !== this.#chain.id
-    ) {
-      return [];
-    }
-    const hash = await hashCheckpoint(trusted);
-    const signed = await this.#isSigned(trusted, hash);
-    if (!signed) return [];
-    const current = await hashCheckpoint(presented);
-    if (
-      current === hash ||
-      presented.previous === hash ||
-      presented.prior?.hash === hash
-    ) {
-      return [];
-    }
-    const desired = new Set([hash]);
-    const result = [];
-    const checked = new Set();
-    const added = new Set();
-    const queue = [presented];
-    const promote = async (header, digest, initial) => {
-      let steps;
-      try {
-        steps = await this.#extend([
-          { checkpoint: header, index: 0, path: [] },
-        ]);
-      } catch (error) {
-        if (error.code === 'EINVALID') return;
-        throw error;
-      }
-      steps.shift();
-      if (!steps.length) return;
-      result.push({
-        protocol: CHECKPOINT_PROTOCOL,
-        leaf: { kind: 'checkpoint', hash: digest },
-        steps,
-      });
-      for (const { checkpoint } of steps) {
-        if (initial) desired.add(await hashCheckpoint(checkpoint));
-        else queue.push(checkpoint);
-      }
-    };
-    if (presented.end < trusted.end) return result;
-    let calls = 0;
-    await promote(trusted, hash, true);
-    while (
-      queue.length &&
-      result.length < MAX_CONTINUITY - 2 &&
-      calls++ < MAX_CONTINUITY
-    ) {
-      queue.sort(
-        (a, b) =>
-          PERIOD_LEVELS.indexOf(a.level) - PERIOD_LEVELS.indexOf(b.level) ||
-          b.end - a.end,
-      );
-      const head = queue.pop();
-      const digest = await hashCheckpoint(head);
-      if (
-        desired.has(digest) ||
-        desired.has(head.previous) ||
-        desired.has(head.prior?.hash)
-      ) {
-        break;
-      }
-      if (checked.has(digest) || head.end < trusted.end) continue;
-      checked.add(digest);
-      await promote(head, digest, false);
-      const previous = this.#periodOf(head.level, head.start - 1);
-      const links = [
-        head.prior,
-        head.previous && { ...previous, hash: head.previous },
-      ];
-      for (const link of links) {
-        if (!link || added.has(link.hash)) continue;
-        const prev = await this.read(link.level, link.start);
-        if (!prev || prev.end < trusted.end) continue;
-        const actual = await hashCheckpoint(prev);
-        if (actual !== link.hash) continue;
-        result.push(prev);
-        added.add(link.hash);
-        queue.push(prev);
-      }
-    }
-    return result;
-  }
-
-  // Finest sealed checkpoint: the anchor a peer compares on reconnect
-  async latest() {
-    const state = await this.#loadState();
-    if (state === null) return null;
-    const levels = PERIOD_LEVELS.filter((level) => state.heads[level]);
-    levels.sort((a, b) => state.heads[b].end - state.heads[a].end);
-    for (const level of levels) {
-      const head = state.heads[level];
-      const period = this.#periodOf(level, head.end - 1);
-      const checkpoint = await this.read(level, period.start);
-      if (!checkpoint) continue;
-      const hash = await hashCheckpoint(checkpoint);
-      const valid = await this.#isVerified(checkpoint, hash);
-      if (hash !== head.hash || !valid) {
-        throw codedError('EINVALID', 'Invalid checkpoint head');
-      }
-      return checkpoint;
-    }
-    return null;
-  }
-
-  async #unsealedBlocks(state) {
-    const head = await this.#chain.head();
-    const stop = state ? state.sequence : -1;
-    if (head.sequence < stop) {
-      throw codedError('EINVALID', 'Chain is behind the sealed range');
-    }
-    // Audit links run backward. Spill only verified headers when the backlog
-    // exceeds one page, then consume them forward across epoch boundaries.
-    const scratch = `${this.#folder}/scan`;
-    let hash = head.hash;
-    let page = [];
-    let next = null;
-    let pages = 0;
-    for (let sequence = head.sequence; sequence > stop; sequence--) {
-      if (page.length === BLOCK_SCAN_PAGE) {
-        const name = `${String(pages++)}.json`;
-        const packet = { next, blocks: page.reverse() };
-        next = await digest(SCAN_DOMAIN, packet);
-        await this.#writeJson(scratch, name, packet);
-        page = [];
-      }
-      const block = await this.#chain.readBlock(hash, head);
-      if (block.pruned || block.sequence !== sequence) {
-        const message = `Unsealed block unavailable: ${hash}`;
-        throw codedError('EINVALID', message);
-      }
-      const recordRoot = block.record === true ? hash : block.recordRoot;
-      const rotation = anchorAfter(hash, block);
-      const { timestamp } = block;
-      page.push({ hash, sequence, recordRoot, rotation, timestamp });
-      hash = block.previous;
-    }
-    const sealed = state ? state.hash : null;
-    if (hash !== sealed) {
-      throw codedError('EINVALID', 'Chain does not extend sealed range');
-    }
-    page.reverse();
-    let position = 0;
-    const files = this.#files;
-    const advance = async () => {
-      position++;
-      if (position < page.length || !pages) return;
-      const name = `${String(--pages)}.json`;
-      const packet = await this.#readJson(scratch, name);
-      const checksum = packet ? await digest(SCAN_DOMAIN, packet) : null;
-      if (checksum !== next) {
-        throw codedError('EINVALID', 'Invalid checkpoint scan page');
-      }
-      next = packet.next;
-      page = packet.blocks;
-      position = 0;
-      await files.remove(scratch, name);
-    };
-    return {
-      get current() {
-        return page[position];
-      },
-      advance,
-      async close() {
-        while (pages) await files.remove(scratch, `${String(--pages)}.json`);
-      },
-    };
-  }
-
-  #initialState(first) {
-    const origin = periodOf('year', first.timestamp).start;
-    const chain = this.#chain.id;
-    const heads = emptyHeads();
-    const pruned = emptyHeads();
-    const sealed = { sequence: -1, hash: null, recordRoot: null };
-    sealed.rotation = null;
-    return { chain, origin, cursor: origin, pruned, ...sealed, heads };
-  }
-
-  async #loadPending() {
-    const folder = `${this.#folder}/pending`;
-    const names = await this.#files.list(folder);
-    const pending = new Map();
-    let bytes = 0;
-    let arrival = 0;
-    for (let i = 0; i < names.length; i++) {
-      const text = await this.#files.read(folder, names[i]);
-      const entry = text === undefined ? null : parseJson(text);
-      if (!isPendingEntry(entry)) {
-        throw codedError('EINVALID', 'Corrupted pending commitment');
-      }
-      pending.set(entry.hash, entry);
-      bytes += text.length;
-      arrival = Math.max(arrival, entry.arrival);
-    }
-    this.#pending = pending;
-    this.#pendingBytes = bytes;
-    this.#arrival = arrival;
-    return pending;
-  }
-
-  async #settlePending(entries) {
-    const folder = `${this.#folder}/pending`;
-    for (let i = 0; i < entries.length; i++) {
-      const { hash, start } = entries[i];
-      const receipts = this.#hashFolder('receipts', hash);
-      await this.#files.protect(async () => {
-        await this.#writeJson(receipts, `${hash}.json`, { start });
-        await this.#files.remove(folder, `${hash}.json`);
-      });
-      this.#pendingBytes -= canonical(entries[i]).length;
-      this.#pending.delete(hash);
-    }
-  }
-
-  // Pending entries before the cursor were sealed into their own epoch
-  async #settleSealed(state) {
-    const sealed = [];
-    for (const entry of this.#pending.values()) {
-      if (entry.start < state.cursor) sealed.push(entry);
-    }
-    await this.#settlePending(sealed);
-  }
-
-  #pendingList() {
-    return Array.from(this.#pending.values()).sort(byArrival);
-  }
-
-  #nextPeriod(cursor, limit, nextMs) {
-    for (let i = PERIOD_LEVELS.length - 1; i > 0; i--) {
-      const period = this.#periodOf(PERIOD_LEVELS[i], cursor);
-      const isAligned = period.start === cursor && period.end <= limit;
-      const isEmpty = nextMs >= period.end;
-      if (isAligned && isEmpty) return period;
-    }
-    return this.#periodOf('epoch', cursor);
-  }
-
-  // The announcement a checkpoint names must be the newest of this
-  // series at its sealed position, under a trusted series root
-  async #announcedKey(signer, version, checkpoint) {
-    if (checkpoint?.chain !== this.#chain.id) return null;
-    const list = await this.#chain.announcements(this.#folder);
-    const index = list.findIndex(
-      (item) => item.hash === checkpoint.signerTrust,
-    );
-    const entry = list[index];
-    if (!entry || entry.key !== signer || entry.version !== version) {
-      return null;
-    }
-    // A retired version signs only periods that end by the bound its
-    // successor's announcement names, and seals no block after it
-    const next = list[index + 1];
-    const sealed = checkpoint.sealed?.sequence ?? -1;
-    const bound = next?.until ?? -Infinity;
-    if (next && (next.sequence <= sealed || checkpoint.end > bound)) {
-      return null;
-    }
-    const isTrusted = await this.#isTrustedRoot(list[0]);
-    return isTrusted ? entry.publicKey : null;
-  }
-
-  // The series root has the trust checkpoint keys always had: the own or
-  // previous signer's key, or the key store's entry for that version
-  async #isTrustedRoot(root) {
-    if (this.#trustedRoot === root.hash) return true;
-    let publicKey = null;
-    for (const signer of [this.#signer, this.#previousSigner]) {
-      if (publicKey || signer?.keyId !== root.key || signer.isStored) continue;
-      const pinned = await signer.resolve();
-      if (pinned?.version === root.version) publicKey = pinned.publicKey;
-    }
-    if (!publicKey && this.#keys) {
-      publicKey = await this.#keys(root.key, root.version);
-    }
-    if (!publicKey) return false;
-    const isSame = await isSamePublicKey(publicKey, root.publicKey);
-    if (isSame) this.#trustedRoot = root.hash;
-    return isSame;
-  }
-
-  // The series announces the own key version before it signs with it,
-  // endorsed by the version it retires
-  async #announce() {
-    const signer = this.#signer;
-    if (!isSegment(signer?.keyId)) {
-      throw codedError('EUNTRUSTED', 'Checkpoint signer required');
-    }
-    const previousSigner = this.#previousSigner;
-    const keyStore = this.#keyStore;
-    // The retired version signed no period after the newest verified
-    // checkpoint, once the periods it signed past the cursor are adopted;
-    // a cursor that the signed heads do not reach is refused
-    const until = async () => {
-      await this.#adopt();
-      const state = await this.#loadState();
-      const latest = state ? await this.latest() : null;
-      const bound = latest?.end ?? null;
-      if ((state?.cursor ?? null) !== bound) {
-        const reason = 'Checkpoint state contradicts its signed range';
-        throw codedError('EINVALID', reason);
-      }
-      return bound;
-    };
-    const options = { previousSigner, keyStore, until };
-    const entry = await this.#chain.announce(this.#folder, signer, options);
-    const list = await this.#chain.announcements(this.#folder);
-    const isTrusted = await this.#isTrustedRoot(list[0]);
-    if (!isTrusted) {
-      throw codedError('EUNTRUSTED', 'Checkpoint series root is not trusted');
-    }
-    return entry;
-  }
-
-  async #sign(body) {
-    const hash = await hashCheckpoint(body);
-    const signature = await this.#signer.sign(CHECKPOINT_DOMAIN, hash);
-    const checkpoint = { ...body, signature };
-    // The private key matches its trusted key once per fixed key or
-    // announcement; a caller's key lookup is asked every time
-    const pair = this.#isLookup ? null : body.signerTrust;
-    if (pair === null || this.#pairVerified !== pair) {
-      const valid = await isSignedBy(checkpoint, hash, this.#publicKey);
-      if (!valid) {
-        throw codedError(
-          'EUNTRUSTED',
-          'Checkpoint signer does not match trusted key',
-        );
-      }
-      this.#pairVerified = pair;
-    }
-    this.#remember(hash, signature);
-    return { hash, checkpoint };
-  }
-
-  // A fixed trusted key gives the same answer for the same signed hash, so
-  // successes are kept; a key lookup can change and is asked every time
-  #remember(hash, signature) {
-    if (!this.#isFixed) return;
-    trimOldest(this.#signed, SIGNED_CACHE - 1);
-    this.#signed.add(`${hash}:${signature}`);
-  }
-
-  async #isSigned(checkpoint, hash) {
-    if (this.#signed.has(`${hash}:${checkpoint.signature}`)) return true;
-    const publicKey = this.#publicKey;
-    const signed = await isSignedBy(checkpoint, hash, publicKey);
-    if (signed) this.#remember(hash, checkpoint.signature);
-    return signed;
-  }
-
-  async #publish(
-    state,
-    period,
-    content,
-    prior = this.read(period.level, period.start),
-  ) {
-    // A checkpoint names the announced key version it is signed with
-    const own = this.#entry;
-    if (own === null) {
-      throw codedError('EUNTRUSTED', 'Checkpoint signer required');
-    }
-    const { level, start, end } = period;
-    const { leaves, first, last, children } = content;
-    let { root } = content;
-    root ??= await merkleRoot(await leafHashesOf(leaves));
-    const existing = await prior;
-    const { sequence, hash: lastHash, recordRoot, rotation } = state;
-    const sealed = content.sealed ?? {
-      sequence,
-      hash: lastHash,
-      recordRoot,
-      rotation,
-    };
-    const body = {
-      level,
-      start,
-      end,
-      chain: state.chain,
-      protocol: CHECKPOINT_PROTOCOL,
-      first,
-      last,
-      count: content.count ?? leaves.length,
-      root,
-      previous: state.heads[level]?.hash ?? null,
-      sealed: sealed.sequence < 0 ? null : sealed,
-      signer: own.key,
-      signerVersion: own.version,
-      signerTrust: own.hash,
-    };
-    if (state.tip && (!existing || existing.prior)) body.prior = state.tip;
-    if (children !== undefined) body.children = children;
-    let hash = await hashCheckpoint(body);
-    let checkpoint = existing;
-    if (existing) {
-      // An earlier seal may have signed it before a rotation
-      const known = await hashCheckpoint(existing);
-      const { signer, signerVersion, signerTrust } = existing;
-      const expected = { ...body, signer, signerVersion, signerTrust };
-      const rebuilt = await hashCheckpoint(expected);
-      if (known !== rebuilt) {
-        throw codedError('ECONFLICT', 'Sealed checkpoint differs');
-      }
-      const valid = await this.#isVerified(existing, known);
-      if (!valid) throw codedError('EINVALID', 'Invalid checkpoint signature');
-      hash = known;
-    } else {
-      ({ checkpoint } = await this.#sign(body));
-    }
-    const heads = { ...state.heads, [level]: { end, hash } };
-    const cursor = Math.max(state.cursor, end);
-    const tip = { hash, level, start };
-    const next = { ...state, cursor, heads, tip, ...sealed };
-    // The signed checkpoint and the state that advances past it
-    await this.#files.protect(async () => {
-      if (!existing) {
-        const folder = this.#location(period);
-        await this.#writeJson(folder, `${start}.json`, checkpoint);
-      }
-      await this.#saveState(next);
-    });
-    return { state: next, checkpoint };
-  }
-
-  async #childrenOf(period) {
-    const level = levelAt(period.level, -1);
-    const children = [];
-    let first = null;
-    let last = null;
-    let time = period.start;
-    while (time < period.end) {
-      const child = this.#periodOf(level, time);
-      const checkpoint = await this.read(level, child.start);
-      if (checkpoint === null) {
-        throw codedError('EINVALID', `Missing child: ${level} ${time}`);
-      }
-      const hash = await hashCheckpoint(checkpoint);
-      const valid = await this.#isVerified(checkpoint, hash);
-      if (!valid) {
-        throw codedError('EINVALID', 'Invalid child checkpoint');
-      }
-      children.push(hash);
-      if (first === null) first = checkpoint.first;
-      if (checkpoint.last !== null) last = checkpoint.last;
-      time = child.end;
-    }
-    const leaves = checkpointLeaves(children);
-    return { leaves, first, last, children };
-  }
-
-  async #rollUp(state, published, isAdoption = false) {
-    let next = state;
-    for (let i = 1; i < PERIOD_LEVELS.length; i++) {
-      const level = PERIOD_LEVELS[i];
-      const period = this.#periodOf(level, next.cursor - 1);
-      if (period.end !== next.cursor || period.start < next.origin) break;
-      if (isSealed(next.heads, i, period.end)) continue;
-      // Adoption ends at the first rollup that no seal signed
-      const signed = isAdoption ? await this.read(level, period.start) : true;
-      if (!signed) return null;
-      const content = await this.#childrenOf(period);
-      const result = await this.#publish(next, period, content);
-      published.push(result.checkpoint);
-      next = result.state;
-    }
-    return next;
-  }
-
-  // The largest period file a seal signed at the cursor, if any
-  async #signedAt(cursor) {
-    for (let i = PERIOD_LEVELS.length - 1; i >= 0; i--) {
-      const period = this.#periodOf(PERIOD_LEVELS[i], cursor);
-      if (period.start !== cursor) continue;
-      const checkpoint = await this.read(period.level, cursor);
-      if (checkpoint) return period;
-    }
-    return null;
-  }
-
-  // Seals the periods before the limit with the given announcement.
-  // Adoption signs nothing: it takes the period files that a seal signed
-  // before it stopped, as that seal would resume them, up to the first
-  // period without one; a file that differs fails it
-  async #advance(entry, limit, isAdoption = false) {
-    const published = [];
-    const stored = await this.#loadState();
-    const blocks = await this.#unsealedBlocks(stored);
-    this.#entry = entry;
-    try {
-      let state = stored ?? this.#initialState(blocks.current);
-      await this.#loadPending();
-      await this.#settleSealed(state);
-      state = await this.#rollUp(state, published, isAdoption);
-      const pending = this.#pendingList();
-      let position = 0;
-      while (state && state.cursor < limit) {
-        const signed = isAdoption ? await this.#signedAt(state.cursor) : null;
-        if (isAdoption && !signed) break;
-        const nextBlock = blocks.current?.timestamp ?? Infinity;
-        const nextEntry = pending[position]?.start ?? Infinity;
-        const nextMs = Math.min(nextBlock, nextEntry);
-        const end = signed ? signed.end : limit;
-        const period = this.#nextPeriod(state.cursor, end, nextMs);
-        const isEpoch = period.level === 'epoch';
-        const empty = { leaves: [], first: null, last: null };
-        const prior = await this.read(period.level, period.start);
-        if (isAdoption && !prior) {
-          throw codedError('ECONFLICT', 'Sealed checkpoint differs');
-        }
-        const pages = this.#pages(period, !!prior);
-        const epoch = isEpoch
-          ? await epochContent(period, pages, blocks, position, pending)
-          : null;
-        const content = epoch ? epoch.content : empty;
-        const result = await this.#publish(state, period, content, prior);
-        published.push(result.checkpoint);
-        if (epoch) {
-          await this.#settlePending(epoch.entries);
-          position = epoch.pending;
-        }
-        state = await this.#rollUp(result.state, published, isAdoption);
-      }
-      return published;
-    } finally {
-      this.#entry = null;
-      await blocks.close();
-    }
-  }
-
-  // Inside the chain lock, before a rotation bounds the retiring version
-  async #adopt() {
-    const list = await this.#chain.announcements(this.#folder);
-    await this.#advance(list.at(-1), Infinity, true);
-  }
-
-  async seal(nowMs = this.#now()) {
-    const entry = await this.#announce();
-    return this.#chain.serialize(async () => {
-      const list = await this.#chain.announcements(this.#folder);
-      if (list.at(-1)?.hash !== entry.hash) {
-        throw codedError('ECONFLICT', 'Checkpoint signer rotated during seal');
-      }
-      const limit = this.#periodOf('epoch', nowMs).start;
-      return this.#advance(entry, limit);
-    });
-  }
-
-  async #checkCommitment(commitment, publicKey, nowMs) {
-    if (!isCheckpoint(commitment)) {
-      throw codedError('EINVALID', 'Invalid commitment');
-    }
-    if (commitment.chain === this.#chain.id) {
-      throw codedError('EINVALID', 'Commitment of the own chain');
-    }
-    if (commitment.end > nowMs) {
-      throw codedError('EINVALID', 'Commitment from the future');
-    }
-    const hash = await hashCheckpoint(commitment);
-    const isSigned = await isSignedBy(commitment, hash, publicKey);
-    if (!isSigned) {
-      throw codedError('EUNTRUSTED', 'Invalid commitment signature');
-    }
-    return hash;
-  }
-
-  #receiptOf(hash, start) {
-    const period = this.#periodOf('epoch', start);
-    return { period, accepted: true, hash };
-  }
-
-  async admit(commitment, options = {}) {
-    const { publicKey = null, chain: expected, signer, signal } = options;
-    signal?.throwIfAborted();
-    if (
-      (expected && commitment?.chain !== expected) ||
-      (signer && commitment?.signer !== signer)
-    ) {
-      throw codedError('EUNTRUSTED', 'Commitment identity mismatch');
-    }
-    const nowMs = options.now ?? this.#now();
-    const hash = await this.#checkCommitment(commitment, publicKey, nowMs);
-    return this.#chain.serialize(async () => {
-      if (this.#pending === null) await this.#loadPending();
-      const pending = this.#pending;
-      signal?.throwIfAborted();
-      const known = pending.get(hash);
-      if (known) return this.#receiptOf(hash, known.start);
-      const receipts = this.#hashFolder('receipts', hash);
-      const sealed = await this.#readJson(receipts, `${hash}.json`);
-      if (sealed) return this.#receiptOf(hash, sealed.start);
-      const { chain } = commitment;
-      const children = `${this.#folder}/children`;
-      const name = `${chain}.json`;
-      const saved = await this.#readJson(children, name);
-      const last = saved?.latest;
-      if (saved !== null && !isCheckpoint(last?.header)) {
-        throw codedError('ECORRUPT', `Corrupted file: ${children}/${name}`);
-      }
-      const isNext = saved !== null && last.hash !== hash;
-      if (isNext && last.header.end > commitment.end) {
-        throw codedError('ECONFLICT', 'Conflicting or stale child commitment');
-      }
-      // Only a signed retained header can be extended by compareAnchor
-      if (isNext) {
-        const digest = await hashCheckpoint(last.header);
-        const evidence = options.evidence ?? [];
-        if (!Array.isArray(evidence) || evidence.length > MAX_CONTINUITY) {
-          throw codedError('ELIMIT', 'Child continuity evidence limit');
-        }
-        const result = await compareAnchor(last.header, commitment, {
-          publicKey,
-          evidence,
-        });
-        if (digest !== last.hash || result !== 'extends') {
-          throw codedError(
-            'ECONFLICT',
-            'Child checkpoint continuity is unverified',
-          );
-        }
-      }
-      const state = await this.#loadState();
-      const open = this.#periodOf('epoch', nowMs).start;
-      const start = state ? Math.max(open, state.cursor) : open;
-      const child = { chain: commitment.chain, level: commitment.level };
-      const arrival = this.#arrival + 1;
-      const entry = { hash, start, arrival, child };
-      const text = canonical(entry);
-      if (this.#pendingBytes + text.length > this.#maxPendingBytes) {
-        throw codedError('ELIMIT', 'Pending commitments limit');
-      }
-      const folder = `${this.#folder}/pending`;
-      const latest = canonical({ latest: { hash, header: commitment } });
-      const admit = async () => {
-        signal?.throwIfAborted();
-        await this.#files.write(children, name, latest, { signal });
-        signal?.throwIfAborted();
-        await this.#files.write(folder, `${hash}.json`, text, { signal });
-      };
-      // A write that failed may still have landed: the next call reads again
-      this.#pending = null;
-      await this.#files.protect(admit, { signal });
-      this.#pending = pending;
-      this.#arrival = arrival;
-      this.#pendingBytes += text.length;
-      pending.set(hash, entry);
-      return this.#receiptOf(hash, start);
-    });
-  }
-
-  async #extend(steps) {
-    const result = steps.slice();
-    let child = result[result.length - 1].checkpoint;
-    let period = parentPeriod(child);
-    while (period) {
-      const parent = await this.read(period.level, period.start);
-      if (parent === null || !parent.children) break;
-      const hash = await hashCheckpoint(child);
-      const index = parent.children.indexOf(hash);
-      if (index < 0) {
-        throw codedError('EINVALID', `Child not in parent: ${hash}`);
-      }
-      const leaves = checkpointLeaves(parent.children);
-      const path = await inclusionProof(await leafHashesOf(leaves), index);
-      result.push({ checkpoint: parent, index, path });
-      child = parent;
-      period = parentPeriod(child);
-    }
-    return result;
-  }
-
-  async #storedProof(hash) {
-    if (!isDigest(hash)) throw new TypeError('Invalid proof digest');
-    const folder = this.#hashFolder('proofs', hash);
-    const proof = await this.#readJson(folder, `${hash}.json`);
-    if (proof === null) return null;
-    if (!isProof(proof) || proof.leaf.hash !== hash) {
-      throw codedError('EINVALID', 'Corrupted proof');
-    }
-    const steps = await this.#extend(proof.steps);
-    return { ...proof, steps };
-  }
-
-  async #proveLeaf(kind, hash, epoch, position) {
-    if (epoch === null) return null;
-    const pages = this.#pages(epoch);
-    let offset =
-      position ?? (epoch.first === null ? 0 : epoch.last - epoch.first + 1);
-    while (offset < epoch.count) {
-      const number = Math.floor(offset / EPOCH_PAGE);
-      const page = await pages.page(epoch, number);
-      const start = offset % EPOCH_PAGE;
-      const found = page.leaves.findIndex(
-        ([type, item], i) => i >= start && type === kind && item === hash,
-      );
-      if (found >= 0 && (position === undefined || found === start)) {
-        return this.#pageProof(epoch, page, number * EPOCH_PAGE, found);
-      }
-      if (position !== undefined) return null;
-      offset = (number + 1) * EPOCH_PAGE;
-    }
-    return null;
-  }
-
-  // Proof of leaf i of an epoch page, extended up to the newest checkpoint
-  // Steps above the epoch are the same for each of its leaves: a caller
-  // proving many leaves passes them in with a memo for the page tree
-  async #pageProof(checkpoint, page, base, i, upper = null, memo = undefined) {
-    const [kind, hash] = page.leaves[i];
-    const inner = await inclusionProof(page.hashes, i, memo);
-    const path = inner.concat(page.path);
-    const first = { checkpoint, index: base + i, path };
-    const steps = upper ? [first, ...upper] : await this.#extend([first]);
-    return { protocol: CHECKPOINT_PROTOCOL, leaf: { kind, hash }, steps };
-  }
-
-  // End of an empty checkpoint written directly above the given level
-  async #emptyCover(timeMs, depth) {
-    for (let i = depth + 1; i < PERIOD_LEVELS.length; i++) {
-      const period = this.#periodOf(PERIOD_LEVELS[i], timeMs);
-      const checkpoint = await this.read(period.level, period.start);
-      if (checkpoint && !checkpoint.children) return checkpoint.end;
-    }
-    return -1;
-  }
-
-  async #epochOf(block, state, maxPeriods) {
-    const { sequence } = block;
-    const from = this.#periodOf('epoch', block.timestamp).start;
-    let time = Math.max(from, state.origin);
-    let checked = 0;
-    while (time < state.cursor) {
-      if (++checked > maxPeriods) {
-        throw codedError('ELIMIT', 'Proof lookup limit');
-      }
-      const epoch = await this.read('epoch', time);
-      if (epoch === null) {
-        const end = await this.#emptyCover(time, 0);
-        time = end < 0 ? time + this.#epochMs : end;
-        continue;
-      }
-      const isAfter = epoch.first !== null && epoch.first <= sequence;
-      if (isAfter && sequence <= epoch.last) {
-        return epoch;
-      }
-      time = epoch.end;
-    }
-    return null;
-  }
-
-  proof(blockHash) {
-    return this.#findProof(blockHash, Infinity);
-  }
-
-  async #findProof(blockHash, maxPeriods) {
-    const stored = await this.#storedProof(blockHash);
-    if (stored?.leaf.kind === 'block') return stored;
-    const block = await this.#chain.readBlock(blockHash);
-    if (block.pruned) {
-      throw codedError('EPRUNED', `Block detail was pruned: ${blockHash}`);
-    }
-    const state = await this.#loadState();
-    if (!state || block.sequence > state.sequence) return null;
-    const period = await this.#epochOf(block, state, maxPeriods);
-    if (period === null) return null;
-    return this.#proveLeaf(
-      'block',
-      blockHash,
-      period,
-      block.sequence - period.first,
-    );
-  }
-
-  async receipt(commitmentHash) {
-    const stored = await this.#storedProof(commitmentHash);
-    if (stored?.leaf.kind === 'commitment') return stored;
-    const folder = this.#hashFolder('receipts', commitmentHash);
-    const index = await this.#readJson(folder, `${commitmentHash}.json`);
-    if (index === null) return null;
-    const epoch = await this.read('epoch', index.start);
-    return this.#proveLeaf('commitment', commitmentHash, epoch);
-  }
-
-  async invocation(reference) {
-    const { block: hash, target, contract, invocation, revision } = reference;
-    const block = await this.#chain.readBlock(hash);
-    const record = block.data;
-    const evidence = record?.evidence;
-    if (
-      block.record !== true ||
-      record?.type !== 'record' ||
-      record.id !== target ||
-      record.revision !== revision ||
-      evidence?.status !== 'ok' ||
-      evidence.contract !== contract ||
-      evidence.invocation !== invocation ||
-      evidence.target !== target ||
-      !isDigest(evidence.result)
-    ) {
-      return null;
-    }
-    const proof = await this.#findProof(hash, MAX_CONTINUITY);
-    if (!proof) return { pending: true };
-    const verified = await this.#verifyTop(proof);
-    if (!verified) {
-      throw codedError('EINVALID', 'Invalid invocation inclusion');
-    }
-    const receipt = {
-      protocol: CHECKPOINT_PROTOCOL,
-      chain: this.#chain.id,
-      signer: this.#signer.keyId,
-      contract,
-      version: evidence.version,
-      target,
-      invocation,
-      revision,
-      block: hash,
-      result: evidence.result,
-      status: 'ok',
-      timestamp: block.timestamp,
-    };
-    const signature = await this.#signer.sign(INVOCATION_DOMAIN, receipt);
-    return { receipt, signature, proof };
-  }
-
-  async covers(marker) {
-    if (!isDigest(marker.hash) || marker.chain !== this.#chain.id) return false;
-    const proof = await this.#storedProof(marker.hash);
-    if (proof?.leaf.kind !== 'block') return false;
-    const { index, checkpoint } = proof.steps[0];
-    if (
-      checkpoint.first === null ||
-      checkpoint.first + index !== marker.sequence ||
-      checkpoint.last < marker.sequence
-    ) {
-      return false;
-    }
-    const top = proof.steps[proof.steps.length - 1].checkpoint;
-    const trusted = await this.read(top.level, top.start);
-    const publicKey = this.#publicKey;
-    return !!trusted && !!publicKey && verifyProof(proof, trusted, publicKey);
-  }
-
-  async #isVerified(checkpoint, knownHash) {
-    const hash =
-      knownHash === undefined ? await hashCheckpoint(checkpoint) : knownHash;
-    const { children } = checkpoint;
-    if (children) {
-      const leaves = checkpointLeaves(children);
-      const root = await merkleRoot(await leafHashesOf(leaves));
-      if (root !== checkpoint.root) return false;
-    }
-    const publicKey = this.#publicKey;
-    if (!publicKey || checkpoint.chain !== this.#chain.id) return false;
-    return this.#isSigned(checkpoint, hash);
-  }
-
-  // Up to the checkpoint the proof itself ends with
-  #verifyTop(proof) {
-    const top = proof.steps.at(-1).checkpoint;
-    return verifyProof(proof, top, this.#publicKey);
-  }
-
-  async #pinProofs(pinned) {
-    for (const hash of pinned) {
-      const folder = this.#hashFolder('proofs', hash);
-      let proof = await this.#storedProof(hash);
-      proof ??= await this.receipt(hash);
-      proof ??= await this.#blockProof(hash);
-      if (proof === null) {
-        throw codedError('EPRUNED', `Requested proof unavailable: ${hash}`);
-      }
-      const isValid = await this.#verifyTop(proof);
-      if (!isValid) throw codedError('EINVALID', `Invalid proof: ${hash}`);
-      await this.#writeJson(folder, `${hash}.json`, proof);
-    }
-    return pinned.length;
-  }
-
-  async #blockProof(hash) {
-    try {
-      return await this.proof(hash);
-    } catch (error) {
-      if (error.code === 'ENOTFOUND' || error.code === 'EPRUNED') return null;
-      throw error;
-    }
-  }
-
-  // The epoch's first proof is verified in full up to the top checkpoint;
-  // the steps above the epoch are then shared, and every later leaf only
-  // needs its inclusion in the signed epoch root
-  async #pruneEpoch(checkpoint, pinned, marker, counts) {
-    const pages = this.#pages(checkpoint);
-    const head = await this.#chain.head();
-    // The sealed floor stays: a reopened chain checks the anchor its
-    // checkpoint names against the floor header
-    const floor = (await this.#loadState())?.hash ?? null;
-    const epoch = { checkpoint, head, floor, pinned, marker, counts };
-    epoch.upper = null;
-    for (let offset = 0; offset < checkpoint.count; offset += EPOCH_PAGE) {
-      const number = Math.floor(offset / EPOCH_PAGE);
-      const page = await pages.page(checkpoint, number);
-      await this.#prunePage(epoch, page, offset);
-    }
-  }
-
-  async #isProven(epoch, proof, index) {
-    if (epoch.upper) {
-      const { count: size, root } = epoch.checkpoint;
-      const leaf = await leafHash(proof.leaf.kind, proof.leaf.hash);
-      const { path } = proof.steps[0];
-      return verifyInclusion({ leaf, index, size, path, root });
-    }
-    const isValid = await this.#verifyTop(proof);
-    if (isValid) epoch.upper = proof.steps.slice(1);
-    return isValid;
-  }
-
-  async #prunePage(epoch, page, offset) {
-    const { checkpoint, head, floor, pinned, marker, counts } = epoch;
-    const { leaves } = page;
-    const memo = new Map();
-    const kept = new Set();
-    const read = new Map();
-    for (const [kind, hash] of leaves) {
-      if (kind !== 'block' || pinned.has(hash)) continue;
-      if (hash === head.hash || hash === floor) {
-        kept.add(hash);
-        continue;
-      }
-      const block = await this.#chain.readBlock(hash, head);
-      if (block.pruned) continue;
-      // Anchors name who signs the chain and checkpoints: always kept
-      const isRecord = block.record === true;
-      let keep = isAnchorBlock(block);
-      if (!keep && this.#retainBlock) {
-        keep = await this.#retainBlock(hash, block.data, isRecord);
-      }
-      if (keep) kept.add(hash);
-      else read.set(hash, block);
-    }
-    for (let i = 0; i < leaves.length; i++) {
-      const [kind, hash] = leaves[i];
-      if (pinned.has(hash)) continue;
-      const next = leaves[i + 1];
-      const boundary =
-        !next ||
-        next[0] !== 'block' ||
-        pinned.has(next[1]) ||
-        kept.has(next[1]);
-      if (kind === 'commitment' || kept.has(hash) || boundary) {
-        const { upper } = epoch;
-        const proof = await this.#pageProof(
-          checkpoint,
-          page,
-          offset,
-          i,
-          upper,
-          memo,
-        );
-        const valid = await this.#isProven(epoch, proof, offset + i);
-        if (!valid) {
-          throw codedError('EINVALID', 'Invalid pruning proof');
-        }
-        await this.#writeJson(
-          this.#hashFolder('proofs', hash),
-          `${hash}.json`,
-          proof,
-        );
-        counts.proofs++;
-      }
-      if (kind === 'block' && !kept.has(hash)) {
-        const block = read.get(hash);
-        read.delete(hash);
-        await this.#chain.markPruned(hash, boundary ? marker : null, block);
-        counts.blocks++;
-      }
-    }
-  }
-
-  async #pruneTree(checkpoint, pinned, marker, counts) {
-    const level = levelAt(checkpoint.level, -1);
-    let time = checkpoint.start;
-    for (let i = 0; time < checkpoint.end; i++) {
-      const period = this.#periodOf(level, time);
-      time = period.end;
-      const child = await this.read(level, period.start);
-      if (child === null) {
-        if (level === 'epoch') {
-          await this.#pages(period).remove();
-        }
-        continue;
-      }
-      const hash = await hashCheckpoint(child);
-      if (hash !== checkpoint.children[i]) {
-        throw codedError('EINVALID', `Child mismatch: ${hash}`);
-      }
-      if (level === 'epoch') {
-        await this.#pruneEpoch(child, pinned, marker, counts);
-      } else if (child.children) {
-        await this.#pruneTree(child, pinned, marker, counts);
-      }
-      await this.#files.remove(this.#location(period), `${period.start}.json`);
-      if (level === 'epoch') {
-        await this.#pages(period).remove();
-      }
-      counts.periods++;
-    }
-  }
-
-  prune(options = {}) {
-    const { before = this.#now(), pinned = [] } = options;
-    const level = options.level ?? this.#retention.level ?? 'day';
-    const depth = PERIOD_LEVELS.indexOf(level);
-    if (depth < 1) {
-      throw new RangeError(`Cannot retain level: ${level}`);
-    }
-    return this.#chain.serialize(async () => {
-      const counts = { periods: 0, blocks: 0, proofs: 0 };
-      const stored = await this.#loadState();
-      if (!stored) return counts;
-      const limit = Math.min(before, stored.cursor);
-      let state = stored;
-      let time = state.pruned[level] ?? state.origin;
-      const first = this.#periodOf(level, time);
-      const eligible = isSealed(state.heads, depth, first.end);
-      if (first.end > limit || !eligible) return counts;
-      // Re-anchor proofs already promised by an earlier pruning pass before
-      // deleting the intermediate signed checkpoints they depend on. A proof
-      // that already reaches the retained level depends on none of them.
-      const kept = new Set(pinned);
-      counts.proofs += await this.#pinProofs(Array.from(kept));
-      for (const prefix of HEX) {
-        const folder = `${this.#folder}/proofs/${prefix}`;
-        const stale = [];
-        for (const name of await this.#files.list(folder)) {
-          const hash = name.slice(0, -5);
-          if (!isDigest(hash) || kept.has(hash)) continue;
-          const proof = await this.#readJson(folder, name);
-          const top = isProof(proof) ? proof.steps.at(-1).checkpoint : null;
-          if (PERIOD_LEVELS.indexOf(top?.level) < depth) stale.push(hash);
-        }
-        counts.proofs += await this.#pinProofs(stale);
-      }
-      while (time < limit) {
-        const period = this.#periodOf(level, time);
-        const isPublished = isSealed(state.heads, depth, period.end);
-        if (period.end > limit || !isPublished) break;
-        const checkpoint = await this.read(level, period.start);
-        const cover = checkpoint
-          ? period.end
-          : await this.#emptyCover(time, depth);
-        if (cover < 0) break;
-        time = cover;
-        if (checkpoint?.children) {
-          const hash = await hashCheckpoint(checkpoint);
-          const isValid = await this.#isVerified(checkpoint, hash);
-          if (!isValid) {
-            throw codedError('EINVALID', 'Unverified checkpoint');
-          }
-          const marker = { period, checkpoint: hash };
-          await this.#pruneTree(checkpoint, kept, marker, counts);
-        }
-        const pruned = { ...state.pruned, [level]: Math.min(time, limit) };
-        state = await this.#saveState({ ...state, pruned });
-      }
-      return counts;
-    });
-  }
-}
-
 // periods.js
 
 const PERIODS_FOLDER = 'periods';
 const PERIOD_STATE = 'state.json';
 const PERIOD_RECORDS = 'periods/records';
-const PERIOD_CHILDREN = 'periods/children';
 const PERIOD_CHANGES = 'periods/changed';
 const PERIOD_MARKS = 'periods/marks';
+const PERIOD_PINNED = 'periods/pinned';
+const PERIOD_PINS = 'periods/pins';
 const PERIOD_TREE = 'periods/tree';
 const PERIOD_CHECK_TREE = 'periods/check';
 const PERIOD_CHECK = 'check.json';
-const PERIOD_DOMAIN = 'gs:period:1';
-// Erasure waits until the period of this level that holds the entry is
-// closed, or of the nearest level the node produces
-const PERIOD_ERASE_LEVEL = 'hour';
-// A clock that moves forward by more than a day from the time the node
-// trusts holds the periods until an administrator confirms it
+const PERIOD_KEYS = 'keys.json';
+const PERIOD_HALT = 'halt.json';
+const PERIOD_RESTARTS = 'restarts.json';
+const PERIOD_OPENINGS = 'openings.json';
+// The heads of the last openings, so an administrator can name the record
+// a restored disk went back to
+const MAX_OPENINGS = 16;
+const ED25519_BYTES = 32;
+const PERIOD_DOMAIN = 'gs:period:2';
+const PERIOD_GENESIS = 'gs:period:genesis:2';
+const KEY_LINK_DOMAIN = 'gs:node-key:1';
+const KEY_ADMIN_DOMAIN = 'gs:node-key:admin:1';
+const RESTART_DOMAIN = 'gs:node-restart:1';
+const MAX_REASON = 1024;
+// A marked entry keeps its content for an hour of the node's time after
+// the step its erasure was asked in
+const ERASE_AFTER_MS = 3600000;
+// The clock may move ahead of the time the node trusts by a day across a
+// restart, and by a minute more than the time that elapsed while it runs;
+// a larger jump holds the periods until an administrator confirms it
 const CLOCK_GAP_MS = 86400000;
-const PERIOD_DAY_MS = 86400000;
+const CLOCK_JUMP_MS = 60000;
+// A reader refuses a record that ends further ahead of its own clock
+const FUTURE_MS = 3600000;
 const PERIOD_TIMER_SLACK_MS = 1000;
 const PERIOD_TIMER_MAX_MS = 3600000;
-// Levels nest: each is made from the records of the one before it. `ms`
-// levels are aligned to the Unix epoch, `months` levels to UTC months from
-// year 0. A record names its level, so adding a level below or above keeps
-// every record valid
-const PERIOD_TABLE = Object.freeze([
-  Object.freeze({ name: '5m', ms: 300000, months: 0 }),
-  Object.freeze({ name: 'hour', ms: 3600000, months: 0 }),
-  Object.freeze({ name: 'day', ms: 86400000, months: 0 }),
-  Object.freeze({ name: 'month', ms: 0, months: 1 }),
-  Object.freeze({ name: 'year', ms: 0, months: 12 }),
-]);
+const BLOCKS_PER_FOLDER = 4096;
 // A page holds 16 nodes of one stored layer: four binary levels apart
 const TREE_FAN = 16;
 const TREE_LAYER = 4;
@@ -21387,29 +18664,35 @@ const LINK_BLOCKS = 8;
 const MAX_PROBLEMS = 100;
 const RECORD_FIELDS = [
   'node',
-  'level',
+  'seq',
   'start',
-  'previous',
+  'end',
   'root',
   'count',
   'signerVersion',
-];
-const SIGNED_RECORD = RECORD_FIELDS.concat('signature');
-const CHAIN_FIELDS = ['time', 'size', 'tips', 'versions'];
-const VERSION_FIELDS = ['level', 'start', 'version'];
-const CLOSING_FIELDS = [...CHAIN_FIELDS, 'closing'];
-const MARK_FIELDS = ['entity', 'scope', 'seq', 'mark'];
-const LINK_FIELDS = [
-  'seq',
-  'period',
-  'operation',
   'prev',
   'skip',
-  'digest',
-  'hash',
 ];
-const PROOF_FIELDS = ['entity', 'scope', 'entries', 'steps'];
-const STEP_FIELDS = ['index', 'path', 'record'];
+const SIGNED_RECORD = RECORD_FIELDS.concat('signature');
+const CHAIN_HEAD_FIELDS = ['seq', 'start', 'hash'];
+const CHAIN_FIELDS = ['time', 'size', 'head'];
+const CLOSING_FIELDS = [...CHAIN_FIELDS, 'closing'];
+const MARK_FIELDS = ['entity', 'scope', 'seq', 'period', 'mark'];
+const NODE_KEY_FIELDS = [
+  'version',
+  'publicKey',
+  'first',
+  'endorsement',
+  'proof',
+  'admin',
+];
+const NODE_KEYS_FIELDS = ['node', 'versions'];
+const RESTART_FIELDS = ['node', 'seq', 'hash', 'reason', 'at', 'signature'];
+const OPENING_FIELDS = ['opening', 'time', 'head'];
+const HALT_FIELDS = ['record', 'restarts'];
+const REFERENCE_FIELDS = ['seq', 'hash'];
+const PIN_FIELDS = ['index', 'seq', 'hash', 'path'];
+const PROOF_FIELDS = ['entity', 'scope', 'entries', 'index', 'path', 'record'];
 
 const damagedPeriods = (what) =>
   codedError('ECORRUPT', `Period hashes: ${what} is damaged`);
@@ -21421,198 +18704,105 @@ const periodsRequired = () =>
   codedError('ECONFLICT', 'The storage keeps period hashes: pass `periods`');
 
 const periodsLate = () =>
-  codedError('ECONFLICT', 'Period hashes start before the first entry');
+  codedError('ECONFLICT', 'Period hashes start before the first write');
 
 const closeUnfinished = () =>
   codedError('EBUSY', 'A period close is unfinished: proofs wait for it');
 
-const normalLevel = (level) => ({
-  name: level?.name,
-  ms: level?.ms ?? 0,
-  months: level?.months ?? 0,
-});
-
-const isLevel = (level) =>
-  isSegment(level.name) &&
-  isNatural(level.ms) &&
-  isNatural(level.months) &&
-  level.ms > 0 !== level.months > 0;
-
-// A fixed level nests in months when it divides a day
-const nestsIn = (inner, outer) => {
-  if (inner.ms > 0 && outer.ms > 0) {
-    return outer.ms > inner.ms && outer.ms % inner.ms === 0;
-  }
-  if (inner.ms > 0) return PERIOD_DAY_MS % inner.ms === 0;
-  if (outer.ms > 0) return false;
-  return outer.months > inner.months && outer.months % inner.months === 0;
-};
-
-const periodLevels = (table) => {
-  if (!Array.isArray(table) || table.length === 0) {
-    throw new TypeError('Invalid period levels');
-  }
-  const levels = table.map(normalLevel);
-  const names = new Set();
-  for (let i = 0; i < levels.length; i++) {
-    const level = levels[i];
-    if (!isLevel(level) || names.has(level.name)) {
-      throw new TypeError(`Invalid period level: ${level.name}`);
-    }
-    names.add(level.name);
-    if (i > 0 && !nestsIn(levels[i - 1], level)) {
-      throw new RangeError(`Level ${level.name} must hold the one before`);
-    }
-  }
-  return Object.freeze(levels.map(Object.freeze));
-};
-
-const levelIndex = (levels, name) => {
-  const index = levels.findIndex((level) => level.name === name);
-  if (index < 0) throw new TypeError(`Unknown period level: ${name}`);
-  return index;
-};
-
-const monthIndexOf = (timeMs) => {
-  const date = new Date(timeMs);
-  return date.getUTCFullYear() * 12 + date.getUTCMonth();
-};
-
-const monthStartOf = (index) => Date.UTC(Math.floor(index / 12), index % 12);
-
-// Start of the UTC period of `level` that holds `timeMs`
-const periodStart = (level, timeMs) => {
-  if (level.ms > 0) return Math.floor(timeMs / level.ms) * level.ms;
-  const index = monthIndexOf(timeMs);
-  return monthStartOf(index - (index % level.months));
-};
-
-const periodEnd = (level, start) => {
-  if (level.ms > 0) return start + level.ms;
-  return monthStartOf(monthIndexOf(start) + level.months);
-};
+// Start of the step of `PERIOD_MS` that holds `timeMs`, aligned to the
+// Unix epoch
+const stepOf = (timeMs) => Math.floor(timeMs / PERIOD_MS) * PERIOD_MS;
 
 const recordBody = (record) => ({
   node: record.node,
-  level: record.level,
+  seq: record.seq,
   start: record.start,
-  previous: record.previous,
+  end: record.end,
   root: record.root,
   count: record.count,
   signerVersion: record.signerVersion,
+  prev: record.prev,
+  skip: record.skip,
 });
 
 const isRecordBody = (value) =>
   hasExactKeys(value, RECORD_FIELDS) &&
   isRecordId(value.node) &&
-  isSegment(value.level) &&
+  isNatural(value.seq) &&
+  value.seq > 0 &&
   isNatural(value.start) &&
-  (value.previous === null || isDigest(value.previous)) &&
+  isNatural(value.end) &&
+  value.end > value.start &&
   isDigest(value.root) &&
   isNatural(value.count) &&
   value.count > 0 &&
-  isKeyVersion(value.signerVersion);
+  isKeyVersion(value.signerVersion) &&
+  isDigest(value.prev) &&
+  isDigest(value.skip);
 
 const isPeriodRecord = (value) =>
   hasExactKeys(value, SIGNED_RECORD) &&
   typeof value.signature === 'string' &&
   isRecordBody(recordBody(value));
 
-const isRecordValue = (value) => isRecordBody(value) || isPeriodRecord(value);
-
 // The value a record is signed and linked by: everything but the signature
 const periodHash = (record) => digest(PERIOD_DOMAIN, recordBody(record));
 
-// Two kinds of leaves: the newest entry of a list, and a whole record
+// What the first record of a node names as the record before it, and every
+// record whose skip link reaches below the first one
+const chainGenesis = (node) => digest(PERIOD_GENESIS, [node]);
+
+const periodFolder = (block) =>
+  `${PERIOD_RECORDS}/${Math.floor(block / BLOCKS_PER_FOLDER)}`;
+
+// The proofs of pinned lists in the record `seq`, one file per list
+const pinFolder = (seq) => `${PERIOD_PINS}/${seq}`;
+
+const isPin = (value) =>
+  hasExactKeys(value, PIN_FIELDS) &&
+  isNatural(value.index) &&
+  isNatural(value.seq) &&
+  value.seq > 0 &&
+  isDigest(value.hash) &&
+  Array.isArray(value.path) &&
+  value.path.every(isDigest);
+
+// One kind of leaf: the newest entry of a list
 const listLeaf = (slot, hash) => leafHash(`list:${slot}`, hash);
 
-const recordLeaf = (hash) => leafHash('period', hash);
-
-const recordLeaves = async (bodies) => {
-  const leaves = [];
-  for (let i = 0; i < bodies.length; i++) {
-    leaves.push(await recordLeaf(await periodHash(bodies[i])));
-  }
-  return leaves;
-};
-
-// The end of a record's period by the table of levels, -1 for a level the
-// table does not have
-const recordEnd = (levels, record) => {
-  const level = levels.find((item) => item.name === record.level);
-  return level === undefined ? -1 : periodEnd(level, record.start);
-};
-
-// `publicKey` is a key, or a function of the record and the end of its
-// period that finds the key of its `signerVersion`, such as the one
-// `verifyKeyHistory` returns: null for a version it does not know, false
-// for one replaced before the period ended
-const keyOfRecord = async (record, publicKey, end) => {
+// `publicKey` is a key, or a function of the record that finds the key of
+// its `signerVersion`, such as the one `verifyNodeKeys` returns: null for
+// a version it does not know, false for a record outside the version.
+// `isNewest` tells it the record is the newest of a path
+const keyOfRecord = async (record, publicKey, isNewest) => {
   const isLookup = typeof publicKey === 'function';
-  const key = isLookup ? await publicKey(record, end) : publicKey;
+  const key = isLookup ? await publicKey(record, isNewest) : publicKey;
   return key === false ? false : key || null;
 };
 
-const isRecordSignedWith = async (record, key) => {
-  const hash = await periodHash(record);
-  return verify(key, PERIOD_DOMAIN, hash, record.signature);
-};
-
-// A record of a level the table does not have is refused
-const verifyPeriodRecord = async (record, publicKey, options = {}) => {
-  if (!isPeriodRecord(record)) return false;
-  const levels = periodLevels(options.levels ?? PERIOD_TABLE);
-  const end = recordEnd(levels, record);
-  if (end < 0) return false;
-  const key = await keyOfRecord(record, publicKey, end);
-  return Boolean(key) && isRecordSignedWith(record, key);
-};
-
-// A version the lookup does not know is not a conflict: the client asks
-// for the newer key history
-const signatureProblem = async (record, publicKey, levels) => {
+// A version the lookup does not know is not a conflict: the reader asks
+// for the newer key history. `now` is the reader's clock
+const signatureProblem = async (record, publicKey, now, isNewest = false) => {
   if (!isPeriodRecord(record)) return 'Bad signature';
-  const end = recordEnd(levels, record);
-  if (end < 0) return 'Unknown level';
-  const key = await keyOfRecord(record, publicKey, end);
-  if (key === false) return 'Key version replaced before the period';
+  if (record.end > now() + FUTURE_MS) return 'Record from the future';
+  const key = await keyOfRecord(record, publicKey, isNewest);
+  if (key === false) return 'Key version does not sign this record';
   if (key === null) return 'Unknown key version';
-  const isSigned = await isRecordSignedWith(record, key);
+  const hash = await periodHash(record);
+  const isSigned = await verify(key, PERIOD_DOMAIN, hash, record.signature);
   return isSigned ? '' : 'Bad signature';
+};
+
+const verifyPeriodRecord = async (record, publicKey, options = {}) => {
+  const { now = Date.now } = options;
+  const problem = await signatureProblem(record, publicKey, now);
+  return problem === '';
 };
 
 const slotOfFolder = (folder) => folder.slice(folder.lastIndexOf('/') + 1);
 
-const listOf = (entity, scope) =>
-  entryList({ name: entity, encrypt: '' }, scope);
-
-const linkView = (entry) => ({
-  seq: entry.seq,
-  period: entry.period,
-  operation: entry.operation,
-  prev: entry.prev,
-  skip: entry.skip,
-  digest: entry.digest,
-  hash: entry.hash,
-});
-
-const isLinkView = (value) =>
-  hasExactKeys(value, LINK_FIELDS) &&
-  isNatural(value.seq) &&
-  value.seq > 0 &&
-  isNatural(value.period) &&
-  isRecordId(value.operation) &&
-  isDigest(value.prev) &&
-  isDigest(value.skip) &&
-  isDigest(value.digest) &&
-  isDigest(value.hash);
-
-const isProofStep = (step) =>
-  hasExactKeys(step, STEP_FIELDS) &&
-  isNatural(step.index) &&
-  Array.isArray(step.path) &&
-  step.path.every(isDigest) &&
-  isRecordValue(step.record);
+const listOf = (entity, scope, node) =>
+  entryList({ name: entity, encrypt: '' }, scope, node);
 
 const isEntryProof = (proof) =>
   hasExactKeys(proof, PROOF_FIELDS) &&
@@ -21622,10 +18812,11 @@ const isEntryProof = (proof) =>
   isJson(proof.scope) &&
   Array.isArray(proof.entries) &&
   proof.entries.length > 0 &&
-  proof.entries.every(isLinkView) &&
-  Array.isArray(proof.steps) &&
-  proof.steps.length > 0 &&
-  proof.steps.every(isProofStep);
+  proof.entries.every(isEntryProofLink) &&
+  isNatural(proof.index) &&
+  Array.isArray(proof.path) &&
+  proof.path.every(isDigest) &&
+  isPeriodRecord(proof.record);
 
 const refusedProof = (reason) => ({
   valid: false,
@@ -21640,18 +18831,27 @@ const refusedProof = (reason) => ({
 const provenPart = async (entry, target) => {
   if (entry === undefined) return { problem: '', proven: 'link' };
   const isSame = entry?.seq === target.seq && entry.hash === target.hash;
-  const hash = isSame ? await entryHash(entry) : '';
-  if (hash !== target.hash) {
+  if (!isSame) {
     return { problem: 'Proof of another entry', proven: null };
   }
-  if (entry.erased !== false) return { problem: '', proven: 'link' };
   const check = await verifyEntries([entry]);
   if (!check.valid) return { problem: check.reason, proven: null };
-  return { problem: '', proven: 'entry' };
+  return { problem: '', proven: entry.erased === false ? 'entry' : 'link' };
 };
 
-// Each entry of the path is linked by the one before it, newest first
+// Each entry of the path is linked by the one before it, newest first. A
+// proof takes the one path `entryPath` gives from its newest entry down to
+// the entry, and both links of its entries agree, so one record proves one
+// entry at a position
 const pathProblem = async (links) => {
+  const from = links[0].seq;
+  const to = links.at(-1).seq;
+  if (from < to) return 'Entry is not linked';
+  const seqs = entryPath(from, to);
+  const isPath =
+    seqs.length === links.length &&
+    seqs.every((seq, i) => links[i].seq === seq);
+  if (!isPath) return 'Not the entry path';
   for (let i = 0; i < links.length; i++) {
     const link = links[i];
     const hash = await entryHash(link);
@@ -21661,28 +18861,493 @@ const pathProblem = async (links) => {
     if (linkTo(newer, link) !== link.hash) return 'Entry is not linked';
     if (link.period > newer.period) return 'Period goes back';
   }
+  return otherRoute(links) > 0 ? 'Links to the entry differ' : '';
+};
+
+// '' when `record`, the newest of a path, is `trusted`, a record the
+// reader keeps, or carries a signature of `publicKey`
+const trustProblem = async (record, options) => {
+  if (options.trusted !== undefined) {
+    const trusted = await periodHash(options.trusted);
+    const hash = await periodHash(record);
+    return trusted === hash ? '' : 'Untrusted period record';
+  }
+  if (options.publicKey === undefined) return 'Untrusted period record';
+  const { publicKey, now = Date.now } = options;
+  return signatureProblem(record, publicKey, now, true);
+};
+
+const comparison = (status, record, reason) => ({
+  status,
+  record,
+  reason,
+  restart: null,
+});
+
+const isSignature = (value) => typeof value === 'string' && value !== '';
+
+const isNodeKey = (value) =>
+  hasExactKeys(value, NODE_KEY_FIELDS) &&
+  isKeyVersion(value.version) &&
+  isSignature(value.publicKey) &&
+  isNatural(value.first) &&
+  value.first > 0 &&
+  (value.endorsement === null || isSignature(value.endorsement)) &&
+  isSignature(value.proof) &&
+  (value.admin === null || isSignature(value.admin));
+
+// Versions in order, each from a later record than the one before
+const isNodeKeys = (value) => {
+  if (!hasExactKeys(value, NODE_KEYS_FIELDS)) return false;
+  const { node, versions } = value;
+  if (typeof node !== 'string' || !Array.isArray(versions)) return false;
+  for (let i = 0; i < versions.length; i++) {
+    const item = versions[i];
+    if (!isNodeKey(item)) return false;
+    const before = versions[i - 1];
+    if (before === undefined) continue;
+    if (item.version <= before.version || item.first <= before.first) {
+      return false;
+    }
+  }
+  return versions.length > 0;
+};
+
+const keySide = (entry) => {
+  const { version, publicKey, first } = entry;
+  return { version, publicKey, first };
+};
+
+// What the version before, the version itself and the administrator sign:
+// the node and both versions, each with the first record it signs
+const keyLink = (node, from, to) => {
+  const source = from === null ? null : keySide(from);
+  return { node, from: source, to: keySide(to) };
+};
+
+// The link of `version` in a node's key history, for the administrator
+const nodeKeyLink = (history, version) => {
+  if (!isNodeKeys(history)) throw new TypeError('Invalid key history');
+  const at = history.versions.findIndex((item) => item.version === version);
+  if (at < 0) throw new RangeError(`No key version ${version}`);
+  const from = at === 0 ? null : history.versions[at - 1];
+  return keyLink(history.node, from, history.versions[at]);
+};
+
+// The administrator's signature of a version of a node's key, made on a
+// device that holds the administrator's private key: ECDSA P-256 or
+// Ed25519, by the kind of that key
+const endorseNodeKey = (history, version, privateKey) =>
+  signAs(privateKey, KEY_ADMIN_DOMAIN, nodeKeyLink(history, version));
+
+const exportedKey = async (key) =>
+  cryptoBase64Url(await exportKey(key, 'spki'));
+
+// The form of a public key in base64url by its purpose: SPKI of a P-256
+// key, the 32 raw bytes of an Ed25519 one
+const importPublic = (text, purpose) => {
+  const bytes = cryptoFromBase64Url(text);
+  const isRaw = purpose !== 'ed25519' || bytes.length === ED25519_BYTES;
+  if (!isRaw) throw new TypeError('Invalid Ed25519 public key');
+  return importKey(bytes, purpose, 'public');
+};
+
+// A failed import gives null for an untrusted key in a node's history.
+const keyImporter = () => {
+  const imported = new Map();
+  return (text, purpose = 'sign') => {
+    const name = `${purpose}:${text}`;
+    let key = imported.get(name);
+    if (key === undefined) {
+      key = Promise.resolve()
+        .then(() => importPublic(text, purpose))
+        .catch(() => null);
+      imported.set(name, key);
+    }
+    return key;
+  };
+};
+
+const never = () => Infinity;
+
+const isSigned = (key, domain, value, signature) => {
+  if (key === null || signature === null) return false;
+  return verify(key, domain, value, signature).catch(() => false);
+};
+
+// A raw Ed25519 key names its kind: a key is never told by its length
+const isRawAdminKey = (value) =>
+  hasExactKeys(value, ['ed25519']) && isSignature(value.ed25519);
+
+const isPublicSigning = (key) => {
+  const { name, namedCurve } = key.algorithm;
+  const isEcdsa = name === 'ECDSA' && namedCurve === 'P-256';
+  return key.type === 'public' && (name === 'Ed25519' || isEcdsa);
+};
+
+// A supplied admin key must import, even when another key signs.
+const adminKeys = async (admin, keyOf = keyImporter()) => {
+  const value = typeof admin === 'function' ? await admin() : admin;
+  if (value === null || value === undefined) return [];
+  const list = Array.isArray(value) ? value : [value];
+  const keys = [];
+  for (const item of list) {
+    let key = item;
+    if (typeof item === 'string') key = await keyOf(item);
+    else if (isRawAdminKey(item)) key = await keyOf(item.ed25519, 'ed25519');
+    if (!(key instanceof globalThis.CryptoKey) || !isPublicSigning(key)) {
+      throw new TypeError('Invalid key in the admin option');
+    }
+    keys.push(key);
+  }
+  return keys;
+};
+
+// A signature counts when one of the present administrators made it
+const isAdminSigned = async (keys, domain, value, signature) => {
+  if (!isSignature(signature)) return false;
+  for (const key of keys) {
+    const isMade = await verifyAs(key, domain, value, signature).catch(
+      () => false,
+    );
+    if (isMade) return true;
+  }
+  return false;
+};
+
+const keysResult = (reason, history, counted, keyOf) => {
+  const { node, versions } = history;
+  const list = versions.map((item, i) => {
+    const { version, publicKey, first } = item;
+    return { version, publicKey, first, endorsed: counted[i] === true };
+  });
+  // A version signs the records of the history's node from its `first`
+  // to the next one's. A history with a problem of its own, as a missing
+  // trusted version, signs nothing; one waiting for an endorsement signs
+  // by the others. A replaced version signs no newest record of a path:
+  // its thief signs in its range too, and only a record of the next
+  // version, linked above, tells the node's records from the thief's
+  const publicKey = async (record, isNewest = false) => {
+    if (reason !== '' || record?.node !== node) return null;
+    const version = record.signerVersion;
+    const at = list.findIndex((item) => item.version === version);
+    if (at < 0 || !list[at].endorsed) return null;
+    const next = list[at + 1];
+    if (isNewest === true && next !== undefined) return false;
+    const isAfter = record.seq >= list[at].first;
+    const isBefore = next === undefined || record.seq < next.first;
+    return isAfter && isBefore ? keyOf(list[at].publicKey) : false;
+  };
+  const broken = list.find((item) => !item.endorsed);
+  const problem = broken ? `Version ${broken.version} is not endorsed` : '';
+  const valid = reason === '' && broken === undefined;
+  return { valid, reason: reason || problem, versions: list, publicKey };
+};
+
+// Link `at` of a history: the version proves its own key over it, and the
+// version before endorsed it, unless nothing did
+const linkCheck = async (history, at, keyOf) => {
+  const { node, versions } = history;
+  const from = at === 0 ? null : versions[at - 1];
+  const to = versions[at];
+  const link = keyLink(node, from, to);
+  const own = await keyOf(to.publicKey);
+  const isProven = await isSigned(own, KEY_LINK_DOMAIN, link, to.proof);
+  const before = from === null ? null : await keyOf(from.publicKey);
+  const signature = to.endorsement;
+  const isEndorsed = await isSigned(before, KEY_LINK_DOMAIN, link, signature);
+  return { link, isProven, isEndorsed };
+};
+
+const isTrustedKey = (value) =>
+  isPlainObject(value) &&
+  isKeyVersion(value.version) &&
+  isSignature(value.publicKey);
+
+// The key history of a node, checked from the administrator's public key
+// `admin` or from a version the reader kept, `trusted`. With `admin` a
+// version counts when the administrator signed its link and it proves its
+// own key, whether the version before endorsed it or, after a lost key
+// store, nothing did; with `trusted` alone, when every link from the
+// trusted version to it is signed by both sides. `publicKey(record)` gives
+// the key of the record's `signerVersion` for the records from its `first`
+// to the next version's
+const verifyNodeKeys = async (history, options = {}) => {
+  const { trusted = null, seen = 0 } = options;
+  if (trusted !== null && !isTrustedKey(trusted)) {
+    throw new TypeError('Invalid trusted key version');
+  }
+  if (!isNatural(seen)) throw new TypeError('Invalid seen key version');
+  const keyOf = keyImporter();
+  const keys = await adminKeys(options.admin, keyOf);
+  const admin = keys.length > 0 ? keys : null;
+  if (admin === null && trusted === null) {
+    throw new TypeError('A key history is checked from admin or trusted');
+  }
+  if (!isNodeKeys(history)) {
+    const none = { node: '', versions: [] };
+    return keysResult('Invalid key history', none, [], keyOf);
+  }
+  const { versions } = history;
+  const counted = versions.map(() => false);
+  let reason = '';
+  // A history cut below a version the reader has seen gives back the
+  // records of a replaced key
+  if (seen > (versions.at(-1)?.version ?? 0)) {
+    reason = `The history ends below version ${seen}`;
+  } else if (trusted !== null) {
+    const at = versions.findIndex((item) => item.version === trusted.version);
+    const isSame = at >= 0 && versions[at].publicKey === trusted.publicKey;
+    if (at < 0) {
+      reason = 'The trusted version is missing';
+    } else if (!isSame) {
+      reason = 'Another key under the trusted version';
+    } else if (admin === null) {
+      counted[at] = true;
+      for (let i = at + 1; i < versions.length && counted[i - 1]; i++) {
+        const check = await linkCheck(history, i, keyOf);
+        counted[i] = check.isProven && check.isEndorsed;
+      }
+      for (let i = at - 1; i >= 0 && counted[i + 1]; i--) {
+        const check = await linkCheck(history, i + 1, keyOf);
+        counted[i] = check.isProven && check.isEndorsed;
+      }
+    }
+  }
+  if (admin !== null) {
+    for (let i = 0; i < versions.length; i++) {
+      const check = await linkCheck(history, i, keyOf);
+      const signature = versions[i].admin;
+      const isAdmitted = await isAdminSigned(
+        admin,
+        KEY_ADMIN_DOMAIN,
+        check.link,
+        signature,
+      );
+      const isFounded = versions[i].endorsement === null || check.isEndorsed;
+      counted[i] = isAdmitted && check.isProven && isFounded;
+    }
+  }
+  return keysResult(reason, history, counted, keyOf);
+};
+
+const isReason = (value) =>
+  typeof value === 'string' && value.length <= MAX_REASON && isJson(value);
+
+const isRestart = (value) =>
+  hasExactKeys(value, RESTART_FIELDS) &&
+  typeof value.node === 'string' &&
+  isNatural(value.seq) &&
+  isDigest(value.hash) &&
+  isReason(value.reason) &&
+  isNatural(value.at) &&
+  value.at > 0 &&
+  isSignature(value.signature);
+
+const restartBody = (restart) => {
+  const { node, seq, hash, reason, at } = restart;
+  return { node, seq, hash, reason, at };
+};
+
+const isSameRestart = (a, b) =>
+  canonical(restartBody(a)) === canonical(restartBody(b));
+
+// The administrator signs where the node resumes after a restore.
+const signRestart = async (body, privateKey) => {
+  const at = body?.at ?? Date.now();
+  const signed = { ...restartBody({ ...body, at }), signature: 'unsigned' };
+  if (!isRestart(signed)) throw new TypeError('Invalid restart');
+  const value = restartBody(signed);
+  const signature = await signAs(privateKey, RESTART_DOMAIN, value);
+  return { ...value, signature };
+};
+
+const isRestartSigned = (restart, keys) =>
+  isAdminSigned(keys, RESTART_DOMAIN, restartBody(restart), restart.signature);
+
+// A hint for the person deciding between histories. It changes no verdict.
+const withHint = async (status, record, reason, keys, options) => {
+  const result = comparison(status, record, reason);
+  const { restarts, now = Date.now } = options;
+  if (!Array.isArray(restarts) || keys.length === 0) return result;
+  const limit = now() + FUTURE_MS;
+  for (const item of restarts) {
+    if (!isRestart(item) || item.node !== record.node) continue;
+    if (item.seq > record.seq || item.at > limit) continue;
+    if (result.restart !== null && result.restart.at >= item.at) continue;
+    if (await isRestartSigned(item, keys)) result.restart = item;
+  }
+  return result;
+};
+
+// Each record of a path is named by a link of the one before it, newer
+// first, of one node, and ends by the start of the newer one; a first
+// record and a skip link below it name the genesis of the node. Key
+// versions only grow, so a newer record never names an older version: a
+// thief with a replaced version cannot sign above the next one
+const chainProblem = async (path, node) => {
+  const genesis = await chainGenesis(node);
+  for (let i = 0; i < path.length; i++) {
+    const record = path[i];
+    if (!isPeriodRecord(record)) return 'Invalid record';
+    if (record.node !== node) return 'Record of another node';
+    const isFirst = record.seq === 1 && record.prev !== genesis;
+    const isLow = skipOf(record.seq) === 0 && record.skip !== genesis;
+    if (isFirst || isLow) return 'Wrong chain start';
+    if (i === 0) continue;
+    const newer = path[i - 1];
+    const hash = await periodHash(record);
+    if (linkTo(newer, record) !== hash) return 'Not linked to the record';
+    if (record.end > newer.start) return 'Period goes back';
+    if (record.signerVersion > newer.signerVersion) {
+      return 'Key version goes back';
+    }
+  }
   return '';
 };
 
-const isTrustedTop = async (top, options) => {
-  if (options.trusted !== undefined) {
-    const trusted = await periodHash(options.trusted);
-    const hash = await periodHash(top);
-    return trusted === hash;
+// The records a node gives from its newest one down to the one a reader
+// kept, each named by a link of the one before it, as `path()` gives them.
+// The newest is `trusted` or signed by `publicKey`, and `now` is the
+// reader's clock. 'same' or 'extends' accept the newest record, which the
+// reader keeps instead; 'rollback' when the node has no record as new as
+// the kept one; 'conflict' when the path reaches the kept seq with another
+// record. Without a kept record only the newest one is checked.
+const comparePeriodRecords = async (kept, path, options = {}) => {
+  if (kept !== null && !isPeriodRecord(kept)) {
+    throw new TypeError('Invalid kept period record');
   }
-  if (options.publicKey === undefined) return false;
-  const { publicKey, levels } = options;
-  return verifyPeriodRecord(top, publicKey, { levels });
+  const keys = await adminKeys(options.admin);
+  if (!Array.isArray(path) || path.length === 0) {
+    return comparison('unverifiable', null, 'No records');
+  }
+  const newest = path[0];
+  const untrusted = await trustProblem(newest, options);
+  if (untrusted !== '') return comparison('unverifiable', newest, untrusted);
+  if (kept === null) return comparison('extends', newest, '');
+  if (newest.node !== kept.node) {
+    return comparison('unverifiable', newest, 'Record of another node');
+  }
+  const problem = await chainProblem(path, kept.node);
+  if (problem !== '') return comparison('unverifiable', newest, problem);
+  const keptHash = await periodHash(kept);
+  const onPath = path.find((record) => record.seq === kept.seq);
+  const onPathHash = onPath ? await periodHash(onPath) : '';
+  if (onPathHash === keptHash) {
+    const status = newest.seq === kept.seq ? 'same' : 'extends';
+    return comparison(status, newest, '');
+  }
+  if (onPath !== undefined) {
+    const reason = 'Another record under the kept seq';
+    return withHint('conflict', onPath, reason, keys, options);
+  }
+  if (newest.seq < kept.seq) {
+    return withHint('rollback', newest, 'The chain went back', keys, options);
+  }
+  const last = path.at(-1);
+  return comparison('unverifiable', last, 'The path misses the kept record');
+};
+
+const isRecordReference = (value) =>
+  hasExactKeys(value, REFERENCE_FIELDS) &&
+  isNatural(value.seq) &&
+  value.seq > 0 &&
+  isDigest(value.hash);
+
+// A record another device checked, as `{ seq, hash }` in an entry it
+// signed, against the record this reader kept. `path` holds both records,
+// newest first and each linked to the one before, as
+// `periods.path(lower, upper)` gives it between the two seqs, or from a
+// newer record when a replaced key version signed the upper one. 'same'
+// for the kept record; 'extends' when the reference is newer, signed and
+// linked down to the kept record, which the reader may keep instead;
+// 'behind' when it is older and linked from the kept record; 'conflict'
+// when a seq holds another record than the reader or the author checked:
+// the node showed two histories. A path that leaves the kept record counts
+// only with its newest record `trusted` or signed by the current key
+// version. 'unverifiable' otherwise.
+const compareRecordReference = async (kept, reference, path, options = {}) => {
+  if (!isPeriodRecord(kept)) throw new TypeError('Invalid kept period record');
+  if (!isRecordReference(reference)) {
+    throw new TypeError('Invalid record reference');
+  }
+  const keys = await adminKeys(options.admin);
+  const keptHash = await periodHash(kept);
+  if (reference.seq === kept.seq) {
+    if (reference.hash === keptHash) return comparison('same', kept, '');
+    const reason = 'Another record under the seq';
+    return withHint('conflict', kept, reason, keys, options);
+  }
+  if (!Array.isArray(path) || path.length === 0) {
+    return comparison('unverifiable', null, 'No records');
+  }
+  const newest = path[0];
+  const problem = await chainProblem(path, kept.node);
+  if (problem !== '') return comparison('unverifiable', newest, problem);
+  const keptOn = path.find((record) => record.seq === kept.seq);
+  const referencedOn = path.find((record) => record.seq === reference.seq);
+  if (keptOn === undefined || referencedOn === undefined) {
+    return comparison('unverifiable', null, 'The path misses the records');
+  }
+  // Only a signed path shows another history: the newest record is the
+  // kept one or carries the node's signature, which covers those below
+  const top = await periodHash(newest);
+  if (top !== keptHash) {
+    const untrusted = await trustProblem(newest, options);
+    if (untrusted !== '') return comparison('unverifiable', newest, untrusted);
+  }
+  const keptAt = await periodHash(keptOn);
+  if (keptAt !== keptHash) {
+    const reason = 'Another record under the kept seq';
+    return withHint('conflict', keptOn, reason, keys, options);
+  }
+  const referenced = await periodHash(referencedOn);
+  if (referenced !== reference.hash) {
+    const reason = 'Another record under the seq';
+    return withHint('conflict', referencedOn, reason, keys, options);
+  }
+  const isNewer = reference.seq > kept.seq;
+  return comparison(isNewer ? 'extends' : 'behind', referencedOn, '');
+};
+
+// The record of a proof stands alone, the newest of its path, or on
+// `path`: records newest first, each linked to the one before, as
+// `periods.path()` gives them, whose newest record is the `kept` one,
+// `trusted` or signed. A replaced key version signs no newest record, so
+// its records need a path up to a record of the next version. With `kept`,
+// the path holds the kept record too
+const anchorProblem = async (record, options) => {
+  const { kept, path = [] } = options;
+  if (kept !== undefined && !isPeriodRecord(kept)) {
+    throw new TypeError('Invalid kept period record');
+  }
+  if (!Array.isArray(path)) throw new TypeError('Invalid period path');
+  const chain = path.length === 0 ? [record] : path;
+  const problem =
+    path.length === 0 ? '' : await chainProblem(path, record.node);
+  if (problem !== '') return problem;
+  const hash = await periodHash(record);
+  const on = chain.find((item) => item.seq === record.seq);
+  const onHash = on === undefined ? '' : await periodHash(on);
+  if (onHash !== hash) return 'The path misses the record';
+  const top = await periodHash(chain[0]);
+  if (kept !== undefined) {
+    const keptHash = await periodHash(kept);
+    const keptOn = chain.find((item) => item.seq === kept.seq);
+    if (keptOn === undefined) return 'The path misses the kept record';
+    const keptAt = await periodHash(keptOn);
+    if (keptAt !== keptHash) return 'Record does not fit the kept one';
+    if (top === keptHash) return '';
+  }
+  return trustProblem(chain[0], options);
 };
 
 // A proof from a node, checked without a storage: the skip-link path from
-// the newest entry of the list in a period down to the entry, the path of
-// that list's leaf to the root of the period's record, then the path of
-// each record in the record that merged it. The last record is trusted as
-// `trusted`, a record the client keeps, or by a signature of `publicKey`
+// the newest entry of the list in a record's period down to the entry,
+// then the path of that list's leaf to the record's root
 const verifyEntryProof = async (proof, options = {}) => {
   if (!isEntryProof(proof)) return refusedProof('Invalid proof');
-  const { entity, scope, entries: links, steps } = proof;
+  const { entity, scope, entries: links, index, path, record } = proof;
   const problem = await pathProblem(links);
   if (problem !== '') return refusedProof(problem);
   const { problem: refused, proven } = await provenPart(
@@ -21691,171 +19356,17 @@ const verifyEntryProof = async (proof, options = {}) => {
   );
   if (refused !== '') return refusedProof(refused);
   const newest = links[0];
-  if (newest.period > steps[0].record.start) {
+  if (newest.period >= record.end) {
     return refusedProof('Entry is newer than its period');
   }
-  const slot = slotOfFolder(listOf(entity, scope).folder);
-  let leaf = await listLeaf(slot, newest.hash);
-  for (let i = 0; i < steps.length; i++) {
-    const { index, path, record } = steps[i];
-    const { root, count: size } = record;
-    const isIncluded = await verifyInclusion({ leaf, index, size, path, root });
-    if (!isIncluded) return refusedProof('Not included in the period');
-    leaf = await recordLeaf(await periodHash(record));
-  }
-  const top = steps.at(-1).record;
-  const isTrusted = await isTrustedTop(top, options);
-  if (!isTrusted) return refusedProof('Untrusted period record');
-  return { valid: true, reason: '', record: top, proven };
-};
-
-const comparison = (status, record, reason) => ({ status, record, reason });
-
-// The bodies a node gives for a merged record: its own records of the
-// level below in the record's period, in order, each naming the one before
-// it as `previous`, that make the record's root
-const isChildrenOf = async (bodies, record, parent, child) => {
-  const isList = Array.isArray(bodies) && bodies.every(isRecordBody);
-  if (!isList || bodies.length !== record.count) return false;
-  const leaves = [];
-  let before = null;
-  for (let i = 0; i < bodies.length; i++) {
-    const body = bodies[i];
-    const isInside =
-      body.node === record.node &&
-      body.level === child.name &&
-      periodStart(parent, body.start) === record.start;
-    if (!isInside) return false;
-    const isNext =
-      before === null ||
-      (body.start > before.start && body.previous === before.hash);
-    if (!isNext) return false;
-    const hash = await periodHash(body);
-    before = { start: body.start, hash };
-    leaves.push(await recordLeaf(hash));
-  }
-  const root = await merkleRoot(leaves);
-  return root === record.root;
-};
-
-const coverOf = (levels, received, record, end) =>
-  received.find(
-    (item) =>
-      item.level !== record.level &&
-      item.start <= record.start &&
-      end <= recordEnd(levels, item),
-  );
-
-// Goes down from `cover` through the bodies the node gives, one level at
-// a time, to the period of the kept record, which must be there unchanged.
-// Null when it is, or when the node keeps no bodies further down
-const followMerge = async (levels, children, cover, record, hash) => {
-  const end = recordEnd(levels, record);
-  const bottom = levels.findIndex((level) => level.name === record.level);
-  let depth = levels.findIndex((level) => level.name === cover.level);
-  let parent = cover;
-  while (depth > bottom) {
-    const bodies = await children(parent);
-    if (bodies === null) return null;
-    const below = levels[depth - 1];
-    const isMerged = await isChildrenOf(bodies, parent, levels[depth], below);
-    if (!isMerged) {
-      return comparison('unverifiable', parent, 'Invalid children');
-    }
-    depth--;
-    const body = bodies.find(
-      (item) => item.start <= record.start && end <= recordEnd(levels, item),
-    );
-    if (body === undefined) {
-      return comparison('conflict', record, 'Merged without the record');
-    }
-    parent = body;
-  }
-  const merged = await periodHash(parent);
-  if (merged === hash) return null;
-  return comparison('conflict', record, 'Merged another record');
-};
-
-// Records of each level in order of their periods
-const recordsByLevel = (records) => {
-  const byLevel = Map.groupBy(records, (record) => record?.level);
-  for (const group of byLevel.values()) {
-    group.sort((a, b) => a.start - b.start);
-  }
-  return byLevel;
-};
-
-// The records a node gives are its own and signed, and a node gives every
-// record of a level from the oldest it keeps on: in order of their periods
-// each names the one before it as `previous`
-const receivedProblem = async (byLevel, node, publicKey, levels) => {
-  for (const group of byLevel.values()) {
-    for (let i = 0; i < group.length; i++) {
-      const record = group[i];
-      const problem = await signatureProblem(record, publicKey, levels);
-      if (problem !== '') return comparison('unverifiable', record, problem);
-      if (record.node !== node) {
-        return comparison('unverifiable', record, 'Record of another node');
-      }
-      const before = i === 0 ? null : await periodHash(group[i - 1]);
-      if (i > 0 && record.previous !== before) {
-        const reason = 'Not linked to the record before';
-        return comparison('unverifiable', record, reason);
-      }
-    }
-  }
-  return null;
-};
-
-// Records a client kept against those a node gives now: each kept record
-// must still be there unchanged, or inside a larger record that merged it.
-// `children(record)` asks the node for the bodies a merged record was made
-// from; a node keeps them beside its retained records, and a kept record
-// whose merge cannot be followed further down is not refused
-const comparePeriodRecords = async (kept, received, options = {}) => {
-  const isLists = Array.isArray(kept) && Array.isArray(received);
-  if (!isLists) throw new TypeError('Invalid period records');
-  const levels = periodLevels(options.levels ?? PERIOD_TABLE);
-  const { publicKey, children = null } = options;
-  const node = kept[0]?.node ?? received[0]?.node;
-  const byLevel = recordsByLevel(received);
-  const refused = await receivedProblem(byLevel, node, publicKey, levels);
-  if (refused !== null) return refused;
-  const byPeriod = new Map();
-  let newest = -1;
-  for (let i = 0; i < received.length; i++) {
-    const record = received[i];
-    byPeriod.set(`${record.level}:${record.start}`, record);
-    newest = Math.max(newest, recordEnd(levels, record));
-  }
-  let isSame = kept.length === received.length;
-  for (let i = 0; i < kept.length; i++) {
-    const record = kept[i];
-    const hash = await periodHash(record);
-    const present = byPeriod.get(`${record.level}:${record.start}`);
-    if (present !== undefined) {
-      const presentHash = await periodHash(present);
-      if (presentHash === hash) continue;
-      return comparison('conflict', record, 'Another record of the period');
-    }
-    isSame = false;
-    // A level that names no record before its oldest one starts again
-    const first = byLevel.get(record.level)?.[0];
-    if (first?.previous === null && first.start > record.start) {
-      return comparison('conflict', record, 'The level starts again');
-    }
-    const end = recordEnd(levels, record);
-    if (end < 0) return comparison('unverifiable', record, 'Unknown level');
-    if (end > newest) return comparison('rollback', record, 'Period is gone');
-    const cover = coverOf(levels, received, record, end);
-    if (cover === undefined) {
-      return comparison('conflict', record, 'No record covers the period');
-    }
-    if (children === null) continue;
-    const merge = await followMerge(levels, children, cover, record, hash);
-    if (merge !== null) return merge;
-  }
-  return comparison(isSame ? 'same' : 'extends', null, '');
+  const slot = slotOfFolder(listOf(entity, scope, record.node).folder);
+  const leaf = await listLeaf(slot, newest.hash);
+  const { root, count: size } = record;
+  const isIncluded = await verifyInclusion({ leaf, index, size, path, root });
+  if (!isIncluded) return refusedProof('Not included in the period');
+  const untrusted = await anchorProblem(record, options);
+  if (untrusted !== '') return refusedProof(untrusted);
+  return { valid: true, reason: '', record, proven };
 };
 
 const markerName = (period, slot) => `${period}-${slot}.json`;
@@ -21881,12 +19392,15 @@ const markedSlots = (names, periods) => {
   return marked;
 };
 
-const markName = (start, slot, seq) => `${start}-${slot}-${seq}.json`;
+// A mark is named by the step it was made in, then by its entry
+const markOf = (list, seq) => `-${slotOfFolder(list.folder)}-${seq}.json`;
 
-const markStart = (name) => {
-  const start = Number(name.slice(0, name.indexOf('-')));
-  if (!isNatural(start)) throw damagedPeriods(`erase mark ${name}`);
-  return start;
+const markName = (step, list, seq) => `${step}${markOf(list, seq)}`;
+
+const markStep = (name) => {
+  const step = Number(name.slice(0, name.indexOf('-')));
+  if (!isNatural(step)) throw damagedPeriods(`erase mark ${name}`);
+  return step;
 };
 
 const isMark = (value) =>
@@ -21894,61 +19408,50 @@ const isMark = (value) =>
   typeof value.entity === 'string' &&
   typeof value.scope === 'string' &&
   isNatural(value.seq) &&
+  isNatural(value.period) &&
   isNatural(value.mark) &&
   value.mark > value.seq;
 
-const isTip = (tip) =>
-  hasExactKeys(tip, ['start', 'hash']) &&
-  isNatural(tip.start) &&
-  isDigest(tip.hash);
-
-const isVersionStep = (step) =>
-  hasExactKeys(step, VERSION_FIELDS) &&
-  isSegment(step.level) &&
-  isNatural(step.start) &&
-  isKeyVersion(step.version);
-
-// Where the key version of a level changed, in the order of starts: one
-// step per level and rotation
-const withVersion = (versions, record) => {
-  const { level, start, signerVersion: version } = record;
-  const last = versions.findLast((step) => step.level === level);
-  if (last?.version === version) return versions;
-  return versions.concat({ level, start, version });
-};
-
-const versionAt = (versions, level, start) => {
-  const at = (step) => step.level === level && step.start <= start;
-  return versions.findLast(at)?.version ?? 0;
-};
+// The newest record: its seq, the start of its period and its hash
+const isChainHead = (head) =>
+  hasExactKeys(head, CHAIN_HEAD_FIELDS) &&
+  isNatural(head.seq) &&
+  head.seq > 0 &&
+  isNatural(head.start) &&
+  isDigest(head.hash);
 
 // `closing`: the period whose close changed the tree and is not saved;
-// `versions`: steps of the key version, which records made again need
+// `opening`: the opening of the root that saved the state
 const isChainState = (state) => {
-  const isClosing = isPlainObject(state) && Object.hasOwn(state, 'closing');
+  if (!isPlainObject(state)) return false;
+  const { opening, ...rest } = state;
+  if (opening !== undefined && !isUuid(opening)) return false;
+  const isClosing = Object.hasOwn(rest, 'closing');
   const fields = isClosing ? CLOSING_FIELDS : CHAIN_FIELDS;
-  if (!hasExactKeys(state, fields)) return false;
-  if (isClosing && !isNatural(state.closing)) return false;
-  const { time, size, tips, versions } = state;
-  if (!isNatural(time) || !isNatural(size) || !isPlainObject(tips)) {
-    return false;
-  }
-  if (!Array.isArray(versions) || !versions.every(isVersionStep)) {
-    return false;
-  }
-  const names = Object.keys(tips);
-  for (let i = 0; i < names.length; i++) {
-    if (!isTip(tips[names[i]])) return false;
-  }
-  return true;
+  if (!hasExactKeys(rest, fields)) return false;
+  if (isClosing && !isNatural(rest.closing)) return false;
+  const { time, size, head } = rest;
+  if (!isNatural(time) || !isNatural(size)) return false;
+  return head === null || isChainHead(head);
 };
 
-const recordStartOf = (name) => {
-  const start = Number(name.slice(0, -5));
-  if (!name.endsWith('.json') || !isNatural(start)) {
-    throw damagedPeriods(`record file ${name}`);
+const isOpening = (value) =>
+  hasExactKeys(value, OPENING_FIELDS) &&
+  isUuid(value.opening) &&
+  isNatural(value.time) &&
+  (value.head === null || isChainHead(value.head));
+
+// Keep both sides of a drop in the head and the latest opening. When
+// they fill the list the oldest goes first.
+const keepOpenings = (list) => {
+  if (list.length <= MAX_OPENINGS) return list;
+  const seq = (i) => list[i]?.head?.seq ?? 0;
+  for (let i = 0; i < list.length - 1; i++) {
+    if (seq(i - 1) <= seq(i) && seq(i) <= seq(i + 1)) {
+      return list.toSpliced(i, 1);
+    }
   }
-  return start;
+  return list.slice(1);
 };
 
 const isLeafItem = (item) =>
@@ -22006,14 +19509,17 @@ const heapPop = (heap) => {
   }
 };
 
-const periodProblem = (level, period, reason, list = null, seq = 0) => ({
-  level,
+const periodProblem = (period, reason, list = null, seq = 0, id = '') => ({
   period,
   entity: list?.entity ?? '',
   scope: list?.scope ?? '',
   seq,
+  id,
   reason,
 });
+
+const recordProblem = (record, reason) =>
+  periodProblem(record.start, reason, null, record.seq);
 
 const replayProblem = async (links, entry, cursor, genesis) => {
   const hash = await entryHash(entry);
@@ -22029,16 +19535,15 @@ const replayProblem = async (links, entry, cursor, genesis) => {
   return isMarked && mark <= links.head.seq ? '' : 'Erased without a mark';
 };
 
-const compareChildren = async (run, bodies, kept) => {
-  for (let i = 0; i < bodies.length; i++) {
-    const body = bodies[i];
-    const stored = kept.find((item) => item.start === body.start);
-    const hash = await periodHash(body);
-    const storedHash = stored ? await periodHash(stored) : '';
-    if (storedHash === hash) continue;
-    const problem = 'Merged record differs from the entries';
-    run.report.add(periodProblem(body.level, body.start, problem));
-  }
+// A node accepts no entry after its open period, and the appends of a
+// list follow its newest entry there
+const futureProblem = async (links, open) => {
+  const { head, list } = links;
+  const newest = await links.at(head.seq);
+  const period = Math.max(head.period, newest.period);
+  if (period <= open) return null;
+  const problem = 'Period from the future';
+  return periodProblem(period, problem, list, head.seq);
 };
 
 // A storage that keeps period hashes never opens without them: its
@@ -22110,12 +19615,14 @@ class ListLinks {
   }
 }
 
-const openLinks = async (files, folder) => {
+const openLinks = async (files, folder, node) => {
   const head = await readJsonState(files, folder, ENTRY_HEAD);
   if (head === undefined || head?.copy === true) return null;
   const isNamed = typeof head?.entity === 'string';
-  const list = isNamed ? listOf(head.entity, head.scope) : null;
-  if (list === null || list.folder !== folder || !isHead(head, list)) {
+  const list = isNamed ? listOf(head.entity, head.scope, node) : null;
+  const isOwn = list !== null && list.folder === folder;
+  if (isOwn && isEmptyHead(head, list)) return null;
+  if (!isOwn || !isHead(head, list)) {
     throw damagedPeriods(`head of ${folder}`);
   }
   return new ListLinks(files, list, head);
@@ -22344,18 +19851,17 @@ class PeriodReport {
 }
 
 // A check in steps: what the node had when it started, the replay of the
-// periods so far, the cursor of each list that joined, and where the scan
-// of list folders stopped
-const blankCheck = (id, levels) => ({
+// periods so far with the seq and hash of the last stored record it
+// passed, the cursor of each list that joined, and where the scans of list
+// folders, of a change list (-1 outside one) and of records stopped
+const blankCheck = (id) => ({
   id,
   phase: 'replay',
   limit: -1,
   size: 0,
-  live: {},
-  retained: new Map(),
-  seen: new Set(),
-  tips: new Map(),
-  groups: levels.map(() => ({ start: -1, bodies: [] })),
+  head: null,
+  seq: 0,
+  tip: '',
   report: new PeriodReport(),
   signal: undefined,
   heap: [],
@@ -22367,6 +19873,8 @@ const blankCheck = (id, levels) => ({
   touched: new Set(),
   prefix: 0,
   after: '',
+  changes: -1,
+  record: '',
   scratch: null,
 });
 
@@ -22377,11 +19885,9 @@ const checkState = (run) => ({
   phase: run.phase === 'rebuild' ? 'replay' : run.phase,
   limit: run.limit,
   size: run.size,
-  live: run.live,
-  retained: [...run.retained],
-  seen: [...run.seen],
-  tips: [...run.tips],
-  groups: run.groups,
+  head: run.head,
+  seq: run.seq,
+  tip: run.tip,
   problems: run.report.problems,
   count: run.report.count,
   joined: run.joined,
@@ -22390,17 +19896,16 @@ const checkState = (run) => ({
   updates: run.updates,
   prefix: run.prefix,
   after: run.after,
+  changes: run.changes,
+  record: run.record,
 });
 
-const CHECK_FIELDS = Object.keys(checkState(blankCheck('', [])));
+const CHECK_FIELDS = Object.keys(checkState(blankCheck('')));
+
+// The periods made again, the scan of list folders, then the records
+const CHECK_PHASES = ['replay', 'stray', 'records'];
 
 const isPeriodStart = (value) => Number.isSafeInteger(value) && value >= -1;
-
-const isHashPair = (pair) =>
-  Array.isArray(pair) &&
-  pair.length === 2 &&
-  typeof pair[0] === 'string' &&
-  isDigest(pair[1]);
 
 const isLeafUpdate = (item) =>
   hasExactKeys(item, ['index', 'slot', 'seq', 'hash']) &&
@@ -22409,15 +19914,10 @@ const isLeafUpdate = (item) =>
   isNatural(item.seq) &&
   isDigest(item.hash);
 
-const isCheckGroup = (group) =>
-  hasExactKeys(group, ['start', 'bodies']) &&
-  isPeriodStart(group.start) &&
-  Array.isArray(group.bodies);
-
 const isCheckState = (state) => {
   if (!hasExactKeys(state, CHECK_FIELDS)) return false;
-  const { live, retained, seen, tips, groups, updates } = state;
-  const isPhase = state.phase === 'replay' || state.phase === 'stray';
+  const { head, seq, tip, updates } = state;
+  const isPhase = CHECK_PHASES.includes(state.phase);
   const isPlace =
     isPeriodStart(state.limit) &&
     isNatural(state.size) &&
@@ -22426,21 +19926,15 @@ const isCheckState = (state) => {
     isPeriodStart(state.period) &&
     isPeriodStart(state.done) &&
     isNatural(state.prefix) &&
-    typeof state.after === 'string';
-  if (!isPhase || !isPlace || !isPlainObject(live)) return false;
-  if (!Object.values(live).every(isTip)) return false;
-  const isLists =
-    Array.isArray(retained) &&
-    retained.every(isHashPair) &&
-    Array.isArray(seen) &&
-    seen.every((key) => typeof key === 'string') &&
-    Array.isArray(tips) &&
-    tips.every(isHashPair) &&
-    Array.isArray(groups) &&
-    groups.every(isCheckGroup) &&
-    Array.isArray(updates) &&
-    updates.every(isLeafUpdate);
-  return isLists && Array.isArray(state.problems) && isNatural(state.count);
+    typeof state.after === 'string' &&
+    isPeriodStart(state.changes) &&
+    typeof state.record === 'string';
+  if (!isPhase || !isPlace) return false;
+  const isHead = head === null || isChainHead(head);
+  const isRecords = isNatural(seq) && (tip === '' || isDigest(tip));
+  if (!isHead || !isRecords || seq > (head?.seq ?? 0)) return false;
+  const isUpdates = Array.isArray(updates) && updates.every(isLeafUpdate);
+  return isUpdates && Array.isArray(state.problems) && isNatural(state.count);
 };
 
 // `valid` holds once the cursor is null
@@ -22452,77 +19946,125 @@ const checkResult = (run) => {
 };
 
 // Period hashes of one node of one tier. An append marks its list as
-// changed in its period. When a base period ends, the tree over the newest
+// changed in its period. When a period ends, the tree over the newest
 // entry of every list is updated along the paths of changed lists, and its
-// root goes into a signed record; a period without changes has no record.
-// A larger period is made from the records of the level below, which then
-// go. Closes, merges and proofs hold the `periods` lock and take the record
-// lock inside it; appends hold the record lock and never take this one
+// root goes into a signed record that names the record before it and one
+// further back; a period without changes has no record. Every record is
+// kept. Closes and proofs hold the `periods` lock and take the record lock
+// inside it; appends hold the record lock and never take this one
 class PeriodChain {
   #files = null;
-  #levels = null;
-  #from = 0;
-  #to = 0;
-  #erase = 0;
   #node = '';
+  #admin = null;
   #signer = null;
   #signing = null;
+  // The public versions of the node's key, each with the first record it
+  // signs; null before the first record
+  #keyList = null;
+  #ownKeys = null;
+  // The disputed record and the number of restarts when closes stopped.
+  #halt = null;
   #hooks = null;
   #tree = null;
   #state = null;
   #trusted = 0;
+  // The elapsed time when the trusted time last moved with the clock
+  #elapsed = 0;
   #clock = 0;
   #isHeld = false;
   #pending = new Set();
   // Marks made, and those a pass found erased: the first pass looks
   #marked = 1;
   #swept = 0;
+  // The steps of the marks of each entry by `markOf`, the oldest first:
+  // the folder is listed once, then each mark written or removed counts
+  #marks = null;
   #timer = null;
   #isStopped = false;
   #check = null;
   #checking = Promise.resolve();
+  // This opening of the root, saved with the state; the error once another
+  // opening saved there
+  #opening = createUuid();
+  #superseded = null;
 
-  // `hooks`: `now()`, the record lock `write(operation)`, an entry log
-  // `erase(list, seq, mark)`, `emit(name, event)` and the key store `keys`
-  // of the storage
+  // `hooks`: the clock `now()` and the monotonic clock `elapsed()` in ms,
+  // the record lock `write(operation)`, an entry log `erase(list, seq,
+  // mark)`, `emit(name, event)` and the key store `keys` of the storage
   constructor(files, options, hooks) {
-    const levels = periodLevels(options.levels ?? PERIOD_TABLE);
-    const from = levelIndex(levels, options.from ?? levels[0].name);
-    const to = levelIndex(levels, options.to ?? levels.at(-1).name);
-    if (to < from) throw new RangeError('Invalid range of period levels');
-    const { node = '' } = options;
+    const { node = '', admin = null } = options;
     if (node !== '' && !isRecordId(node)) {
       throw new TypeError('Invalid period node');
     }
     if (!options.signer) throw new TypeError('Period records need a signer');
-    if (typeof hooks.now !== 'function') throw new TypeError('Invalid clock');
-    const hour = levels.findIndex(({ name }) => name === PERIOD_ERASE_LEVEL);
+    const isClocks =
+      typeof hooks.now === 'function' && typeof hooks.elapsed === 'function';
+    if (!isClocks) throw new TypeError('Invalid clock');
     this.#files = files;
-    this.#levels = levels;
-    this.#from = from;
-    this.#to = to;
-    this.#erase = hour < 0 ? to : Math.min(Math.max(hour, from), to);
     this.#node = node;
+    this.#admin = admin;
     this.#signer = options.signer;
     this.#hooks = hooks;
     this.#tree = new ListTree(files, PERIOD_TREE);
   }
 
-  get #base() {
-    return this.#levels[this.#from];
-  }
-
-  get #eraseLevel() {
-    return this.#levels[this.#erase];
+  // The node that orders the lists, also when it was taken from the replica
+  get node() {
+    return this.#node;
   }
 
   #lock(mode, task) {
     return this.#files.lock('periods', mode, task);
   }
 
+  // Every save reads the state first: another opening of the root that
+  // saved there took the periods over, and this one stops closing them
+  // instead of saving an older state. No lock file: a stale one would
+  // stop a restart, above all in containers
   async #save(state) {
-    await writeJsonState(this.#files, PERIODS_FOLDER, PERIOD_STATE, state);
-    this.#state = state;
+    await this.#owned();
+    const value = { ...state, opening: this.#opening };
+    await writeJsonState(this.#files, PERIODS_FOLDER, PERIOD_STATE, value);
+    this.#state = value;
+  }
+
+  async #owned() {
+    if (this.#superseded !== null) throw this.#superseded;
+    const files = this.#files;
+    const stored = await readJsonState(files, PERIODS_FOLDER, PERIOD_STATE);
+    const opening = stored?.opening;
+    if (stored === undefined || opening === this.#opening) return;
+    const message = 'Another opening of the root closes the periods';
+    this.#superseded = codedError('EBUSY', message);
+    this.#hooks.emit('superseded', { opening });
+    throw this.#superseded;
+  }
+
+  // The head at each of the last openings, the oldest first
+  async #readOpenings() {
+    const files = this.#files;
+    const list = await readJsonState(files, PERIODS_FOLDER, PERIOD_OPENINGS);
+    if (list === undefined) return [];
+    const isList =
+      Array.isArray(list) &&
+      list.length <= MAX_OPENINGS &&
+      list.every(isOpening);
+    if (!isList) throw damagedPeriods('openings');
+    return list;
+  }
+
+  // This opening takes the periods over and is listed with its head
+  async #take(state, time) {
+    const files = this.#files;
+    const opening = this.#opening;
+    const value = { ...state, opening };
+    await writeJsonState(files, PERIODS_FOLDER, PERIOD_STATE, value);
+    this.#state = value;
+    const earlier = await this.#readOpenings();
+    const head = state.head;
+    const openings = [...earlier, { opening, time, head }];
+    const kept = keepOpenings(openings);
+    await writeJsonState(files, PERIODS_FOLDER, PERIOD_OPENINGS, kept);
   }
 
   #readClock() {
@@ -22534,9 +20076,18 @@ class PeriodChain {
     return time;
   }
 
+  #readElapsed() {
+    const elapsed = this.#hooks.elapsed();
+    if (!Number.isFinite(elapsed)) throw new TypeError('Invalid elapsed time');
+    return elapsed;
+  }
+
   // Every period with changes that is not closed yet: the node trusts at
   // least the newest of them and the time it saved last
   async load(replica) {
+    if (typeof this.#admin !== 'function') {
+      this.#admin = await adminKeys(this.#admin);
+    }
     if (this.#node === '') this.#node = replica;
     const files = this.#files;
     const stored = await readJsonState(files, PERIODS_FOLDER, PERIOD_STATE);
@@ -22545,15 +20096,33 @@ class PeriodChain {
       this.#pending.add(markerPeriod(names[i]));
     }
     const time = this.#readClock();
+    this.#elapsed = this.#readElapsed();
     if (stored === undefined) {
+      // Every write of a synchronized record is in a change list
       const lists = await files.measure(ENTRIES_FOLDER);
-      if (lists.length > 0 || names.length > 0) throw periodsLate();
+      const records = await files.measure(RECORDS_FOLDER);
+      const isWritten = lists.length > 0 || records.length > 0;
+      if (isWritten || names.length > 0) throw periodsLate();
       this.#trusted = time;
-      await this.#save({ time, size: 0, tips: {}, versions: [] });
+      await this.#take({ time, size: 0, head: null }, time);
       return;
     }
     if (!isChainState(stored)) throw damagedPeriods('state');
-    this.#state = stored;
+    await this.#take(stored, time);
+    const keys = await readJsonState(files, PERIODS_FOLDER, PERIOD_KEYS);
+    const isOwnKeys = isNodeKeys(keys) && keys.node === this.#node;
+    if (keys !== undefined && !isOwnKeys) throw damagedPeriods('key history');
+    this.#keyList = keys ?? null;
+    const halt = await readJsonState(files, PERIODS_FOLDER, PERIOD_HALT);
+    if (halt !== undefined) {
+      const isHalt =
+        hasExactKeys(halt, HALT_FIELDS) &&
+        isPeriodRecord(halt.record) &&
+        isNatural(halt.restarts);
+      if (!isHalt) throw damagedPeriods('halt');
+      this.#halt = halt;
+      await this.#resume(await this.#readRestarts());
+    }
     const known = Math.max(stored.time, ...this.#pending);
     const isGap = time - known > CLOCK_GAP_MS;
     this.#trusted = isGap ? known : Math.max(known, time);
@@ -22568,41 +20137,38 @@ class PeriodChain {
   }
 
   // The time the node trusts: the clock, unless it moved forward by more
-  // than a day; then new entries stay in the last open period and no
-  // period closes until an administrator confirms the clock
+  // than a minute beyond the time that elapsed since the trusted time last
+  // moved; then new entries stay in the last open period and no period
+  // closes until an administrator confirms the clock. Steps of a minute
+  // add up only as fast as time elapses
   observe() {
     const time = this.#readClock();
+    const elapsed = this.#readElapsed();
     if (this.#isHeld || time <= this.#trusted) return this.#trusted;
-    if (time - this.#trusted <= CLOCK_GAP_MS) {
+    const allowed = elapsed - this.#elapsed + CLOCK_JUMP_MS;
+    if (time - this.#trusted <= allowed) {
       this.#trusted = time;
+      this.#elapsed = elapsed;
       return time;
     }
     this.#hold();
     return this.#trusted;
   }
 
-  // The time a new version of a key is created at: every period the node
-  // has signed ends by it, so no record is signed by a version that the
-  // key history says was replaced before the record's period
-  keyTime() {
-    return this.#state === null ? this.#readClock() : this.observe();
-  }
-
-  // The base period that new entries are accepted in
+  // The period that new entries are accepted in
   period() {
-    return periodStart(this.#base, this.observe());
+    return stepOf(this.observe());
   }
 
   #clockState() {
-    const period = periodStart(this.#base, this.#trusted);
-    const tip = this.#state?.tips[this.#base.name];
+    const head = this.#state?.head ?? null;
     return {
       node: this.#node,
       held: this.#isHeld,
       clock: this.#clock,
       trusted: this.#trusted,
-      period,
-      closed: tip === undefined ? -1 : tip.start,
+      period: stepOf(this.#trusted),
+      closed: head === null ? -1 : head.start,
     };
   }
 
@@ -22611,12 +20177,22 @@ class PeriodChain {
     return this.#clockState();
   }
 
-  // The administrator accepts the clock as it reads now; a clock behind
-  // the trusted time moves nothing back
-  confirm() {
+  // The administrator accepts the clock as it reads now, naming the time
+  // read elsewhere: the node confirms only when its clock is within a
+  // minute of it. A clock behind the trusted time moves nothing back
+  confirm(options = {}) {
+    const { time: named } = options;
+    if (!Number.isFinite(named) || named < 0) {
+      throw new TypeError('Name the time to confirm');
+    }
     return this.#lock('exclusive', async () => {
       const time = this.#readClock();
+      if (Math.abs(time - named) > CLOCK_JUMP_MS) {
+        const message = 'The clock is not within a minute of the named time';
+        throw codedError('ECLOCK', message);
+      }
       this.#trusted = Math.max(this.#trusted, time);
+      this.#elapsed = this.#readElapsed();
       this.#isHeld = false;
       await this.#save({ ...this.#state, time: this.#trusted });
       await this.#advance();
@@ -22625,11 +20201,27 @@ class PeriodChain {
   }
 
   // In the append that first puts a list into `period`, before its head
-  changed(list, period) {
+  async changed(list, period) {
     const slot = slotOfFolder(list.folder);
     this.#pending.add(period);
     const name = markerName(period, slot);
-    return writeJsonState(this.#files, PERIOD_CHANGES, name, {});
+    const files = this.#files;
+    await writeJsonState(files, PERIOD_CHANGES, name, {});
+    if (list.isLedger) await writeJsonState(files, PERIOD_PINNED, name, {});
+  }
+
+  // The record of the open period keeps a proof of the list, so a reader
+  // checks an entry by the record of the period that decides it: a ledger
+  // pins each period it has entries in. The record is made when any list
+  // has an entry in the period
+  async pin(list) {
+    const period = this.period();
+    const slot = slotOfFolder(list.folder);
+    this.#pending.add(period);
+    const name = markerName(period, slot);
+    await writeJsonState(this.#files, PERIOD_CHANGES, name, {});
+    await writeJsonState(this.#files, PERIOD_PINNED, name, {});
+    return period;
   }
 
   // The first pass completes a close that a crash interrupted
@@ -22646,12 +20238,13 @@ class PeriodChain {
       await this.advance();
     } catch (error) {
       const isClosing = this.#isStopped || isFilesGone(error);
-      if (!isClosing && !isLockError(error)) this.#hooks.emit('error', error);
+      const isKnown = isLockError(error) || error === this.#superseded;
+      if (!isClosing && !isKnown) this.#hooks.emit('error', error);
     }
-    if (this.#isStopped) return;
+    // Another opening closes the periods: no pass runs here again
+    if (this.#isStopped || this.#superseded !== null) return;
     const time = this.#hooks.now();
-    const base = this.#base;
-    const end = periodEnd(base, periodStart(base, time));
+    const end = stepOf(time) + PERIOD_MS;
     const wait = end - time + PERIOD_TIMER_SLACK_MS;
     const isWait = Number.isFinite(wait);
     const due = isWait ? Math.max(wait, 0) : PERIOD_TIMER_MAX_MS;
@@ -22677,104 +20270,215 @@ class PeriodChain {
     this.#isStopped = true;
     if (this.#timer !== null) clearTimeout(this.#timer);
     this.#timer = null;
-    if (this.#state === null) return;
+    if (this.#state === null || this.#superseded !== null) return;
     const save = () => this.#save({ ...this.#state, time: this.#trusted });
     try {
       await this.#lock('exclusive', save);
     } catch (error) {
-      if (!isFilesGone(error)) this.#hooks.emit('error', error);
+      const isKnown = isFilesGone(error) || error === this.#superseded;
+      if (!isKnown) this.#hooks.emit('error', error);
     }
   }
 
-  // Closes the base periods that ended and have changes, merges the larger
-  // periods that ended, and erases the entries marked in closed periods.
-  // Returns the records made
+  // Closes the periods that ended and have changes and erases the entries
+  // whose marks are due. Returns the records made
   advance() {
     return this.#lock('exclusive', () => this.#advance());
   }
 
   // The time is saved first: after a crash the node trusts at least it, so
-  // no entry enters a period whose close or merge may have begun
+  // no entry enters a period whose close may have begun
   async #advance() {
     // In the record lock: every append that took an earlier time is done
     const time = await this.#hooks.write(() => this.observe());
     if (time > this.#state.time) await this.#save({ ...this.#state, time });
-    const limit = periodStart(this.#base, time);
+    const limit = stepOf(time);
     const published = [];
-    const due = [...this.#pending].filter((period) => period < limit);
+    const isHalted = this.#halt !== null;
+    const pending = isHalted ? [] : [...this.#pending];
+    const due = pending.filter((period) => period < limit);
     due.sort(byNumber);
     // Markers of these periods are all written: one listing serves them
-    const names = due.length > 0 ? await this.#files.list(PERIOD_CHANGES) : [];
+    const isDue = due.length > 0;
+    const names = isDue ? await this.#files.list(PERIOD_CHANGES) : [];
     const marked = markedSlots(names, due);
+    const pinNames = isDue ? await this.#files.list(PERIOD_PINNED) : [];
+    const pinned = markedSlots(pinNames, due);
     for (let i = 0; i < due.length; i++) {
-      const record = await this.#closeBase(due[i], marked.get(due[i]));
+      const slots = { changed: marked.get(due[i]), pinned: pinned.get(due[i]) };
+      const record = await this.#close(due[i], slots);
       if (record !== null) published.push(record);
       this.#pending.delete(due[i]);
     }
-    await this.#mergeLevels(limit, published);
     if (this.#marked !== this.#swept) await this.#eraseMarked();
     if (published.length > 0) this.#hooks.emit('periods', published);
     return published;
   }
 
-  #body(level, start, root, count) {
-    const tip = this.#state.tips[level.name];
-    const previous = tip === undefined ? null : tip.hash;
+  // The next record names the newest one and the one at its skip position
+  async #body(start, root, count, blocks) {
+    const { head } = this.#state;
+    const seq = head === null ? 1 : head.seq + 1;
+    const genesis = await chainGenesis(this.#node);
+    const prev = head === null ? genesis : head.hash;
+    const position = skipOf(seq);
+    const skip =
+      position === 0
+        ? genesis
+        : await periodHash(await this.#keptRecord(position, blocks));
     const node = this.#node;
-    return { node, level: level.name, start, previous, root, count };
+    const end = start + PERIOD_MS;
+    return { node, seq, start, end, root, count, prev, skip };
   }
 
-  async #readRecord(level, start) {
-    const folder = `${PERIOD_RECORDS}/${level}`;
-    const record = await readJsonState(this.#files, folder, `${start}.json`);
-    if (record === undefined) return null;
-    const isOwn = isPeriodRecord(record) && record.level === level;
-    if (!isOwn || record.start !== start) {
-      throw damagedPeriods(`record ${level} ${start}`);
+  // Check each record where it is used, so damage to one leaves its
+  // neighbours readable. Only the last, incomplete block can grow.
+  async #recordBlock(block, blocks = new Map()) {
+    const known = blocks.get(block);
+    if (known) return known;
+    const folder = periodFolder(block);
+    const stored = await readJsonState(this.#files, folder, blockName(block));
+    const isBlock =
+      Array.isArray(stored) &&
+      stored.length > 0 &&
+      stored.length <= BLOCK_ENTRIES;
+    if (stored !== undefined && !isBlock) {
+      throw damagedPeriods(`record block ${block}`);
     }
+    const records = stored ?? [];
+    blocks.set(block, records);
+    trimOldest(blocks, LINK_BLOCKS);
+    return records;
+  }
+
+  async #readRecord(seq, blocks) {
+    const block = blockOf(seq);
+    const records = await this.#recordBlock(block, blocks);
+    const record = records[seq - block * BLOCK_ENTRIES - 1];
+    if (record === undefined || record === null) return null;
+    const isOwn = isPeriodRecord(record) && record.node === this.#node;
+    if (!isOwn || record.seq !== seq) throw damagedPeriods(`record ${seq}`);
     return record;
-  }
-
-  async #readChildren(level, start) {
-    const folder = `${PERIOD_CHILDREN}/${level}`;
-    const bodies = await readJsonState(this.#files, folder, `${start}.json`);
-    if (bodies === undefined) return null;
-    const isList = Array.isArray(bodies) && bodies.every(isRecordBody);
-    if (!isList) throw damagedPeriods(`children of ${level} ${start}`);
-    return bodies;
-  }
-
-  async #recordStarts(level) {
-    const names = await this.#files.list(`${PERIOD_RECORDS}/${level}`);
-    return names.map(recordStartOf).sort(byNumber);
   }
 
   // Closing a period again makes the same body: a record saved before a
   // crash is kept with its signature and key version
-  async #publish(body) {
-    const stored = await this.#readRecord(body.level, body.start);
-    if (stored !== null) {
+  async #publish(body, blocks) {
+    const block = blockOf(body.seq);
+    const records = await this.#recordBlock(block, blocks);
+    const first = block * BLOCK_ENTRIES + 1;
+    if (records.length > body.seq - first) {
+      const stored = await this.#keptRecord(body.seq, blocks);
       const { signerVersion } = stored;
       const hash = await periodHash({ ...body, signerVersion });
       const storedHash = await periodHash(stored);
-      if (storedHash === hash) return { record: stored, hash };
-      throw damagedPeriods(`record ${body.level} ${body.start}`);
+      const problem = await this.#signedProblem(stored);
+      if (storedHash !== hash || problem !== '') {
+        throw damagedPeriods(`record ${body.seq}`);
+      }
+      return { record: stored, hash };
+    }
+    // Check the prefix back from the head before writing it again.
+    let expected = body.prev;
+    for (let seq = body.seq - 1; seq >= first; seq--) {
+      const record = await this.#keptRecord(seq, blocks);
+      const hash = await periodHash(record);
+      const problem = await this.#signedProblem(record);
+      if (hash !== expected || problem !== '') {
+        throw damagedPeriods(`record ${seq}`);
+      }
+      expected = record.prev;
     }
     const signer = await this.#signerNow();
+    const signerVersion = await this.#keyFor(signer, body.seq);
     const signed = await signer.use(async (keys) => {
-      const value = { ...body, signerVersion: keys.version };
+      const value = { ...body, signerVersion };
       const hash = await periodHash(value);
       const signature = await keys.sign(PERIOD_DOMAIN, hash);
       return { record: { ...value, signature }, hash };
     });
-    const { record } = signed;
-    const folder = `${PERIOD_RECORDS}/${body.level}`;
-    await writeJsonState(this.#files, folder, `${body.start}.json`, record);
+    records.push(signed.record);
+    const folder = periodFolder(block);
+    await writeJsonState(this.#files, folder, blockName(block), records);
     return signed;
   }
 
+  async #saveKeys(list) {
+    await writeJsonState(this.#files, PERIODS_FOLDER, PERIOD_KEYS, list);
+    this.#keyList = list;
+    this.#ownKeys = null;
+  }
+
+  // Every version of the own key history counts for the node itself
+  #keyLookup() {
+    const list = this.#keyList;
+    if (list === null) return null;
+    if (this.#ownKeys === null) {
+      const counted = list.versions.map(() => true);
+      this.#ownKeys = keysResult('', list, counted, keyImporter());
+    }
+    return this.#ownKeys.publicKey;
+  }
+
+  // A stored record is signed by the version of the key history that
+  // signs its seq
+  async #signedProblem(record) {
+    const lookup = this.#keyLookup();
+    if (lookup === null) return 'Key history is missing';
+    return signatureProblem(record, lookup, never);
+  }
+
+  // The version of the node's key history that signs record `seq`: the
+  // signer's key, which joins the history from `seq` when it is new,
+  // proven by itself and endorsed by the version before while the key
+  // store still holds it. A replaced version signs nothing new
+  async #keyFor(signer, seq) {
+    const list = this.#keyList;
+    const last = list?.versions.at(-1) ?? null;
+    const node = this.#node;
+    const found = await signer.use(async (keys) => {
+      if (keys.publicKey === null) {
+        throw codedError('EKEY', 'Period records need a signer public key');
+      }
+      const publicKey = await exportedKey(keys.publicKey);
+      const known = list?.versions.find((item) => item.publicKey === publicKey);
+      if (known !== undefined) return { known, entry: null, link: null };
+      const version = (last?.version ?? 0) + 1;
+      const fields = { endorsement: null, proof: '', admin: null };
+      const entry = { version, publicKey, first: seq, ...fields };
+      const link = keyLink(node, last, entry);
+      entry.proof = await keys.sign(KEY_LINK_DOMAIN, link);
+      return { known: null, entry, link };
+    });
+    if (found.known !== null) {
+      if (found.known === last) return last.version;
+      throw codedError('EKEY', 'A replaced key version signs no new record');
+    }
+    const { entry, link } = found;
+    if (last !== null) entry.endorsement = await this.#endorsed(last, link);
+    const known = list?.versions ?? [];
+    const versions = [...known, entry];
+    await this.#saveKeys({ node, versions });
+    return entry.version;
+  }
+
+  // The version before signs the link while the key store holds it
+  async #endorsed(last, link) {
+    const signer = this.#signer;
+    const store = this.#hooks.keys ?? null;
+    if (!signer.isStored || store === null) return null;
+    const history = await store.publicHistory(signer.keyId);
+    const held = history?.versions.find((v) => v.publicKey === last.publicKey);
+    if (held === undefined) return null;
+    const before = keySigner(
+      { keyId: signer.keyId, version: held.version },
+      store,
+    );
+    return before.use((keys) => keys.sign(KEY_LINK_DOMAIN, link));
+  }
+
   // A key store signer without a fixed version signs each record with the
-  // newest trusted version: the first record after a rotation names it
+  // newest version: the first record after a rotation names it
   async #signerNow() {
     const signer = this.#signer;
     const store = this.#hooks.keys ?? null;
@@ -22792,30 +20496,49 @@ class PeriodChain {
 
   async #removeMarkers(slots, period) {
     const files = this.#files;
-    const remove = (slot) => () => {
+    const remove = (folder) => (slot) => () => {
       const name = markerName(period, slot);
-      return files.remove(PERIOD_CHANGES, name, { durable: false });
+      return files.remove(folder, name, { durable: false });
     };
-    await runAll(slots.map(remove));
+    const changed = slots.changed.map(remove(PERIOD_CHANGES));
+    const pinned = slots.pinned.map(remove(PERIOD_PINNED));
+    await runAll([...changed, ...pinned]);
+  }
+
+  // The path of each pinned list's leaf under the record of the period,
+  // for a proof of its entries by that record
+  async #pin(slots, seq, size) {
+    const tree = this.#tree;
+    const files = this.#files;
+    const write = (slot) => async () => {
+      const index = await tree.index(slot);
+      if (index < 0 || index >= size) return;
+      const leaf = await tree.leaf(index);
+      const path = await tree.path(index, size);
+      const value = { index, seq: leaf.seq, hash: leaf.hash, path };
+      await writeJsonState(files, pinFolder(seq), `${slot}.json`, value);
+    };
+    await runAll(slots.map(write));
   }
 
   // The leaves of the lists changed in `period`, written in batches. A
   // crash anywhere leaves the markers and the state as they were, and the
   // next pass writes the same leaves, nodes and record. Null when no entry
   // is in the period
-  async #closeBase(period, slots) {
+  async #close(period, marked) {
+    const slots = marked.changed;
     const state = this.#state;
-    const base = this.#base;
     const files = this.#files;
-    const tip = state.tips[base.name];
-    if (tip !== undefined && tip.start >= period) {
-      await this.#removeMarkers(slots, period);
+    const { head } = state;
+    if (head !== null && head.start >= period) {
+      await this.#removeMarkers(marked, period);
       return null;
     }
     // A locked key store stops the close before the tree changes, unless
     // the record was saved before a crash. A close that fails later keeps
     // proofs back until it is done
-    const saved = await this.#readRecord(base.name, period);
+    const blocks = new Map();
+    const saved = await this.#readRecord((head?.seq ?? 0) + 1, blocks);
     if (saved === null) {
       const signer = await this.#signerNow();
       await signer.use(() => null);
@@ -22825,7 +20548,7 @@ class PeriodChain {
     const touched = new Set();
     let size = state.size;
     const read = (slot) => async () => {
-      const links = await openLinks(files, listFolder(slot));
+      const links = await openLinks(files, listFolder(slot), this.#node);
       const entry = links === null ? null : await links.newest(period);
       if (entry === null || entry.period !== period) return null;
       const { seq, hash } = entry;
@@ -22852,121 +20575,104 @@ class PeriodChain {
       await runAll(joins.map(join));
       await tree.setLeaves(updates);
     }
+    // Without a record the newest one has the same tree and keeps the pins
     if (touched.size === 0) {
-      const { time, size: same, tips: kept, versions } = state;
-      await this.#save({ time, size: same, tips: kept, versions });
-      await this.#removeMarkers(slots, period);
+      const { time, size: same } = state;
+      if (head !== null) await this.#pin(marked.pinned, head.seq, same);
+      await this.#save({ time, size: same, head });
+      await this.#removeMarkers(marked, period);
       return null;
     }
     await tree.propagate(touched, size);
     const root = await tree.root(size);
-    const body = this.#body(base, period, root, size);
-    const { record, hash } = await this.#publish(body);
-    const tips = { ...state.tips, [base.name]: { start: period, hash } };
-    const versions = withVersion(state.versions, record);
-    await this.#save({ time: this.#trusted, size, tips, versions });
-    await this.#removeMarkers(slots, period);
+    const body = await this.#body(period, root, size, blocks);
+    const { record, hash } = await this.#publish(body, blocks);
+    await this.#pin(marked.pinned, record.seq, size);
+    const next = { seq: record.seq, start: period, hash };
+    await this.#save({ time: this.#trusted, size, head: next });
+    await this.#removeMarkers(marked, period);
     return record;
   }
 
-  // Smallest level first: a larger period is made once every record of
-  // the level below it exists
-  async #mergeLevels(limit, published) {
-    for (let i = this.#from + 1; i <= this.#to; i++) {
-      const level = this.#levels[i];
-      const child = this.#levels[i - 1];
-      const starts = await this.#recordStarts(child.name);
-      const groups = Map.groupBy(starts, (start) => periodStart(level, start));
-      for (const parent of groups.keys()) {
-        if (periodEnd(level, parent) > limit) continue;
-        const group = groups.get(parent);
-        const record = await this.#merge(level, child, parent, group);
-        if (record !== null) published.push(record);
-      }
+  // An erasure is due an hour after the step it was asked in, once a
+  // record covers the period of its entry
+  #isDue(period, step) {
+    const { head } = this.#state;
+    const isCovered = head !== null && head.start >= period;
+    return isCovered && this.#trusted >= step + ERASE_AFTER_MS;
+  }
+
+  async #markIndex() {
+    if (this.#marks !== null) return this.#marks;
+    const names = await this.#files.list(PERIOD_MARKS);
+    const marks = new Map();
+    for (const name of names) {
+      const step = markStep(name);
+      const key = name.slice(name.indexOf('-'));
+      const steps = marks.get(key);
+      if (steps === undefined) marks.set(key, [step]);
+      else steps.push(step);
     }
+    for (const steps of marks.values()) steps.sort(byNumber);
+    this.#marks = marks;
+    return marks;
   }
 
-  // The larger record and the bodies it was made from are saved before the
-  // smaller records go
-  async #merge(level, child, parent, starts) {
+  // The marks of an entry, the oldest first: the oldest decides
+  async #marksOf(list, seq) {
+    const marks = await this.#markIndex();
+    return marks.get(markOf(list, seq)) ?? [];
+  }
+
+  // Writes a mark, `value`, or removes it, null. A write or removal that
+  // fails may have reached the folder, which is listed again then
+  async #changeMark(name, value) {
+    const marks = await this.#markIndex();
+    this.#marks = null;
     const files = this.#files;
-    const tip = this.#state.tips[level.name];
-    let record = null;
-    if (tip === undefined || tip.start < parent) {
-      const bodies = [];
-      for (let i = 0; i < starts.length; i++) {
-        const stored = await this.#readRecord(child.name, starts[i]);
-        bodies.push(recordBody(stored));
-      }
-      const root = await merkleRoot(await recordLeaves(bodies));
-      const body = this.#body(level, parent, root, bodies.length);
-      const folder = `${PERIOD_CHILDREN}/${level.name}`;
-      await writeJsonState(files, folder, `${parent}.json`, bodies);
-      const published = await this.#publish(body);
-      record = published.record;
-      const value = { start: parent, hash: published.hash };
-      const tips = { ...this.#state.tips, [level.name]: value };
-      const versions = withVersion(this.#state.versions, record);
-      await this.#save({ ...this.#state, tips, versions });
-    }
-    const folder = `${PERIOD_RECORDS}/${child.name}`;
-    const remove = (start) => () => files.remove(folder, `${start}.json`);
-    await runAll(starts.map(remove));
-    await this.#pruneChildren(child);
-    return record;
+    if (value === null) await files.remove(PERIOD_MARKS, name);
+    else await writeJsonState(files, PERIOD_MARKS, name, value);
+    const key = name.slice(name.indexOf('-'));
+    const step = markStep(name);
+    const steps = (marks.get(key) ?? []).filter((item) => item !== step);
+    if (value !== null) steps.push(step);
+    if (steps.length > 0) marks.set(key, steps.sort(byNumber));
+    else marks.delete(key);
+    this.#marks = marks;
   }
 
-  // Bodies stay beside every retained record, for clients that compare
-  // the records they kept, and beside the newest record of each level:
-  // the path of a proof from the newest base record passes through those
-  async #pruneChildren(level) {
-    const files = this.#files;
-    const folder = `${PERIOD_CHILDREN}/${level.name}`;
-    const names = await files.list(folder);
-    if (names.length === 0) return;
-    const starts = await this.#recordStarts(level.name);
-    const kept = new Set(starts.map((start) => `${start}.json`));
-    const tip = this.#state.tips[level.name];
-    if (tip !== undefined) kept.add(`${tip.start}.json`);
-    const stale = names.filter((name) => !kept.has(name));
-    const remove = (name) => () =>
-      files.remove(folder, name, { durable: false });
-    await runAll(stale.map(remove));
-  }
-
-  #isClosed(period) {
-    const level = this.#eraseLevel;
-    const tip = this.#state.tips[level.name];
-    return tip !== undefined && tip.start >= periodStart(level, period);
-  }
-
-  #markOf(list, entry) {
-    const start = periodStart(this.#eraseLevel, entry.period);
-    return markName(start, slotOfFolder(list.folder), entry.seq);
-  }
-
-  // In the record lock: an entry of a period that is not closed yet keeps
-  // its content and gets a mark that the close erases; until then the
-  // mark can be taken back. False when it can be erased now
+  // In the record lock: the entry keeps its content under a mark that a
+  // pass erases an hour after this step; until then `release` takes it
+  // back. An erasure asked again keeps the mark it has
   async hold(list, entry, mark) {
-    if (this.#isClosed(entry.period)) return false;
+    const step = stepOf(this.observe());
     const { entity, scope } = list;
-    const value = { entity, scope, seq: entry.seq, mark };
-    const name = this.#markOf(list, entry);
-    await writeJsonState(this.#files, PERIOD_MARKS, name, value);
+    const { seq, period } = entry;
+    const known = await this.#marksOf(list, seq);
+    if (known.length > 0) return;
+    const value = { entity, scope, seq, period, mark };
+    await this.#changeMark(markName(step, list, seq), value);
     this.#marked++;
+  }
+
+  // In the record lock: false when there is no mark or it is due
+  async release(list, entry) {
+    const steps = await this.#marksOf(list, entry.seq);
+    this.observe();
+    if (steps.length === 0 || this.#isDue(entry.period, steps[0])) {
+      return false;
+    }
+    for (const step of steps.slice()) {
+      await this.#changeMark(markName(step, list, entry.seq), null);
+    }
     return true;
   }
 
-  // In the record lock: false when there is no mark or its period closed
-  async release(list, entry) {
-    if (this.#isClosed(entry.period)) return false;
-    const files = this.#files;
-    const name = this.#markOf(list, entry);
-    const text = await files.read(PERIOD_MARKS, name);
-    if (text === undefined) return false;
-    await files.remove(PERIOD_MARKS, name);
-    return true;
+  // The time until which `release` takes the erasure back, null without a
+  // mark. Later when no record covers the entry by then
+  async releaseUntil(list, entry) {
+    const steps = await this.#marksOf(list, entry.seq);
+    return steps.length === 0 ? null : steps[0] + ERASE_AFTER_MS;
   }
 
   // Erase calls that saw the earlier state wrote their marks before the
@@ -22980,18 +20686,13 @@ class PeriodChain {
     let waiting = 0;
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      if (!this.#isClosed(markStart(name))) {
+      if (this.#trusted < markStep(name) + ERASE_AFTER_MS) {
         waiting++;
         continue;
       }
       try {
-        const mark = await readJsonState(files, PERIOD_MARKS, name);
-        if (!isMark(mark)) throw damagedPeriods(`erase mark ${name}`);
-        const list = listOf(mark.entity, mark.scope);
-        const { seq } = mark;
-        const erase = () => this.#hooks.erase(list, seq, mark.mark);
-        await this.#hooks.write(erase);
-        await files.remove(PERIOD_MARKS, name);
+        const isErased = await this.#hooks.write(() => this.#eraseMark(name));
+        if (!isErased) waiting++;
       } catch (error) {
         waiting++;
         this.#hooks.emit('error', error);
@@ -23000,99 +20701,259 @@ class PeriodChain {
     if (waiting === 0) this.#swept = marked;
   }
 
-  // The public versions of the key the records are signed with; null for a
-  // signer with its own private key
-  keyHistory() {
-    const signer = this.#signer;
-    const store = this.#hooks.keys ?? null;
-    if (!signer.isStored || store === null) return Promise.resolve(null);
-    return store.publicHistory(signer.keyId);
+  // In the record lock: false while no record covers the entry. A mark
+  // taken back after the list is gone
+  async #eraseMark(name) {
+    const files = this.#files;
+    const mark = await readJsonState(files, PERIOD_MARKS, name);
+    if (mark === undefined) return true;
+    if (!isMark(mark)) throw damagedPeriods(`erase mark ${name}`);
+    if (!this.#isDue(mark.period, markStep(name))) return false;
+    const list = listOf(mark.entity, mark.scope, this.#node);
+    await this.#hooks.erase(list, mark.seq, mark.mark);
+    await this.#changeMark(name, null);
+    return true;
   }
 
-  // Every retained record, in the order of starts: those of a level from
-  // the oldest one kept on, so each names the one before it, without those
-  // that a merge stopped by a crash left
-  records() {
-    return this.#lock('shared', async () => {
-      const records = [];
-      const { tips } = this.#state;
-      for (let i = this.#to; i >= this.#from; i--) {
-        const { name } = this.#levels[i];
-        const starts = await this.#recordStarts(name);
-        for (let j = 0; j < starts.length; j++) {
-          if (!this.#isRetained(tips, i, starts[j])) continue;
-          records.push(await this.#readRecord(name, starts[j]));
-        }
+  // The public versions of the node's key, each with the first record it
+  // signs, for `verifyNodeKeys`; null before the first record
+  keyHistory() {
+    return this.#lock('shared', async () => structuredClone(this.#keyList));
+  }
+
+  // The keys of the present administrators, read before any lock is taken;
+  // `EINVALID` when there are none
+  async #adminKeys() {
+    const admin = this.#admin;
+    const keys = typeof admin === 'function' ? await adminKeys(admin) : admin;
+    if (keys.length > 0) return keys;
+    throw codedError('EINVALID', 'The periods have no administrator key');
+  }
+
+  // Keeps the signature of a version that a present administrator made
+  // with `endorseNodeKey`, in place of any earlier one
+  async endorse(version, signature) {
+    const keys = await this.#adminKeys();
+    return this.#lock('exclusive', async () => {
+      const list = this.#keyList;
+      const at = list?.versions.findIndex((item) => item.version === version);
+      if (list === null || at < 0) {
+        throw codedError('ENOTFOUND', `No key version ${version}`);
       }
-      return records.sort((a, b) => a.start - b.start);
+      const link = nodeKeyLink(list, version);
+      const isAdmitted = await isAdminSigned(
+        keys,
+        KEY_ADMIN_DOMAIN,
+        link,
+        signature,
+      );
+      if (!isSignature(signature) || !isAdmitted) {
+        throw codedError('EUNTRUSTED', 'Not signed by the administrator');
+      }
+      const versions = list.versions.slice();
+      versions[at] = { ...versions[at], admin: signature };
+      await this.#saveKeys({ node: list.node, versions });
     });
   }
 
-  // The bodies the newest record of a level was made from, null for others
-  children(level, start) {
-    if (!isSegment(level) || !isNatural(start)) {
-      throw new TypeError('Invalid period');
-    }
-    return this.#lock('shared', () => this.#keptChildren(level, start));
-  }
-
-  // A record above the base level that is kept, or the newest of its
-  // level, always has its bodies: a missing file is damage
-  async #keptChildren(level, start) {
-    const bodies = await this.#readChildren(level, start);
-    if (bodies !== null) return bodies;
-    const index = this.#levels.findIndex((item) => item.name === level);
-    if (index <= this.#from || index > this.#to) return null;
-    const isTip = this.#state.tips[level]?.start === start;
-    const record = isTip ? null : await this.#readRecord(level, start);
-    if (isTip || record !== null) {
-      throw damagedPeriods(`children of ${level} ${start}`);
-    }
-    return null;
-  }
-
-  // The record of a base period, or the bodies that lead from it to the
-  // retained record that merged it
-  async #chainOf(start) {
-    const chain = [];
-    let at = start;
-    for (let i = this.#from; ; i++) {
-      const level = this.#levels[i];
-      const child = { level: level.name, start: at };
-      const record = await this.#readRecord(level.name, at);
-      if (record !== null) {
-        chain.push({ record, position: -1, siblings: null });
-        return chain;
+  // A signed record missing from this node stops closes until a restart.
+  notice(record) {
+    return this.#lock('exclusive', async () => {
+      if (record?.node !== this.#node) return false;
+      const problem = await this.#signedProblem(record);
+      if (problem !== '') return false;
+      // No record of the node ends past its clock and the allowance of
+      // readers: one that does would hold closes beyond any restart
+      const clock = Math.max(this.#trusted, this.#readClock());
+      if (record.end > clock + FUTURE_MS) return false;
+      const own = await this.#readRecord(record.seq);
+      if (own !== null) {
+        const hash = await periodHash(record);
+        const stored = await periodHash(own);
+        if (hash === stored) return false;
       }
-      if (i === this.#to) throw damagedPeriods(`record ${level.name} ${at}`);
-      const parent = this.#levels[i + 1];
-      const parentStart = periodStart(parent, at);
-      const siblings = await this.#readChildren(parent.name, parentStart);
-      const position = (siblings ?? []).findIndex(
-        (body) => body.level === child.level && body.start === child.start,
-      );
-      if (position < 0) throw damagedPeriods(`record ${level.name} ${at}`);
-      chain.push({ record: siblings[position], position, siblings });
-      at = parentStart;
+      const restarts = await this.#readRestarts();
+      const isLeft = (item) => item.seq < record.seq && record.end <= item.at;
+      if (restarts.some(isLeft)) return false;
+      if (this.#halt !== null) return true;
+      const halt = { record, restarts: restarts.length };
+      await writeJsonState(this.#files, PERIODS_FOLDER, PERIOD_HALT, halt);
+      this.#halt = halt;
+      this.#hooks.emit('rollback', record);
+      return true;
+    });
+  }
+
+  // Only a restart added after the halt releases it. A new signature on
+  // an earlier restart leaves the count unchanged.
+  async #resume(restarts) {
+    if (this.#halt === null || restarts.length <= this.#halt.restarts) return;
+    await this.#files.remove(PERIODS_FOLDER, PERIOD_HALT);
+    this.#halt = null;
+  }
+
+  async #readRestarts() {
+    const files = this.#files;
+    const list = await readJsonState(files, PERIODS_FOLDER, PERIOD_RESTARTS);
+    if (list === undefined) return [];
+    const isOwn = (item) => isRestart(item) && item.node === this.#node;
+    const isList = Array.isArray(list) && list.every(isOwn);
+    if (!isList) throw damagedPeriods('restarts');
+    return list;
+  }
+
+  // A listed restart signed again takes the new signature.
+  async restart(restart) {
+    const keys = await this.#adminKeys();
+    if (!isRestart(restart) || restart.node !== this.#node) {
+      throw new TypeError('Invalid restart');
     }
+    return this.#lock('exclusive', async () => {
+      const isAdmitted = await isRestartSigned(restart, keys);
+      if (!isAdmitted) {
+        throw codedError('EUNTRUSTED', 'Not signed by the administrator');
+      }
+      const files = this.#files;
+      const restarts = await this.#readRestarts();
+      const at = restarts.findIndex((item) => isSameRestart(item, restart));
+      if (at < 0) {
+        await this.#checkRestart(restart, restarts.at(-1));
+        restarts.push(restart);
+      } else {
+        restarts[at] = restart;
+      }
+      await writeJsonState(files, PERIODS_FOLDER, PERIOD_RESTARTS, restarts);
+      await this.#resume(restarts);
+    });
   }
 
-  prove(list, seq) {
-    return this.#lock('shared', () => this.#prove(list, seq));
+  // `at` follows the last restart, the newest record and the record that
+  // stopped the node, and is at most a minute ahead of the node's clock,
+  // unless what it follows is: the administrator can always restart
+  async #checkRestart(restart, last) {
+    if (last !== undefined && restart.at <= last.at) {
+      throw codedError('ECLOCK', 'A restart is not later than the last one');
+    }
+    const { head } = this.#state;
+    const end = head === null ? 0 : head.start + PERIOD_MS;
+    const follows = Math.max(end, this.#halt?.record.end ?? 0);
+    const earliest = Math.max(follows, (last?.at ?? -1) + 1);
+    const latest = Math.max(this.#readClock() + CLOCK_JUMP_MS, earliest);
+    if (restart.at > latest) {
+      const message = 'A restart is signed ahead of the node clock';
+      throw codedError('ECLOCK', message);
+    }
+    if (restart.at < follows) {
+      const message = 'A restart is signed before a record it follows';
+      throw codedError('ECLOCK', message);
+    }
+    const { seq, hash } = restart;
+    if (seq <= (head?.seq ?? 0)) {
+      const expected =
+        seq === 0
+          ? await chainGenesis(this.#node)
+          : await periodHash(await this.#keptRecord(seq));
+      if (hash === expected) return;
+    }
+    throw codedError('ECONFLICT', 'A restart must name a record of the node');
   }
 
-  // The newest base record covers every entry: the proof starts at the
-  // newest entry of the list in it
+  // Up to 16 openings, oldest first.
+  openings() {
+    return this.#lock('shared', () => this.#readOpenings());
+  }
+
+  // The restarts of this node, oldest first
+  restarts() {
+    return this.#lock('shared', () => this.#readRestarts());
+  }
+
+  // The newest record, null before the first
+  head() {
+    return this.#lock('shared', async () => {
+      const { head } = this.#state;
+      return head === null ? null : this.#keptRecord(head.seq);
+    });
+  }
+
+  // The records from `to` (default: the newest) down to `from`, each named
+  // by a link of the one before it: about 3 log2 of the distance at most
+  path(from, to) {
+    return this.#lock('shared', async () => {
+      const newest = this.#state.head?.seq ?? 0;
+      const top = to ?? newest;
+      if (!isNatural(from) || !isNatural(top) || from < 1 || top < from) {
+        throw new RangeError('Invalid period path');
+      }
+      if (top > newest) {
+        throw codedError('ENOTFOUND', `Period record ${top} is not made yet`);
+      }
+      const positions = entryPath(top, from);
+      const blocks = new Map();
+      const records = [];
+      for (let i = 0; i < positions.length; i++) {
+        records.push(await this.#keptRecord(positions[i], blocks));
+      }
+      return records;
+    });
+  }
+
+  // Every record up to the newest one is kept: a missing file is damage
+  async #keptRecord(seq, blocks) {
+    const record = await this.#readRecord(seq, blocks);
+    if (record === null) throw damagedPeriods(`record ${seq}`);
+    return record;
+  }
+
+  prove(list, seq, record) {
+    const prove = record === undefined ? this.#prove : this.#provePinned;
+    return this.#lock('shared', () => prove.call(this, list, seq, record));
+  }
+
+  // A proof by the record `at`, which kept the list's leaf path: ENOTFOUND
+  // when it did not, or for an entry after the list's head in that record
+  async #provePinned(list, seq, at) {
+    const { head } = this.#state;
+    const slot = slotOfFolder(list.folder);
+    const files = this.#files;
+    const isKnown = head !== null && at <= head.seq;
+    const pin = isKnown
+      ? await readJsonState(files, pinFolder(at), `${slot}.json`)
+      : undefined;
+    if (pin === undefined) {
+      throw codedError('ENOTFOUND', `Record ${at} keeps no proof of the list`);
+    }
+    if (!isPin(pin)) throw damagedPeriods(`pin of ${slot} in record ${at}`);
+    if (seq > pin.seq) {
+      throw codedError('ENOTFOUND', `Entry ${seq} is after record ${at}`);
+    }
+    const links = await openLinks(files, list.folder, this.#node);
+    if (links === null) throw damagedPeriods(`list of pin ${slot}`);
+    const positions = entryPath(pin.seq, seq);
+    const entries = [];
+    for (let i = 0; i < positions.length; i++) {
+      entries.push(entryProofLink(await links.at(positions[i])));
+    }
+    const record = await this.#keptRecord(at);
+    const { entity, scope } = list;
+    const { index, path } = pin;
+    const proof = { entity, scope, entries, index, path, record };
+    const check = await verifyEntryProof(proof, { trusted: record });
+    if (!check.valid) throw damagedPeriods(`proof of ${seq}: ${check.reason}`);
+    return proof;
+  }
+
+  // The newest record covers every entry: the proof starts at the newest
+  // entry of the list in it
   async #prove(list, seq) {
     if (this.#state.closing !== undefined) throw closeUnfinished();
-    const { size, tips } = this.#state;
-    const tip = tips[this.#base.name];
+    const { size, head } = this.#state;
     const slot = slotOfFolder(list.folder);
-    const index = tip === undefined ? -1 : await this.#tree.index(slot);
-    const links = await openLinks(this.#files, list.folder);
+    const index = head === null ? -1 : await this.#tree.index(slot);
+    const links = await openLinks(this.#files, list.folder, this.#node);
     if (index < 0 || index >= size) {
       const first = links === null ? null : await links.at(1);
-      const isClosed = tip !== undefined && first?.period <= tip.start;
+      const isClosed = head !== null && first?.period <= head.start;
       if (isClosed) throw damagedPeriods(`leaf index of ${slot}`);
       throw notCovered(seq);
     }
@@ -23103,41 +20964,36 @@ class PeriodChain {
     if (seq > leaf.seq) {
       if (seq > links.head.seq) throw missingEntry(seq);
       const entry = await links.at(seq);
-      if (entry.period <= tip.start) throw damagedPeriods(`tree leaf ${index}`);
+      if (entry.period <= head.start) {
+        throw damagedPeriods(`tree leaf ${index}`);
+      }
       throw notCovered(seq);
     }
     const positions = entryPath(leaf.seq, seq);
-    const path = [];
+    const entries = [];
     for (let i = 0; i < positions.length; i++) {
-      path.push(linkView(await links.at(positions[i])));
+      entries.push(entryProofLink(await links.at(positions[i])));
     }
-    const chain = await this.#chainOf(tip.start);
-    const treePath = await this.#tree.path(index, size);
-    const steps = [{ index, path: treePath, record: chain[0].record }];
-    for (let i = 1; i < chain.length; i++) {
-      const { position, siblings } = chain[i - 1];
-      const leaves = await recordLeaves(siblings);
-      const record = chain[i].record;
-      const siblingPath = await inclusionProof(leaves, position);
-      steps.push({ index: position, path: siblingPath, record });
-    }
+    const record = await this.#keptRecord(head.seq);
+    const path = await this.#tree.path(index, size);
     const { entity, scope } = list;
-    const proof = { entity, scope, entries: path, steps };
-    const trusted = steps.at(-1).record;
-    const check = await verifyEntryProof(proof, { trusted });
+    const proof = { entity, scope, entries, index, path, record };
+    const check = await verifyEntryProof(proof, { trusted: record });
     if (!check.valid) throw damagedPeriods(`proof of ${seq}: ${check.reason}`);
     return proof;
   }
 
   // The whole storage: every list in the tree is read in order and checked
   // link by link, every period is made again from the entries and compared
-  // with the records kept, the bodies beside them and the newest record of
-  // each level. With `limit` a step reads about that many lists, a list
-  // once for each period with its entries and once in the scan, holds the
-  // lock only meanwhile and returns the `cursor` the next step goes on
-  // with, also after a restart; null once the check is done. The records,
-  // the newest ones and the size are taken when the check starts, so
-  // closes, merges, appends and erasures between steps find nothing
+  // with the record kept for it, which must name the one before it; each
+  // change list is compared with the stored records, and each stored
+  // record with its change list. With `limit` a step reads about that many
+  // lists or records, a list once for each period with its entries and
+  // once in the scan, holds the lock only meanwhile and returns the
+  // `cursor` the next step goes on with, also after a restart; null once
+  // the check is done. The newest record and the size are taken when the
+  // check starts, so closes, appends and erasures between steps find
+  // nothing
   verify(options = {}) {
     const { limit = Infinity, cursor = null, signal } = options;
     const isCount = Number.isSafeInteger(limit) && limit > 0;
@@ -23164,6 +21020,7 @@ class PeriodChain {
       run = await this.#resumeCheck(cursor);
     }
     run.signal = signal;
+    run.blocks = new Map();
     const isStepped = limit !== Infinity;
     run = await this.#checkLists(run, { left: limit });
     if (run.phase === 'done') {
@@ -23189,7 +21046,7 @@ class PeriodChain {
       // Damage that stops the replay leaves only the scan of the lists
       const isRebuilt = await this.#rebuildCheck(run).catch(async (error) => {
         if (error?.code !== 'ECORRUPT') throw error;
-        run.report.add(periodProblem(this.#base.name, -1, error.message));
+        run.report.add(periodProblem(-1, error.message));
         await run.scratch.clear(run.size);
         run.heap = [];
         run.next = null;
@@ -23204,22 +21061,20 @@ class PeriodChain {
     }
     if (run.phase === 'replay') await this.#replaySteps(run, budget);
     if (run.phase === 'stray') await this.#findStray(run, budget);
+    if (run.phase === 'records') await this.#checkRecords(run, budget);
     return run;
   }
 
   async #startCheck(id) {
-    const state = this.#state;
-    const tip = state.tips[this.#base.name];
-    const run = {
-      ...blankCheck(id, this.#levels),
-      limit: tip === undefined ? -1 : tip.start,
-      size: state.size,
-      live: state.tips,
+    const { head, size } = this.#state;
+    return {
+      ...blankCheck(id),
+      limit: head === null ? -1 : head.start,
+      size,
+      head,
       scratch: new ListTree(this.#files, PERIOD_CHECK_TREE),
       next: undefined,
     };
-    run.retained = await this.#retainedHashes(run.report);
-    return run;
   }
 
   // A check that is replaced or ends leaves no scratch tree
@@ -23241,11 +21096,8 @@ class PeriodChain {
     }
     if (!isCheckState(stored)) throw damagedPeriods('check');
     const run = {
-      ...blankCheck(id, this.#levels),
+      ...blankCheck(id),
       ...stored,
-      retained: new Map(stored.retained),
-      seen: new Set(stored.seen),
-      tips: new Map(stored.tips),
       report: new PeriodReport(),
       scratch: new ListTree(files, PERIOD_CHECK_TREE),
     };
@@ -23280,7 +21132,7 @@ class PeriodChain {
 
   async #cursorAfter(index, known) {
     const { slot, seq, hash } = known;
-    const links = await openLinks(this.#files, listFolder(slot));
+    const links = await openLinks(this.#files, listFolder(slot), this.#node);
     if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
     const entry = await links.at(seq);
     const following = seq < links.head.seq ? await links.at(seq + 1) : null;
@@ -23304,14 +21156,10 @@ class PeriodChain {
       }
       const isEnded = await this.#replay(run, budget);
       if (!isEnded) return;
-      const live = run.live;
-      const isMerged = (level, start) =>
-        (live[level.name]?.start ?? -1) >= start;
-      await this.#replayFlush(run, isMerged);
-      this.#compareTips(run);
+      await this.#replayEnd(run);
     } catch (error) {
       if (error?.code !== 'ECORRUPT') throw error;
-      report.add(periodProblem(this.#base.name, -1, error.message));
+      report.add(periodProblem(-1, error.message));
     }
     await run.scratch.clear(run.size);
     run.heap = [];
@@ -23319,53 +21167,128 @@ class PeriodChain {
     run.phase = 'stray';
   }
 
-  // A damaged record is a problem; the replay reports it as missing too
-  async #retainedHashes(report) {
-    const retained = new Map();
-    for (let i = this.#from; i <= this.#to; i++) {
-      const { name } = this.#levels[i];
-      const starts = await this.#recordStarts(name);
-      for (let j = 0; j < starts.length; j++) {
-        const start = starts[j];
-        try {
-          const record = await this.#readRecord(name, start);
-          retained.set(`${name}:${start}`, await periodHash(record));
-        } catch (error) {
-          if (error?.code !== 'ECORRUPT') throw error;
-          report.add(periodProblem(name, start, error.message));
-        }
+  // A stored record, null when it is missing or damaged, which is reported
+  async #checkedRecord(run, seq, period) {
+    try {
+      const record = await this.#readRecord(seq, run.blocks);
+      if (record !== null) {
+        const problem = await this.#signedProblem(record);
+        if (problem !== '') run.report.add(recordProblem(record, problem));
+        return record;
       }
+      run.report.add(periodProblem(period, 'Record is missing', null, seq));
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      run.report.add(periodProblem(period, error.message, null, seq));
     }
-    return retained;
+    return null;
   }
 
-  #compareTips(run) {
-    const { report } = run;
-    for (let i = this.#from; i <= this.#to; i++) {
-      const { name } = this.#levels[i];
-      const live = run.live[name];
-      const made = run.tips.get(name);
-      if (live?.hash === made) continue;
-      const period = live?.start ?? -1;
-      report.add(periodProblem(name, period, 'Newest record differs'));
+  // The links of the next stored record: '' when they name the record
+  // before it and the one at its skip position, or when those are unknown
+  async #linkProblem(run, record) {
+    const genesis = await chainGenesis(this.#node);
+    const prev = record.seq === 1 ? genesis : run.tip;
+    if (prev !== '' && record.prev !== prev) return 'Not linked to the record';
+    const position = skipOf(record.seq);
+    if (position === 0) return record.skip === genesis ? '' : 'Wrong skip link';
+    // A damaged record is reported where the replay passes it
+    const skipped = await this.#readRecord(position, run.blocks).catch(
+      (error) => {
+        if (error?.code === 'ECORRUPT') return null;
+        throw error;
+      },
+    );
+    if (skipped === null) return '';
+    const skip = await periodHash(skipped);
+    return record.skip === skip ? '' : 'Wrong skip link';
+  }
+
+  // A period made again from the entries, against the next stored record
+  // up to the newest one when the check started. Stored records of earlier
+  // periods have no entries and are passed
+  async #replayRecord(run, made) {
+    const { report, head } = run;
+    for (;;) {
+      const seq = run.seq + 1;
+      if (seq > head.seq) {
+        report.add(periodProblem(made.start, 'Record is missing', null, seq));
+        return;
+      }
+      const record = await this.#checkedRecord(run, seq, made.start);
+      if (record !== null && record.start > made.start) {
+        report.add(periodProblem(made.start, 'Record is missing', null, seq));
+        return;
+      }
+      run.seq = seq;
+      if (record === null) {
+        run.tip = '';
+        return;
+      }
+      const problem = await this.#linkProblem(run, record);
+      if (problem !== '') report.add(recordProblem(record, problem));
+      run.tip = await periodHash(record);
+      if (record.start < made.start) {
+        report.add(recordProblem(record, 'Record without entries'));
+        continue;
+      }
+      const isSame =
+        record.end === made.end &&
+        record.root === made.root &&
+        record.count === made.count;
+      if (!isSame) {
+        const reason = 'Record differs from the entries';
+        report.add(recordProblem(record, reason));
+      }
+      return;
     }
-    for (const key of run.retained.keys()) {
-      if (run.seen.has(key)) continue;
-      const separator = key.indexOf(':');
-      const level = key.slice(0, separator);
-      const period = Number(key.slice(separator + 1));
-      report.add(periodProblem(level, period, 'Record without entries'));
+  }
+
+  // Stored records after the last period with entries have none, and the
+  // last record passed is the newest one when the check started
+  async #replayEnd(run) {
+    const { head, report } = run;
+    await this.#aboveHead(run);
+    if (head === null) return;
+    for (let seq = run.seq + 1; seq <= head.seq; seq++) {
+      const record = await this.#checkedRecord(run, seq, -1);
+      if (record === null) continue;
+      report.add(recordProblem(record, 'Record without entries'));
+    }
+    if (run.seq === head.seq && run.tip !== '' && run.tip !== head.hash) {
+      report.add(recordProblem(head, 'Newest record differs'));
+    }
+  }
+
+  // Records above the newest one of the state, up to 16: an older state
+  // was saved over them, as by another opening of the root. A close cut
+  // off by a crash may leave the record of the period it closes
+  async #aboveHead(run) {
+    const state = this.#state;
+    const isClosing = Object.hasOwn(state, 'closing');
+    const first = (state.head?.seq ?? 0) + (isClosing ? 2 : 1);
+    for (let seq = first; seq < first + MAX_OPENINGS; seq++) {
+      const block = blockOf(seq);
+      const records = await this.#recordBlock(block, run.blocks);
+      const record = records[seq - block * BLOCK_ENTRIES - 1];
+      if (record === undefined) return;
+      const period = isPeriodRecord(record) ? record.start : -1;
+      const reason = `Record ${seq} is above the head`;
+      run.report.add(periodProblem(period, reason, null, seq));
     }
   }
 
   // A list joins the replay at its first period, in the order of leaves
   async #enter(index, previous, report) {
     const leaf = await this.#tree.leaf(index);
-    const links = await openLinks(this.#files, listFolder(leaf.slot));
+    const links = await openLinks(
+      this.#files,
+      listFolder(leaf.slot),
+      this.#node,
+    );
     if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
     const first = await links.at(1);
-    const { entity, scope } = links.list;
-    const prev = await entryGenesis(entity, scope);
+    const prev = await entryGenesis(links.list);
     const { slot } = leaf;
     const period = first.period;
     const cursor = { index, slot, seq: 1, period, last: 0, prev };
@@ -23374,8 +21297,7 @@ class PeriodChain {
       previous.period < period ||
       (previous.period === period && previous.slot < slot);
     if (!isOrdered) {
-      const base = this.#base.name;
-      report.add(periodProblem(base, period, 'Leaf order', links.list));
+      report.add(periodProblem(period, 'Leaf order', links.list));
     }
     return cursor;
   }
@@ -23383,13 +21305,16 @@ class PeriodChain {
   // Checks the entries of the list up to the end of `period`; the update
   // of its leaf, or null when it has no entry in the period
   async #advanceList(cursor, period, report) {
-    const links = await openLinks(this.#files, listFolder(cursor.slot));
+    const links = await openLinks(
+      this.#files,
+      listFolder(cursor.slot),
+      this.#node,
+    );
     if (links === null) {
       throw damagedPeriods(`list of tree leaf ${cursor.index}`);
     }
     const { list, head } = links;
-    const genesis = await entryGenesis(list.entity, list.scope);
-    const base = this.#base.name;
+    const genesis = await entryGenesis(list);
     let entry = null;
     cursor.period = Infinity;
     while (cursor.seq <= head.seq) {
@@ -23401,7 +21326,7 @@ class PeriodChain {
       const problem = await replayProblem(links, current, cursor, genesis);
       if (problem !== '') {
         const at = current.period;
-        report.add(periodProblem(base, at, problem, list, current.seq));
+        report.add(periodProblem(at, problem, list, current.seq));
       }
       entry = current;
       cursor.prev = current.hash;
@@ -23413,10 +21338,10 @@ class PeriodChain {
     return { index, slot, seq: entry.seq, hash: entry.hash };
   }
 
-  // Every base period is closed again over a scratch tree, one list at a
-  // time; a heap orders the lists by the period of their next entry. A
-  // period's leaves go into the tree once all its lists are read. False
-  // when the budget ends first
+  // Every period is closed again over a scratch tree, one list at a time;
+  // a heap orders the lists by the period of their next entry. A period's
+  // leaves go into the tree once all its lists are read. False when the
+  // budget ends first
   async #replay(run, budget) {
     const { heap, report } = run;
     for (;;) {
@@ -23426,8 +21351,6 @@ class PeriodChain {
         const period = Math.min(waiting, joining);
         if (period > run.limit) return true;
         if (budget.left <= 0 || run.signal?.aborted) return false;
-        const isEnded = (level, start) => periodEnd(level, start) <= period;
-        await this.#replayFlush(run, isEnded);
         run.period = period;
       }
       const { period } = run;
@@ -23464,119 +21387,35 @@ class PeriodChain {
     await scratch.setLeaves(run.updates);
     await scratch.propagate(run.touched, joined);
     const root = await scratch.root(joined);
-    const base = this.#base;
-    const previous = run.tips.get(base.name) ?? null;
-    const node = this.#node;
-    const level = base.name;
-    const count = joined;
-    const signerVersion = versionAt(this.#state.versions, level, period);
-    const fields = { node, level, start: period, previous, root, count };
-    await this.#replayAdd(run, this.#from, { ...fields, signerVersion });
+    const end = period + PERIOD_MS;
+    await this.#replayRecord(run, { start: period, end, root, count: joined });
     run.done = period;
     run.period = -1;
     run.updates = [];
     run.touched = new Set();
   }
 
-  // A record made again: compared with the record kept for its period, and
-  // added to the open period of the level above
-  async #replayAdd(run, index, body) {
-    const level = this.#levels[index];
-    const hash = await periodHash(body);
-    run.tips.set(level.name, hash);
-    const key = `${level.name}:${body.start}`;
-    const kept = run.retained.get(key);
-    if (kept !== undefined) {
-      run.seen.add(key);
-      if (kept !== hash) {
-        const problem = 'Record differs from the entries';
-        run.report.add(periodProblem(level.name, body.start, problem));
-      }
-    } else if (this.#isRetained(run.live, index, body.start)) {
-      const problem = 'Record is missing';
-      run.report.add(periodProblem(level.name, body.start, problem));
-    }
-    if (index === this.#to) return;
-    const group = run.groups[index + 1];
-    const parent = periodStart(this.#levels[index + 1], body.start);
-    if (group.start !== parent) {
-      group.start = parent;
-      group.bodies = [];
-    }
-    group.bodies.push(body);
-  }
-
-  // A record stays until the level above merges its period
-  #isRetained(tips, index, start) {
-    if (index === this.#to) return true;
-    const parent = this.#levels[index + 1];
-    const merged = tips[parent.name]?.start ?? -1;
-    return merged < periodStart(parent, start);
-  }
-
-  // Makes the larger records that `isDue(level, start)` names, smallest
-  // level first, and compares their bodies with those kept beside them
-  async #replayFlush(run, isDue) {
-    for (let i = this.#from + 1; i <= this.#to; i++) {
-      const level = this.#levels[i];
-      const group = run.groups[i];
-      const { start, bodies } = group;
-      if (bodies.length === 0 || !isDue(level, start)) continue;
-      group.bodies = [];
-      const kept = await this.#readChildren(level.name, start);
-      if (kept !== null) await compareChildren(run, bodies, kept);
-      else await this.#missingChildren(run, level.name, start);
-      const root = await merkleRoot(await recordLeaves(bodies));
-      const previous = run.tips.get(level.name) ?? null;
-      const node = this.#node;
-      const count = bodies.length;
-      const { name } = level;
-      const signerVersion = versionAt(this.#state.versions, name, start);
-      const fields = { node, level: name, start, previous, root, count };
-      await this.#replayAdd(run, i, { ...fields, signerVersion });
-    }
-  }
-
-  // Bodies of a record kept when the check started and still kept now
-  async #missingChildren(run, level, start) {
-    if (!run.retained.has(`${level}:${start}`)) return;
-    const record = await this.#readRecord(level, start);
-    if (record === null) return;
-    const problem = 'Bodies of the record are missing';
-    run.report.add(periodProblem(level, start, problem));
-  }
-
-  // A node accepts no entry after its open period, and the appends of a
-  // list follow its newest entry there
-  async #futureProblem(links, open) {
-    const { head, list } = links;
-    const newest = await links.at(head.seq);
-    const period = Math.max(head.period, newest.period);
-    if (period <= open) return null;
-    const problem = 'Period from the future';
-    return periodProblem(this.#base.name, period, problem, list, head.seq);
-  }
-
   // Lists with entries in a closed period but without a leaf
-  async #missingProblem(slot, links, limit) {
+  async #missingProblem(slot, links, run) {
     const size = this.#state.size;
     const index = await this.#tree.index(slot);
-    if (index >= 0 && index < size) return this.#pathProblem(slot, index);
+    if (index >= 0 && index < size) {
+      if (run.seq === this.#state.head?.seq && run.tip === '') return null;
+      return this.#pathProblem(slot, index, run.blocks);
+    }
     const first = await links.at(1);
-    if (first.period > limit) return null;
+    if (first.period > run.limit) return null;
     const problem = 'List is missing from the periods';
-    return periodProblem(this.#base.name, first.period, problem, links.list);
+    return periodProblem(first.period, problem, links.list);
   }
 
   // The leaf of a list and the stored pages above it lead to the root of
-  // the newest base record, as a proof does; a close stopped halfway has
-  // pages ahead of that record
-  async #pathProblem(slot, index) {
-    const { size, tips, closing } = this.#state;
-    const base = this.#base.name;
-    const tip = tips[base];
-    if (closing !== undefined || tip === undefined) return null;
-    const record = await this.#readRecord(base, tip.start);
+  // the newest record, as a proof does; a close stopped halfway has pages
+  // ahead of that record
+  async #pathProblem(slot, index, blocks) {
+    const { size, head, closing } = this.#state;
+    if (closing !== undefined || head === null) return null;
+    const record = await this.#readRecord(head.seq, blocks);
     if (record === null) return null;
     const leaf = await this.#tree.leaf(index);
     const path = await this.#tree.path(index, size);
@@ -23587,16 +21426,17 @@ class PeriodChain {
       const isIncluded = await verifyInclusion(proof);
       if (isIncluded) return null;
     }
-    return periodProblem(base, tip.start, 'Leaf is not in the newest record');
+    return periodProblem(head.start, 'Leaf is not in the newest record');
   }
 
   // Every list folder in the order of names, from where a step stopped:
   // lists of other storages are copies and skipped
   async #findStray(run, budget) {
     const files = this.#files;
-    const base = this.#base.name;
-    const open = periodStart(this.#base, this.#trusted);
-    const { report } = run;
+    if (run.changes >= 0) {
+      const isDone = await this.#strayList(run, budget, false);
+      if (!isDone) return;
+    }
     for (; run.prefix < HEX.length; run.prefix++) {
       const items = await files.measure(`${ENTRIES_FOLDER}/${HEX[run.prefix]}`);
       const names = items
@@ -23607,23 +21447,74 @@ class PeriodChain {
       for (let j = 0; j < names.length; j++) {
         if (budget.left <= 0 || run.signal?.aborted) return;
         budget.left--;
-        const name = names[j];
-        run.after = name;
-        try {
-          const links = await openLinks(files, listFolder(name));
-          if (links === null) continue;
-          const late = await this.#futureProblem(links, open);
-          if (late !== null) report.add(late);
-          const missing = await this.#missingProblem(name, links, run.limit);
-          if (missing !== null) report.add(missing);
-        } catch (error) {
-          if (error?.code !== 'ECORRUPT') throw error;
-          report.add(periodProblem(base, -1, error.message));
-        }
+        run.after = names[j];
+        const isDone = await this.#strayList(run, budget, true);
+        if (!isDone) return;
       }
       run.after = '';
     }
-    run.phase = 'done';
+    run.phase = 'records';
+  }
+
+  // The list folder `run.after`, then a change list a page at a time from
+  // `run.changes`, each entry one of the budget: false when the budget
+  // ends inside it
+  async #strayList(run, budget, isNew) {
+    const { report } = run;
+    try {
+      const folder = listFolder(run.after);
+      const links = await openLinks(this.#files, folder, this.#node);
+      if (links === null) return true;
+      const { list } = links;
+      if (isNew) {
+        const late = await futureProblem(links, stepOf(this.#trusted));
+        if (late !== null) report.add(late);
+        const missing = await this.#missingProblem(run.after, links, run);
+        if (missing !== null) report.add(missing);
+        if (list.entity !== CHANGE_ENTITY.name) return true;
+        run.changes = 0;
+      }
+      const { changes } = this.#hooks;
+      for (;;) {
+        if (budget.left <= 0 || run.signal?.aborted) return false;
+        const found = await changes.list(list, run.changes, budget.left);
+        budget.left -= found.count;
+        for (const { seq, id, reason } of found.problems) {
+          report.add(periodProblem(-1, reason, list, seq, id));
+        }
+        if (found.after === null) break;
+        run.changes = found.after;
+      }
+    } catch (error) {
+      if (error?.code !== 'ECORRUPT') throw error;
+      report.add(periodProblem(-1, error.message));
+    }
+    run.changes = -1;
+    return true;
+  }
+
+  // Every stored record of a change list has its newest write there, from
+  // the record where a step stopped; damage that stops the scan ends it
+  async #checkRecords(run, budget) {
+    const { report } = run;
+    const { records } = this.#hooks.changes;
+    while (budget.left > 0 && !run.signal?.aborted) {
+      const found = await records(run.record, budget.left).catch((error) => {
+        if (error?.code !== 'ECORRUPT') throw error;
+        report.add(periodProblem(-1, error.message));
+        return { problems: [], after: null, count: 0 };
+      });
+      budget.left -= found.count;
+      for (const { scope, id, reason } of found.problems) {
+        const list = { entity: CHANGE_ENTITY.name, scope };
+        report.add(periodProblem(-1, reason, list, 0, id));
+      }
+      if (found.after === null) {
+        run.phase = 'done';
+        return;
+      }
+      run.record = found.after;
+    }
   }
 }
 
@@ -23638,6 +21529,10 @@ const CONTRACT_INTERNAL = Symbol('verified definition');
 // Storage operations of a remote call: they fail with ELOCKED at once
 // instead of waiting for unlock. Local callers use the storage itself
 const IMMEDIATE = Symbol('immediate storage operations');
+// The storage commits a call's result or failure only for this module,
+// with no method or symbol to find on it: an application cannot add a
+// call that never ran to a contract's list
+const CONTRACT_COMMITS = new WeakMap();
 const CONTRACT_LOCAL = new WeakMap();
 const CONTRACT_REGISTRY = new Map();
 const contractEncoder = new TextEncoder();
@@ -23693,16 +21588,49 @@ const isUndecided = (storage, session, error) => {
   return current !== session || session?.signal.aborted === true;
 };
 
-const auditFailure = async (storage, evidence, error) => {
-  if (!storage.audit) return;
+// A failed call is an entry of the contract's list with its status
+const commitFailure = async (storage, evidence, error) => {
   const status = error?.code === 'ECONFLICT' ? 'conflict' : 'failed';
-  const timestamp = Date.now();
   try {
-    await storage.audit({ type: 'invocation', ...evidence, status, timestamp });
-  } catch (auditError) {
-    const errors = [error, auditError];
-    const message = 'Contract audit write failed';
-    throw new AggregateError(errors, message, { cause: auditError });
+    await CONTRACT_COMMITS.get(storage).failure({ ...evidence, status });
+  } catch (failure) {
+    const errors = [error, failure];
+    const message = 'Contract failure entry failed';
+    throw new AggregateError(errors, message, { cause: failure });
+  }
+};
+
+const REFERENCE_KEYS = ['contract', 'target', 'invocation', 'revision'];
+
+// The call's entry names what the reference names, with its result
+const isInvocationOf = (entry, reference) => {
+  const content = entry?.content;
+  if (content === null || typeof content !== 'object') return false;
+  if (content.status !== 'ok' || !isDigest(content.result)) return false;
+  for (const key of REFERENCE_KEYS) {
+    if (content[key] !== reference[key]) return false;
+  }
+  const named = reference.entry;
+  return entry.seq === named?.seq && entry.hash === named.hash;
+};
+
+// The entry of a call and its proof by the newest closed period; pending
+// until a period covers it
+const invocationEvidence = async (storage, request) => {
+  if (storage.periods === null) return null;
+  const log = storage.invocations(request.contract);
+  const entry = await log.find(request.invocation);
+  const content = entry?.content;
+  const isNamed =
+    content?.status === 'ok' &&
+    content.target === request.target &&
+    content.revision === request.revision;
+  if (!isNamed) return null;
+  try {
+    return { entry, proof: await log.prove(entry.seq) };
+  } catch (error) {
+    if (error?.code === 'ENOTFOUND') return { pending: true };
+    throw error;
   }
 };
 
@@ -23803,62 +21731,20 @@ class SmartContract {
     Object.freeze(this);
   }
 
+  // The call's entry, proven with its content by a record the node signed
+  // or the reader trusts (`issuer` as `verifyEntryProof` takes it), names
+  // the reference and, given `output`, its result
   static async verifyEvidence(packet, reference, issuer, output) {
-    const receipt = packet?.receipt;
-    if (
-      !reference ||
-      !receipt ||
-      !issuer?.publicKey ||
-      receipt.protocol !== 1 ||
-      receipt.status !== 'ok' ||
-      receipt.chain !== issuer.chain ||
-      receipt.signer !== issuer.signer
-    ) {
-      return false;
-    }
-    for (const key of [
-      'contract',
-      'target',
-      'invocation',
-      'revision',
-      'block',
-    ]) {
-      if (reference[key] !== receipt[key]) return false;
-    }
-    if (
-      !isDigest(receipt.result) ||
-      !isDigest(receipt.block) ||
-      !isRecordId(receipt.target) ||
-      !isDigest(receipt.contract) ||
-      !isDigest(receipt.revision) ||
-      !isUuid(receipt.invocation)
-    ) {
-      return false;
-    }
+    const { entry, proof } = packet ?? {};
+    if (!reference || !isInvocationOf(entry, reference)) return false;
+    if (proof?.entity !== 'invocations') return false;
+    if (proof.scope !== reference.contract) return false;
     if (output !== undefined) {
       const actual = await digest('gs:record:1', output);
-      if (actual !== receipt.result) return false;
+      if (actual !== entry.content.result) return false;
     }
-    const signed = await verify(
-      issuer.publicKey,
-      INVOCATION_DOMAIN,
-      receipt,
-      packet.signature,
-    );
-    if (
-      !signed ||
-      packet.proof?.leaf?.kind !== 'block' ||
-      packet.proof.leaf.hash !== receipt.block
-    ) {
-      return false;
-    }
-    if (!Array.isArray(packet.proof.steps)) return false;
-    const top = packet.proof.steps.at(-1)?.checkpoint;
-    if (top?.chain !== issuer.chain || top.signer !== issuer.signer) {
-      return false;
-    }
-    const keyOf = (id) => (id === issuer.signer ? issuer.publicKey : null);
-    return verifyProof(packet.proof, top, keyOf);
+    const check = await verifyEntryProof(proof, { ...issuer, entry });
+    return check.valid && check.proven === 'entry';
   }
 
   static async register(procedure, options) {
@@ -24000,11 +21886,12 @@ class SmartContract {
         access,
       };
       signal?.throwIfAborted();
-      const { revision, block } = await operations.commitResult(commit);
-      return { result, revision, block, evidence };
+      const commits = CONTRACT_COMMITS.get(operations);
+      const { revision, entry } = await commits.result(commit);
+      return { result, revision, entry, evidence };
     } catch (error) {
       if (!isUndecided(storage, session, error)) {
-        await auditFailure(operations, base, error);
+        await commitFailure(operations, base, error);
       }
       throw error;
     } finally {
@@ -24028,7 +21915,7 @@ const remoteContract = async (
   const invoke = method === 'invokeContract';
   const keys = invoke
     ? ['contract', 'target', 'expected', 'input']
-    : ['contract', 'target', 'invocation', 'block', 'revision'];
+    : ['contract', 'target', 'invocation', 'revision'];
   if (
     !request ||
     typeof request !== 'object' ||
@@ -24041,12 +21928,7 @@ const remoteContract = async (
   if (invoke && request.expected !== undefined && !isDigest(request.expected)) {
     throw codedError('EPROTOCOL', 'Invalid expected revision');
   }
-  if (
-    !invoke &&
-    (!isUuid(request.invocation) ||
-      !isDigest(request.block) ||
-      !isDigest(request.revision))
-  ) {
+  if (!invoke && (!isUuid(request.invocation) || !isDigest(request.revision))) {
     throw codedError('EPROTOCOL', 'Invalid invocation identity');
   }
   const { target, contract } = request;
@@ -24117,13 +21999,13 @@ const remoteContract = async (
       contract,
       invocation,
       revision: result.revision,
-      block: result.block,
+      entry: result.entry,
     };
   }
   if (record.revision !== request.revision && !access.allowHistory(record)) {
     throw codedError('EACCESS', 'Historical evidence denied');
   }
-  const receipt = await storage.checkpoints?.invocation(request);
+  const receipt = await invocationEvidence(storage, request);
   if (!receipt) {
     throw codedError('EUNTRUSTED', 'Invocation evidence unavailable');
   }
@@ -25515,6 +23397,8 @@ const CONFLICT_ANNOTATION_KEYS = [
   'since',
 ];
 const REFUSED_FOLDER = 'refused';
+// Entries of a page looked up at once
+const REFUSED_LOOKUPS = 16;
 const REFUSED_KEYS = [
   'id',
   'entity',
@@ -26183,17 +24067,12 @@ class RefusedRecords {
     return this.#files.protect(remove);
   }
 
-  // The ids of `ids` that have an entry: one listing for a whole page
+  // The ids of `ids` that have an entry, each looked up by its name: a
+  // page costs the same however many entries are kept
   async listed(ids, direction) {
-    const found = new Set();
-    if (ids.length === 0) return found;
-    const names = new Set(await this.#files.list(REFUSED_FOLDER));
-    if (names.size === 0) return found;
-    for (const id of ids) {
-      const name = await refusedName(id, direction);
-      if (names.has(name)) found.add(id);
-    }
-    return found;
+    const tasks = ids.map((id) => () => this.has(id, direction));
+    const isKept = await runAll(tasks, REFUSED_LOOKUPS);
+    return new Set(ids.filter((id, i) => isKept[i]));
   }
 
   async removeMany(ids, direction) {
@@ -26206,6 +24085,28 @@ class RefusedRecords {
     const name = await refusedName(id, direction);
     const text = await this.#files.read(REFUSED_FOLDER, name);
     return text !== undefined;
+  }
+
+  // A step of a session's retry, from one listing: up to `count` entries
+  // in name order after the name `after`, the ids of those of `source`
+  // and `direction` among them, and the name the next step goes on from,
+  // null at the end
+  async step({ source, direction, after, count }) {
+    const names = await this.#files.list(REFUSED_FOLDER);
+    const slots = [];
+    for (let i = 0; i < names.length; i++) {
+      const slot = jsonStem(names[i]);
+      if (isDigest(slot) && slot > after) slots.push(slot);
+    }
+    const chosen = slots.sort().slice(0, count);
+    const ids = [];
+    for (let i = 0; i < chosen.length; i++) {
+      const entry = await this.#load(`${chosen[i]}.json`);
+      const isOwn = entry?.source === source && entry.direction === direction;
+      if (isOwn) ids.push(entry.id);
+    }
+    const cursor = slots.length > count ? chosen.at(-1) : null;
+    return { ids, cursor };
   }
 
   // Entries in name order, filtered by `entity`, `scope`, `source` and
@@ -26674,52 +24575,33 @@ const planOf = (command, entity, before, state, isDeleted) => {
   };
 };
 
-const auditOperation = (plan, before) => {
-  if (plan.mode === 'evict') return 'evict';
-  if (plan.deleted) return 'delete';
-  return before ? 'update' : 'insert';
-};
-
-const auditPayload = (envelope, before, plan) => {
-  const { meta } = envelope;
-  const payload = auditData({
-    id: meta.id,
-    entity: meta.entity,
-    operation: auditOperation(plan, before),
-    previous: before?.meta.revision ?? null,
-    revision: meta.revision,
-    checksum: plan.mode === 'evict' ? null : meta.checksum,
-    schema: meta.schema,
-    origin: plan.origin,
-    sequence: meta.seq,
-  });
-  if (plan.evidence) payload.evidence = plan.evidence;
-  return payload;
-};
-
 // Local changes and imports publish under the same records lock. The
 // frontier describes one in-flight write. Only the record file decides
 // whether to finish that write or undo its new revision files on recovery.
 class Publication {
   #files;
   #records;
-  #chain;
-  #verifyAudit;
   #report;
+  #changed;
+  #invoked;
   #clock = 0;
   #lists = new Set();
   replica = '';
-  block = null;
   sequence = 0;
   eviction = 0;
   interrupted = null;
 
-  constructor(files, records, options, { chain, verifyAudit, report }) {
+  // `changed(meta)` puts a committed write into its change list; a repeat
+  // for the same write changes nothing. `invoked(evidence, meta)` writes
+  // the entry of a contract call after its target record; recovery repeats
+  // both for a write that committed
+  constructor(files, records, options, hooks) {
+    const { report, changed, invoked } = hooks;
     this.#files = files;
     this.#records = records;
-    this.#chain = chain;
-    this.#verifyAudit = verifyAudit;
     this.#report = report;
+    this.#changed = changed;
+    this.#invoked = invoked;
     this.journal = new Journal(files, options);
   }
 
@@ -26804,9 +24686,7 @@ class Publication {
     const files = this.#files;
     const frontier = await readJsonState(files, STATE_FOLDER, FRONTIER_FILE);
     if (frontier === undefined) {
-      this.block = null;
-      const audited = await this.#chain(false)?.recordRoot();
-      if (this.sequence || audited) {
+      if (this.sequence) {
         throw codedError('ECORRUPT', 'Missing publication frontier');
       }
       return { record: null, edit: null, kept: null };
@@ -26816,15 +24696,14 @@ class Publication {
       !isRecordId(frontier.id) ||
       !isDigest(frontier.revision) ||
       (frontier.previous !== null && !isDigest(frontier.previous)) ||
-      (frontier.block !== null && !isDigest(frontier.block)) ||
-      (frontier.auditBase !== null && !isDigest(frontier.auditBase)) ||
       !Number.isSafeInteger(frontier.seq) ||
       frontier.seq < 1 ||
       !isNatural(frontier.eviction) ||
       frontier.eviction >= frontier.seq ||
       !Array.isArray(frontier.nodes) ||
       !frontier.nodes.every(isDigest) ||
-      (frontier.staged !== undefined && !isUuid(frontier.staged))
+      (frontier.staged !== undefined && !isUuid(frontier.staged)) ||
+      (frontier.evidence !== undefined && !isPlainObject(frontier.evidence))
     ) {
       throw codedError('ECORRUPT', 'Invalid publication frontier');
     }
@@ -26845,8 +24724,7 @@ class Publication {
     if (
       isCommitted &&
       envelope &&
-      (envelope.meta.revision !== frontier.revision ||
-        envelope.meta.audit !== frontier.block)
+      envelope.meta.revision !== frontier.revision
     ) {
       throw codedError('ECORRUPT', 'Record contradicts publication frontier');
     }
@@ -26864,38 +24742,19 @@ class Publication {
     const isSane =
       isNatural(frontier.clock) && frontier.clock <= now + MAX_AHEAD_MS;
     this.#clock = isSane ? frontier.clock : now;
-    const chain = await this.#chain(Boolean(frontier.block));
-    const repair = () => this.#repair(frontier, envelope, isCommitted, chain);
-    this.block = await this.#files.protect(repair);
+    const repair = () => this.#repair(frontier, isCommitted);
+    await this.#files.protect(repair);
+    // A write committed before its change entry, or a contract call before
+    // its entry, gets it now
+    if (isCommitted && envelope !== null) {
+      await this.#changed(envelope.meta);
+      const { evidence } = frontier;
+      if (evidence !== undefined) await this.#invoked(evidence, envelope.meta);
+    }
     return { record: isCommitted ? envelope : null, edit, kept };
   }
 
-  async #repair(frontier, envelope, isCommitted, chain) {
-    if (frontier.block) {
-      const verify = (data, block) => {
-        if (
-          block.record !== true ||
-          data?.type !== 'record' ||
-          data.id !== frontier.id ||
-          data.sequence !== frontier.seq ||
-          data.revision !== frontier.revision ||
-          data.previous !== frontier.previous ||
-          (data.operation === 'evict') !== (frontier.evicted === true)
-        ) {
-          throw codedError(
-            'ECORRUPT',
-            'Audit block contradicts publication frontier',
-          );
-        }
-      };
-      await chain.recover(frontier.block, isCommitted, { verify });
-    }
-    const expectedRoot = (isCommitted && frontier.block) || frontier.auditBase;
-    const currentRoot = await chain?.recordRoot();
-    if ((currentRoot ?? null) !== expectedRoot) {
-      throw codedError('ECORRUPT', 'Audit root contradicts the frontier');
-    }
-    await this.#verifyAudit(frontier.id, envelope);
+  async #repair(frontier, isCommitted) {
     // A commit cut before its record write leaves only the nodes it added,
     // which nothing reaches; a node stored before it is never listed. Those
     // it moved from an import's staging are named in the staged list
@@ -26912,7 +24771,6 @@ class Publication {
     if (isCommitted && frontier.evicted && frontier.strategy === 'versioned') {
       await this.#records.purgeNodes(frontier.id);
     }
-    return expectedRoot;
   }
 
   // Best effort: a list left behind is swept by the next open
@@ -26952,7 +24810,7 @@ class Publication {
     return { nodes, added, moved };
   }
 
-  async #publish({ plan, envelope, nodes: changes }, block) {
+  async #publish({ plan, envelope, nodes: changes }) {
     const { id, entity, before, staged } = plan;
     const { seq } = envelope.meta;
     const isEvict = plan.mode === 'evict';
@@ -26962,8 +24820,6 @@ class Publication {
       seq,
       previous: before?.meta.revision ?? null,
       revision: envelope.meta.revision,
-      block,
-      auditBase: this.block,
       clock: this.#clock,
       eviction: this.eviction,
       nodes: added,
@@ -26973,7 +24829,10 @@ class Publication {
     }
     if (plan.edit) frontier.edit = plan.edit;
     if (moved.length > 0) frontier.staged = staged.stage;
-    const record = isEvict ? null : prepareRecord(envelope, frontier.block);
+    // A contract call keeps its evidence in the intent: recovery writes the
+    // entry of a call whose write committed, and none of one it undid
+    if (plan.evidence) frontier.evidence = plan.evidence;
+    const record = isEvict ? null : prepareRecord(envelope);
     plan.signal?.throwIfAborted();
     const files = this.#files;
     if (moved.length > 0) {
@@ -26981,7 +24840,6 @@ class Publication {
       await this.#records.writeStagedList(staged.stage, id, moved);
     }
     await writeJsonState(files, STATE_FOLDER, FRONTIER_FILE, frontier);
-    this.block = frontier.block ?? frontier.auditBase;
     // Every chunk settled before the record write, and a durable root
     // flushed the record's node folder
     if (moved.length > 0) {
@@ -26998,7 +24856,6 @@ class Publication {
       await this.#records.saveBoundaries(id, plan.boundaries);
     }
     if (isEvict) {
-      envelope.meta.audit = frontier.block;
       await this.#records.evict(id, plan.signal);
     } else {
       await this.#records.write(record, plan.signal);
@@ -27035,33 +24892,17 @@ class Publication {
   async commit(write, index) {
     const { plan, envelope, entry } = write;
     const { meta } = envelope;
-    let started = false;
-    const publish = (prepared) => {
-      started = true;
-      return this.#publish(write, prepared?.hash ?? null);
-    };
     const interrupt = (cause) => {
-      if (cause?.code !== 'ELOCKED' || started) {
-        const message = 'Commit interrupted, verify the persisted revision';
-        const error = codedError('ERECOVER', message, { cause });
-        this.interrupted = { meta, error };
-      }
+      const message = 'Commit interrupted, verify the persisted revision';
+      const error = codedError('ERECOVER', message, { cause });
+      this.interrupted = { meta, error };
       throw cause;
     };
-    let chain;
-    try {
-      if (meta.audited) chain = await this.#chain(true);
-    } catch (error) {
-      interrupt(error);
-    }
     const step = async () => {
       try {
-        if (chain) {
-          const payload = auditPayload(envelope, plan.before, plan);
-          await chain.publishRecord(payload, publish);
-        } else {
-          await publish(null);
-        }
+        await this.#publish(write);
+        await this.#changed(meta);
+        if (plan.evidence) await this.#invoked(plan.evidence, meta);
         await this.#append(plan, meta, entry);
       } catch (error) {
         interrupt(error);
@@ -27093,7 +24934,6 @@ const REMOTE_STATUS = {
   ENOTFOUND: 404,
   EBUSY: 423,
   ELOCKED: 423,
-  ENOANCHOR: 404,
   EUNTRUSTED: 403,
   EDETACHED: 503,
 };
@@ -27114,8 +24954,6 @@ const REFUSALS = [
 ];
 
 const SYNC_STORAGE = Symbol('storage synchronization');
-
-const anchorResource = () => ({ id: '', entity: 'anchor', scope: 'audit' });
 
 // sync-transfer.js
 
@@ -27284,6 +25122,23 @@ const decodeMessage = async (key, context, payload) => {
   }
   return openText(key, payload, context);
 };
+
+// A sealed reply carries the fresh value of its request in its context,
+// so a relay cannot answer one request with the reply to another
+const requestNonce = (args) => {
+  const { nonce } = args ?? {};
+  const isNonce = typeof nonce === 'string' && nonce.length <= 64;
+  return isNonce ? nonce : null;
+};
+
+// A pull asks in the clear: its reply names all of the request
+const pullRequest = (args) => ({
+  cursor: args.cursor ?? null,
+  selection: args.selection ?? null,
+  limit: args.limit ?? null,
+  snapshots: args.snapshots ?? null,
+  nonce: requestNonce(args),
+});
 
 const stopStream = async (stream) => {
   try {
@@ -29378,7 +27233,6 @@ const REMOTE_MESSAGE = {
   ENOTFOUND: 'Not found',
   EBUSY: 'Resource is busy',
   ELOCKED: 'Storage is locked',
-  ENOANCHOR: 'Anchoring is off',
   EUNTRUSTED: 'Not trusted',
   EDETACHED: 'Storage service is closing',
 };
@@ -29397,7 +27251,6 @@ const RECORD_ROUTES = [
   'exportPage',
   'revisionNodes',
   'importPage',
-  'anchor',
   'editing',
 ];
 const CONTRACT_ROUTES = ['invokeContract', 'contractEvidence'];
@@ -29762,7 +27615,7 @@ const registerStorage = (host, storage, options = {}) => {
     for (const name of CONTRACT_ROUTES) {
       contractRoutes[name] = route(async (args, context, access, signal) => {
         const { envelope } = args;
-        const tag = [unit, name, access.token];
+        const tag = [unit, name, access.token, requestNonce(args)];
         try {
           const request = await decodeMessage(
             access.cipher,
@@ -29901,20 +27754,11 @@ const registerStorage = (host, storage, options = {}) => {
     }),
   };
   const recordRoutes = {
-    boundary: route(async (args, context, access) => {
+    boundary: route(async (_args, context, access) => {
       watch(clientOf(context), access);
       const internals = storage[SYNC_STORAGE];
       const cursor = await internals.journal.cursor();
-      const showAnchor = access.permit('read', anchorResource());
-      const anchor =
-        showAnchor && storage.checkpoints
-          ? await storage.checkpoints.latest()
-          : null;
-      const evidence =
-        anchor && args?.since
-          ? await storage.checkpoints.continuity(args.since, anchor)
-          : [];
-      return { replica: storage.replica, ...cursor, anchor, evidence };
+      return { replica: storage.replica, ...cursor };
     }),
     confirmed: route(({ id, revision }, context, access, signal) =>
       currentRead(storage, id, revision, { ...access, signal }),
@@ -29928,17 +27772,18 @@ const registerStorage = (host, storage, options = {}) => {
         limit,
         snapshots,
       });
-      const tag = [unit, 'pull', access.token];
+      const tag = [unit, 'pull', access.token, pullRequest(args)];
       const reply = await encodeMessage(access.cipher, tag, page);
       checkPage(page);
       return reply;
     }),
-    revisionNodes: route(async ({ envelope }, context, access, signal) => {
+    revisionNodes: route(async (args, context, access, signal) => {
       const { cipher, token } = access;
+      const nonce = requestNonce(args);
       const input = await decodeMessage(
         cipher,
-        [unit, 'revision-request', token],
-        envelope,
+        [unit, 'revision-request', token, nonce],
+        args.envelope,
       );
       const { offer, cursor, known, floor } = input;
       const page = await readRevisionNodes(storage, offer, cursor, {
@@ -29946,16 +27791,17 @@ const registerStorage = (host, storage, options = {}) => {
         known,
         floor,
       });
-      const tag = [unit, 'revision-response', token];
+      const tag = [unit, 'revision-response', token, nonce];
       const reply = await encodeMessage(cipher, tag, page);
       checkPage(page);
       return reply;
     }),
-    importPage: route(async ({ envelope }, context, access, signal) => {
+    importPage: route(async (args, context, access, signal) => {
+      const nonce = requestNonce(args);
       const message = await decodeMessage(
         access.cipher,
-        [unit, 'push', access.token],
-        envelope,
+        [unit, 'push', access.token, nonce],
+        args.envelope,
       );
       const internal = storage[SYNC_STORAGE];
       // The rest of a page is applied, and the pusher lists what is named
@@ -29973,40 +27819,20 @@ const registerStorage = (host, storage, options = {}) => {
         if (code) progress = { ...progress, refused: publicRefusal(code) };
       }
       const ack = await internal.observe(() => internal.journal.cursor());
-      return encodeMessage(access.cipher, [unit, 'ack', access.token], {
+      const tag = [unit, 'ack', access.token, nonce];
+      return encodeMessage(access.cipher, tag, {
         ack,
         progress,
         refused,
       });
     }),
-    anchor: route(async ({ commitment, evidence }, context, access, signal) => {
-      const points = storage.checkpoints;
-      if (!points) throw codedError('ENOANCHOR', 'Anchoring is off');
-      access.assert('write', anchorResource());
-      const issuer = await options.resolveCheckpointKey?.(commitment, context);
-      if (!issuer?.publicKey || !isUuid(issuer.chain) || !issuer.signer) {
-        throw accessDenied();
-      }
-      const accepted = await points.admit(commitment, {
-        ...issuer,
-        evidence,
-        signal: access.signal,
-      });
-      let proof = await points.receipt(accepted.hash);
-      if (!proof && accepted.period.end <= Date.now()) {
-        access.signal.throwIfAborted();
-        await storage.seal(Date.now(), routeEntry(signal));
-        proof = await points.receipt(accepted.hash);
-      }
-      return { ...accepted, proof };
-    }),
     // Advisory registrations (D11.5, D11.6): never a lock on any write
-    editing: route(async ({ envelope }, context, access, signal) => {
-      const tag = [unit, 'editing', access.token];
+    editing: route(async (args, context, access, signal) => {
+      const tag = [unit, 'editing', access.token, requestNonce(args)];
       const request = await decodeMessage(
         access.cipher,
         [...tag, 'request'],
-        envelope,
+        args.envelope,
       );
       signal.throwIfAborted();
       const registry = storage[SYNC_STORAGE].edits();
@@ -30084,11 +27910,12 @@ const RELEASE_TIMEOUT = 2000;
 const DRAIN_FAILURES = 8;
 // Refused records asked for again in one selection
 const RETRY_IDS = 256;
+// Kept refusals a session reads to ask again, from where the last stopped
+const RETRY_STEP = 1024;
 // Remote calls with an effect: a replaced owner dispatches none of them
 const MUTATING_CALLS = new Set([
   'importPage',
   'editing',
-  'anchor',
   'invokeContract',
   'prepare',
   'writeRanges',
@@ -30158,15 +27985,6 @@ class SyncSession {
     this.#selects = selectionMatcher(this.#selection);
     this.#refused = new RefusedRecords(storage[SYNC_STORAGE].files);
     if (!options.access?.assert || !options.access.signal) throw accessDenied();
-    if (
-      options.verifyAnchor &&
-      !options.compareAnchor &&
-      !options.checkpointKey
-    ) {
-      throw new TypeError(
-        'verifyAnchor requires compareAnchor or checkpointKey',
-      );
-    }
     this.#signal = AbortSignal.any([
       this.#controller.signal,
       options.access.signal,
@@ -30226,7 +28044,6 @@ class SyncSession {
       replica: '',
       pull: null,
       push: null,
-      anchor: null,
     };
   }
 
@@ -30313,9 +28130,10 @@ class SyncSession {
   async #editingCall(request, signal) {
     const combined = combinedSignal(this.signal, signal);
     const { key, token } = this.#options;
-    const tag = [this.#unit, 'editing', token];
+    const nonce = createUuid();
+    const tag = [this.#unit, 'editing', token, nonce];
     const envelope = await encodeMessage(key, [...tag, 'request'], request);
-    const call = this.#call('editing', { envelope }, combined);
+    const call = this.#call('editing', { envelope, nonce }, combined);
     const reply = await call.catch((error) => {
       if (error?.code !== REMOTE_STATUS.ENOTFOUND) throw error;
       throw codedError('ENOTFOUND', 'Edit session not found');
@@ -30338,8 +28156,7 @@ class SyncSession {
   }
 
   async #checkBoundary() {
-    const since = this.#state.anchor ?? null;
-    return this.#trust(await this.#call('boundary', { since }));
+    return this.#trust(await this.#call('boundary', {}));
   }
 
   // Reconcile + manual recovery (plan 14.2): reset is not deletion
@@ -30365,34 +28182,6 @@ class SyncSession {
           (remote.epoch !== boundary.epoch || remote.seq > boundary.seq)) ||
         (state.pull?.epoch === boundary.epoch &&
           state.pull.seq > boundary.seq));
-
-    const compare =
-      this.#options.compareAnchor ??
-      (this.#options.checkpointKey
-        ? (a, b, evidence) =>
-            compareAnchor(a, b, {
-              publicKey: this.#options.checkpointKey,
-              evidence,
-            })
-        : null);
-    // An anchor is kept only when later anchors can be compared with it
-    if (boundary.anchor && !compare) return 'unverified';
-    if (boundary.anchor && (!state.anchor || this.#options.verifyAnchor)) {
-      const trusted = await this.#options.verifyAnchor?.(boundary.anchor);
-      if (trusted !== true) return 'unverified';
-    }
-    if (state.anchor && boundary.anchor) {
-      const relation = await compare(
-        state.anchor,
-        boundary.anchor,
-        boundary.evidence ?? [],
-      );
-      if (relation === 'conflict' || relation === 'rollback') {
-        return 'integrity';
-      }
-      if (relation !== 'same' && relation !== 'extends') return 'unverified';
-    }
-    if (state.anchor && !boundary.anchor) return 'unverified';
     this.signal.throwIfAborted();
     if (reset) {
       if (!verify) return 'identity';
@@ -30402,12 +28191,9 @@ class SyncSession {
       await this.#resetProgress();
       this.#internals.emit('reset', { replica: boundary.replica });
     }
-    const changed =
-      state.replica !== boundary.replica ||
-      state.anchor?.signature !== boundary.anchor?.signature;
+    const changed = state.replica !== boundary.replica;
     state.replica = boundary.replica;
     state.remote = { epoch: boundary.epoch, seq: boundary.seq };
-    if (boundary.anchor) state.anchor = boundary.anchor;
     if (changed || reset) await this.#saveState(this.signal);
     return 'ok';
   }
@@ -30579,21 +28365,24 @@ class SyncSession {
   async #revisionNodes(offer, cursor, request) {
     const { key, token } = this.#options;
     const unit = this.#unit;
+    const nonce = createUuid();
     const envelope = await encodeMessage(
       key,
-      [unit, 'revision-request', token],
+      [unit, 'revision-request', token, nonce],
       { offer, cursor, ...request },
     );
-    const result = await this.#call('revisionNodes', { envelope });
-    return decodeMessage(key, [unit, 'revision-response', token], result);
+    const result = await this.#call('revisionNodes', { envelope, nonce });
+    const tag = [unit, 'revision-response', token, nonce];
+    return decodeMessage(key, tag, result);
   }
 
   async #pullPage(cursor, selection) {
     const { key, token, access } = this.#options;
     const snapshots = access.needsData;
-    const params = { cursor, selection, snapshots };
+    const params = { cursor, selection, snapshots, nonce: createUuid() };
     const encoded = await this.#call('exportPage', params);
-    return decodeMessage(key, [this.#unit, 'pull', token], encoded);
+    const tag = [this.#unit, 'pull', token, pullRequest(params)];
+    return decodeMessage(key, tag, encoded);
   }
 
   async #refuse(record, error, direction) {
@@ -30660,16 +28449,22 @@ class SyncSession {
   }
 
   // The records this session refused in one direction, by id. An entry
-  // leaves the list when its record passes now or is no longer offered
+  // leaves the list when its record passes now or is no longer offered.
+  // A session reads RETRY_STEP kept refusals from one listing and saves
+  // where it stopped: the next session goes on there and starts again at
+  // the end, so each refusal is asked for again in turn
   async #retry(direction, again) {
     const { source } = this.#origin;
-    const query = { source, direction, limit: RETRY_IDS };
-    do {
-      const page = await this.#refused.list(query);
-      const ids = page.items.map((entry) => entry.id);
-      if (ids.length > 0) await again(ids);
-      query.cursor = page.cursor;
-    } while (query.cursor !== null);
+    const cursors = this.#state.retry ?? {};
+    const after = cursors[direction] ?? '';
+    const count = RETRY_STEP;
+    const step = await this.#refused.step({ source, direction, after, count });
+    const { ids, cursor } = step;
+    for (let i = 0; i < ids.length; i += RETRY_IDS) {
+      await again(ids.slice(i, i + RETRY_IDS));
+    }
+    this.#state.retry = { ...cursors, [direction]: cursor };
+    await this.#saveState(this.signal);
     this.#retries.delete(direction);
   }
 
@@ -30721,12 +28516,14 @@ class SyncSession {
   async #sendPage(message, check = () => {}) {
     const { key, token } = this.#options;
     const unit = this.#unit;
-    const envelope = await encodeMessage(key, [unit, 'push', token], message);
+    const nonce = createUuid();
+    const tag = [unit, 'push', token, nonce];
+    const envelope = await encodeMessage(key, tag, message);
     check();
-    const response = await this.#call('importPage', { envelope });
+    const response = await this.#call('importPage', { envelope, nonce });
     const { ack, progress, refused } = await decodeMessage(
       key,
-      [unit, 'ack', token],
+      [unit, 'ack', token, nonce],
       response,
     );
     const { remote } = this.#state;
@@ -30879,110 +28676,12 @@ class SyncSession {
     const { token, key, access } = this.#options;
     const unit = this.#unit;
     access.signal.throwIfAborted();
-    const tag = [unit, method, token];
+    const nonce = createUuid();
+    const tag = [unit, method, token, nonce];
     const envelope = await encodeMessage(key, [...tag, 'request'], request);
-    const result = await this.#call(method, { envelope });
+    const result = await this.#call(method, { envelope, nonce });
     access.signal.throwIfAborted();
     return decodeMessage(key, [...tag, 'reply'], result);
-  }
-
-  anchor() {
-    const issuer = this.#options.anchorIssuer;
-    if (!issuer?.publicKey || !isUuid(issuer.chain) || !issuer.signer) {
-      return Promise.reject(accessDenied());
-    }
-    this.#options.access.assert('read', anchorResource());
-    return this.#track(this.#submitAnchor(issuer));
-  }
-
-  async #submitAnchor(issuer) {
-    const storage = this.#storage;
-    const points = storage.checkpoints;
-    if (!points) throw codedError('ENOANCHOR', 'Anchoring is off');
-    await storage.seal(Date.now(), { signal: this.signal });
-    const peer = this.#options.peer ?? this.#connection.url;
-    const publicBytes = await crypto.subtle.exportKey('spki', issuer.publicKey);
-    const identity = [
-      String(peer),
-      issuer.chain,
-      issuer.signer,
-      cryptoBase64Url(publicBytes),
-    ];
-    const key = await digest('gs:anchor-delivery:1', identity);
-    const folder = `${SYNC_FOLDER}/anchors/${key}`;
-    const files = storage[SYNC_STORAGE].files;
-    const { signal } = this;
-    // Only this peer's delivery queue is locked while the RPC is in flight.
-    // The pending commitment is written before the call, so a new owner's
-    // retry sends the same one; its results are written in one boundary
-    return files.lock(`anchor:${key}`, 'exclusive', async () => {
-      signal.throwIfAborted();
-      const text = await files.read(folder, 'delivery.json');
-      const prior = text ? JSON.parse(text) : {};
-      const commitment = await (prior.pending ?? points.next(prior.after));
-      if (!commitment) return null;
-      if (!prior.pending) {
-        const pending = { ...prior, pending: commitment };
-        await files.write(folder, 'delivery.json', canonical(pending), {
-          signal,
-        });
-      }
-      const evidence = prior.latest
-        ? await points.continuity(prior.latest, commitment)
-        : [];
-      const result = await this.#call('anchor', { commitment, evidence });
-      const hash = await hashCheckpoint(commitment);
-      if (result?.accepted !== true || result.hash !== hash) {
-        throw codedError('EPROTOCOL', 'Unexpected checkpoint acceptance');
-      }
-      if (result.proof === null) return result;
-      const proof = result.proof;
-      const top = proof?.steps?.at(-1)?.checkpoint;
-      const resolve = (signer) =>
-        signer === issuer.signer ? issuer.publicKey : null;
-      const matches =
-        top?.chain === issuer.chain && top.signer === issuer.signer;
-      const included = matches
-        ? await verifyReceipt(commitment, proof, top, resolve)
-        : false;
-      if (!included) {
-        throw codedError('EPROTOCOL', 'Invalid checkpoint inclusion receipt');
-      }
-      const first = proof.steps[0].checkpoint;
-      if (
-        first.start !== result.period?.start ||
-        first.end !== result.period?.end ||
-        first.level !== result.period?.level
-      ) {
-        throw codedError('EPROTOCOL', 'Checkpoint receipt period mismatch');
-      }
-      const slot = `${first.level}-${first.start}.json`;
-      const anchored = await hashCheckpoint(first);
-      const deliver = async () => {
-        const known = await files.read(`${folder}/roots`, slot);
-        if (known && known !== anchored) {
-          throw codedError('EPROTOCOL', 'Conflicting parent epoch');
-        }
-        signal.throwIfAborted();
-        if (!known) {
-          await files.write(`${folder}/roots`, slot, anchored, { signal });
-        }
-        await files.write(
-          `${folder}/${hash.slice(0, 2)}`,
-          `${hash}.json`,
-          canonical({ commitment, proof }),
-          { signal },
-        );
-        await files.write(
-          folder,
-          'delivery.json',
-          canonical({ after: commitment.end, latest: commitment }),
-          { signal },
-        );
-      };
-      await files.protect(deliver, { signal });
-      return result;
-    });
   }
 
   download(reference, options) {
@@ -31152,7 +28851,7 @@ class SyncSession {
   }
 
   async recover(options = {}) {
-    const reasons = ['identity', 'reset', 'unverified', 'integrity'];
+    const reasons = ['identity', 'reset'];
     if (
       this.status !== 'suspended' ||
       !reasons.includes(this.reason) ||
@@ -31160,27 +28859,13 @@ class SyncSession {
     ) {
       throw codedError('ETRUST', 'Recovery needs approval');
     }
-    if (['unverified', 'integrity'].includes(this.reason)) {
-      const verified = options.anchor
-        ? await this.#options.verifyRecovery?.(this.#state.anchor, options)
-        : false;
-      if (verified !== true) {
-        throw accessDenied();
-      }
-    }
     const lifetime = this.#internals.signal;
     const signal = combinedSignal(this.#options.access.signal, lifetime);
     signal.throwIfAborted();
     if (this.status !== 'suspended' || this.#closed) {
       throw codedError('EDETACHED', 'Recovery session changed');
     }
-    const previous = this.#state.anchor;
-    this.#state.anchor = options.anchor ?? null;
     this.#state.remote = null;
-    if (previous) {
-      const history = this.#state.previousAnchors ?? [];
-      this.#state.previousAnchors = history.concat(previous);
-    }
     this.#state.pull = null;
     this.#state.push = null;
     if (options.replica) this.#state.replica = options.replica;
@@ -31358,10 +29043,6 @@ class Synchronization {
     return this.#uplink().contract('contractEvidence', request);
   }
 
-  async anchor() {
-    return this.#uplink().anchor();
-  }
-
   download(reference, options) {
     return this.#binary('download', reference, options);
   }
@@ -31415,7 +29096,7 @@ const VALIDATION_ATTEMPTS = 8;
 const RESTART_VALIDATION = Symbol('restart validation');
 
 const DEFAULT_ROOT = 'gs';
-const CHECKPOINT_KEY = 'audit-checkpoint';
+const DEFAULT_SCOPE = 'default';
 const INTERRUPTED_READ = Symbol('interrupted read');
 const RETAIN_LIMIT = 256;
 const MAX_RETAIN = 4096;
@@ -31423,9 +29104,28 @@ const MAX_RETAIN = 4096;
 const MARK_BATCH = 32;
 // Records a scan reads together, under one short lock when it takes one
 const QUERY_SCAN_BATCH = 32;
+// Entries of a change list a check reads under one short lock
+const CHANGE_PAGE = 1024;
+const CHANGE_FIELDS = ['id', 'revision'];
+// A failed contract call: what it asked for and how it ended
+const FAILURE_FIELDS = [
+  'contract',
+  'version',
+  'invocation',
+  'target',
+  'status',
+];
+const FAILURE_STATUSES = ['conflict', 'failed'];
 // A base read before the session file is written may be compacted before
 // it: the session is then opened again on the current heads
 const EDIT_ATTEMPTS = 3;
+
+// The entries check the operation
+const checkAuditScope = (scope) => {
+  if (typeof scope !== 'string' || scope.length === 0 || scope.length > 255) {
+    throw new TypeError('Invalid audit scope');
+  }
+};
 
 // A retention failure names its record and keeps the cause's code
 const retentionError = (id, cause) => {
@@ -31729,13 +29429,9 @@ class Storage {
   #entities = null;
   #indexes = null;
   #privateIndexes = new Map();
-  #chain = null;
-  #auditReader = null;
-  #checkpoints = null;
   #binary = null;
   #keys = null;
   #signer = null;
-  #checkpointSigner = null;
   #auth = null;
   #sync = null;
   #internals = null;
@@ -31788,13 +29484,26 @@ class Storage {
       return this.#entry(signal, write);
     },
     // Without the record lock: a close takes it inside the periods lock
-    prove: async (signal, list, seq) => {
+    prove: async (signal, list, seq, record) => {
       this.#assertOpen();
       signal?.throwIfAborted();
       if (this.#periods === null) {
         throw codedError('EINVALID', 'The storage keeps no period hashes');
       }
-      return this.#periods.prove(list, seq);
+      return this.#periods.prove(list, seq, record);
+    },
+    // In the record lock, as an append, so the close of the period sees it
+    pin: (signal, list, check) => {
+      const periods = this.#periods;
+      if (periods === null) {
+        throw codedError('EINVALID', 'The storage keeps no period hashes');
+      }
+      const pin = () =>
+        this.#write(() => {
+          check();
+          return periods.pin(list);
+        });
+      return this.#entry(signal, pin);
     },
   });
 
@@ -31812,13 +29521,10 @@ class Storage {
       const policy = conflictPolicyOf(entity, this.#resolvers);
       if (policy !== null) this.#policies.set(entity.name, policy);
     }
-    const clock = options.now ?? Date.now;
     this.#keys = new KeyStore(files, {
       unlockKey: options.unlockKey,
       validateUnlock: options.validateUnlock,
-      // Versions are dated by the time the periods trust, so none is dated
-      // before a period that an older version signed
-      now: () => this.#periods?.keyTime() ?? clock(),
+      now: options.now ?? Date.now,
     });
     // One signer per storage: a key store signer resolves its version once
     this.#signer = keySigner(options.signer ?? null, this.#keys);
@@ -31829,12 +29535,11 @@ class Storage {
       keys: this.#keys,
       entities: this.#entities,
       verifyRecord: (envelope) => this.#verifyProof(envelope),
-      verifyAudit: (id, envelope) => this.#verifyAudit(id, envelope),
     });
     this.#publication = new Publication(files, this.#records, options, {
-      chain: (required) => (required ? this.#ensureChain() : this.#chain),
-      verifyAudit: (id, envelope) => this.#verifyAudit(id, envelope),
       report: (error) => this.#emit('error', error),
+      changed: (meta) => this.#recordChange(meta),
+      invoked: (evidence, meta) => this.#invoked(evidence, meta),
     });
     this.#annotations = new ConflictAnnotations(files, {
       onError: (error) => this.#emit('error', error),
@@ -31866,10 +29571,17 @@ class Storage {
       const settings = { ...periods, signer: own ?? this.#signer };
       this.#periods = new PeriodChain(files, settings, {
         now,
+        elapsed: options.elapsed ?? systemElapsed,
         write: (operation) => this.#write(operation),
-        erase: (list, seq, mark) => this.#entries.erase(list, seq, mark),
+        erase: (list, seq, mark) => this.#entries.eraseMarked(list, seq, mark),
         emit: (name, event) => this.#emit(name, event),
         keys: this.#keys,
+        changes: {
+          list: (list, after, limit) =>
+            this.#changeProblems(list, after, limit),
+          records: (after, limit) =>
+            this.#observe(() => this.#unlistedRecords(after, limit)),
+        },
       });
       // A close that waited for the key store goes on after the unlock
       const wake = () => this.#periods.wake();
@@ -31886,6 +29598,11 @@ class Storage {
     // the hooks only reset memory: they never lock, wait or take a lock
     const forget = () => this.#forgetProtected();
     keyAccess(this.#keys).watch({ lock: forget, wipe: forget });
+    CONTRACT_COMMITS.set(this, {
+      result: (request) =>
+        this.#entry(request.signal, () => this.#commitResult(request)),
+      failure: (evidence) => this.#commitFailure(evidence),
+    });
   }
 
   // IndexedDB in the browser, nothing persisted for memory files and page
@@ -31969,8 +29686,6 @@ class Storage {
     await files.protect(() => this.#publication.openMeta(isRestored));
     this.#indexes.backend.replica = this.#publication.replica;
     await loadPeriods(files, this.#periods, this.#publication.replica);
-    if (await this.#opensChain()) await this.#ensureChain();
-    await this.#checkpoints?.requireTail();
     const { edit, swept } = await this.#publication.open();
     const problems = await this.#progress.load();
     problems.push(...swept);
@@ -31988,62 +29703,6 @@ class Storage {
     if (problems.length > 0) this.#reportLater(problems);
     this.#periods?.start();
     return this;
-  }
-
-  // System entities open the chain lazily, on their first audited write
-  async #needsChain() {
-    if (this.#options.audit === true) return true;
-    for (const entity of this.#entities.values()) {
-      const isSystem = SYSTEM_ENTITIES.includes(entity.name);
-      if (entity.isAudited && !isSystem) return true;
-    }
-    return chainExists(this.#files);
-  }
-
-  // A new chain of a key store signer starts at the first audited write:
-  // its genesis block needs the private key, which opening never waits for
-  async #opensChain() {
-    const isNeeded = await this.#needsChain();
-    if (!isNeeded) return false;
-    if (!this.#signer?.isStored) return true;
-    return chainExists(this.#files);
-  }
-
-  // Opening needs only public keys: signers use their private keys for
-  // each signature
-  async #ensureChain() {
-    if (this.#chain) return this.#chain;
-    const keyStore = this.#keys;
-    const signer = this.#signer;
-    const files = this.#files;
-    const chain = await openChain({ files, signer, keyStore });
-    const checkpointSigner =
-      keySigner(this.#options.checkpointSigner ?? null, keyStore) ??
-      signer ??
-      keySigner({ keyId: CHECKPOINT_KEY }, keyStore);
-    this.#checkpointSigner = checkpointSigner;
-    const options = {
-      ...this.#options.checkpoints,
-      signer: checkpointSigner,
-      keyStore,
-      retention: this.#options.retention,
-      retainBlock: async (hash, data, isRecord) => {
-        if (hash === this.#publication.block) return true;
-        if (data?.type === 'invocation' || data?.evidence) return true;
-        if (!isRecord) return false;
-        const latest = await chain.latestRecord(data.id);
-        return latest?.hash === hash && latest.checksum !== null;
-      },
-    };
-    this.#checkpoints = new Checkpoints(files, chain, options);
-    this.#chain = chain;
-    this.#auditReader = Object.freeze({
-      id: chain.id,
-      head: () => this.#observe(() => chain.head()),
-      readBlock: (hash) => this.#observe(() => chain.readBlock(hash)),
-      validate: (settings) => this.validate(settings),
-    });
-    return chain;
   }
 
   // A crash, or an interruption, between a committed write and its session
@@ -32135,14 +29794,6 @@ class Storage {
     return this.#keys;
   }
 
-  get chain() {
-    return this.#auditReader;
-  }
-
-  get checkpoints() {
-    return this.#checkpoints;
-  }
-
   get periods() {
     return this.#periods;
   }
@@ -32178,18 +29829,126 @@ class Storage {
     return entity;
   }
 
+  // The node that orders the lists of this storage, '' without periods
+  #listNode() {
+    return this.#periods?.node ?? '';
+  }
+
   // The entries of a log entity in one scope; the scope defaults to the
   // entity's own
   entryLog(name, scope = undefined) {
     const entity = this.#logEntity(name);
-    return new EntryLog(this.#logRun, entity, scope ?? entity.scope);
+    const node = this.#listNode();
+    return new EntryLog(this.#logRun, entity, scope ?? entity.scope, node);
   }
 
-  // A copy of a list another node owns, kept from the pages it gives
-  entryCopy(name, scope = undefined) {
+  // A copy of a list that `node` orders, kept from the pages it gives
+  entryCopy(name, scope = undefined, node = '') {
     const entity = this.#logEntity(name);
+    const run = this.#logRun;
     const copies = this.#copies;
-    return new EntryCopy(this.#logRun, copies, entity, scope ?? entity.scope);
+    return new EntryCopy(run, copies, entity, scope ?? entity.scope, node);
+  }
+
+  // The writes of synchronized records in a scope, as the storage keeps
+  // them: read, prove and verify as a list of entries, never written
+  changes(scope = 'default') {
+    if (this.#periods === null) {
+      throw codedError('EINVALID', 'The storage keeps no change lists');
+    }
+    const node = this.#listNode();
+    return new EntryLog(this.#logRun, CHANGE_ENTITY, scope, node);
+  }
+
+  // Each write of a synchronized record with period hashes, unless its
+  // entity opts out
+  #keepsChanges(meta) {
+    if (this.#periods === null || meta.sync === 'local') return false;
+    return this.#entities.get(meta.entity)?.hasChanges !== false;
+  }
+
+  // In the commit of a write, or when recovery finds it committed: the
+  // operation is the sequence of the write, so a repeat appends nothing
+  async #recordChange(meta) {
+    if (!this.#keepsChanges(meta)) return;
+    const { id, revision, seq, scope } = meta;
+    const item = { operation: String(seq), content: { id, revision } };
+    const list = changeList(scope, this.#listNode());
+    const part = { list, batches: [[item]] };
+    const [outcome] = await this.#entries.appendLists([part]);
+    if (outcome.error !== null) throw outcome.error;
+  }
+
+  // Up to `limit` entries of a change list after the position `after`
+  // against the stored records: each names a write its record holds or
+  // has gone past. The next `after` is null at the end
+  async #changeProblems(list, after, limit) {
+    const problems = [];
+    const range = { after, limit: Math.min(limit, CHANGE_PAGE) };
+    const page = await this.#observe(() => this.#entries.read(list, range));
+    const { entries } = page;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const reason = await this.#changeProblem(list, entry);
+      if (reason === '') continue;
+      const id = isRecordId(entry.content?.id) ? entry.content.id : '';
+      problems.push({ seq: entry.seq, id, reason });
+    }
+    const count = entries.length;
+    const next = count < range.limit ? null : entries.at(-1).seq;
+    return { problems, after: next, count };
+  }
+
+  async #changeProblem(list, entry) {
+    const { content, operation } = entry;
+    const seq = Number(operation);
+    const isChange =
+      hasExactKeys(content, CHANGE_FIELDS) &&
+      isRecordId(content.id) &&
+      isDigest(content.revision) &&
+      Number.isSafeInteger(seq) &&
+      String(seq) === operation;
+    if (!isChange) return 'Invalid change entry';
+    const meta = await this.#records.meta(content.id).catch((error) => {
+      if (error?.code === 'ECORRUPT') return error;
+      throw error;
+    });
+    if (meta instanceof Error) return meta.message;
+    if (meta === null) return 'Record is missing';
+    if (meta.scope !== list.scope) return 'Record of another scope';
+    if (meta.seq < seq) return 'Record is older than its change list';
+    const isSame = meta.seq > seq || meta.revision === content.revision;
+    return isSame ? '' : 'Record differs from its change list';
+  }
+
+  // Stored records after the slot `after`, up to `limit`: each one of a
+  // change list has its newest write there. `after` is null at the end
+  async #unlistedRecords(after, limit) {
+    const problems = [];
+    let count = 0;
+    let last = '';
+    for await (const { slot, meta } of this.#records.scan(after)) {
+      count++;
+      last = slot;
+      if (this.#keepsChanges(meta)) {
+        const reason = await this.#listedProblem(meta);
+        if (reason !== '') {
+          problems.push({ scope: meta.scope, id: meta.id, reason });
+        }
+      }
+      if (count === limit) break;
+    }
+    return { problems, after: count === limit ? last : null, count };
+  }
+
+  async #listedProblem(meta) {
+    const list = changeList(meta.scope, this.#listNode());
+    const entry = await this.#entries.find(list, String(meta.seq));
+    if (entry === null) return 'Record is not in its change list';
+    const { content } = entry;
+    const isSame =
+      content?.id === meta.id && content?.revision === meta.revision;
+    return isSame ? '' : 'Record differs from its change list';
   }
 
   referenceFields(name) {
@@ -32389,13 +30148,16 @@ class Storage {
   // instead of waiting for unlock
   #immediate() {
     const now = (id, select) => this.#readIn(this.#keys.session, id, select);
-    return Object.freeze({
+    const immediate = Object.freeze({
       readRecord: (id, options = {}) =>
         now(id, (row) => row && this.#snapshot(row, options.revision)),
       metadata: (id) => now(id, (row) => (row ? copyJson(row.meta) : null)),
-      commitResult: (request) => this.#commitResult(request),
-      audit: (data) => this.#auditNow(data),
     });
+    CONTRACT_COMMITS.set(immediate, {
+      result: (request) => this.#commitResult(request),
+      failure: (evidence) => this.#commitFailure(evidence),
+    });
+    return immediate;
   }
 
   readRecord(id, options = {}) {
@@ -32548,6 +30310,10 @@ class Storage {
     const meta = (row) => (row ? copyJson(row.meta) : null);
     const observed = await this.#read(id, meta, options.signal);
     if (!observed || !matchesOptions(observed, options)) return false;
+    // A node answers for every write its change lists name
+    if (this.#keepsChanges(observed)) {
+      throw codedError('EINVALID', 'A record in a change list stays');
+    }
     if (observed.sync !== 'local') {
       const available = await options.remoteAvailable?.(observed);
       if (available !== true) {
@@ -33078,10 +30844,6 @@ class Storage {
       deleted: plan.deleted,
       heads: plan.heads,
       sync: plan.sync,
-      audited:
-        entity.isAudited ||
-        Boolean(plan.evidence) ||
-        (before?.meta.audited ?? Boolean(await this.#latestAudit(id))),
     };
     const localPolicy = plan.mode !== 'write';
     if (localPolicy && before?.meta.proof) fields.proof = before.meta.proof;
@@ -33125,7 +30887,6 @@ class Storage {
             seq,
             deleted: true,
             sync: 'local',
-            audited: fields.audited,
           },
         }
       : await this.#records.createEnvelope(fields, plan.state, prepared.text);
@@ -33347,37 +31108,6 @@ class Storage {
     if (names.size > 0) {
       const list = [...names].join(', ');
       throw codedError('EUNIQUE', `Unique key conflict: ${list}`);
-    }
-  }
-
-  #latestAudit(id) {
-    return this.#chain?.latestRecord(id);
-  }
-
-  async #verifyAudit(id, envelope) {
-    let newest;
-    try {
-      newest = await this.#latestAudit(id);
-    } catch (cause) {
-      throw codedError('ECORRUPT', `Record ${id} audit history is invalid`, {
-        cause,
-      });
-    }
-    const meta = envelope?.meta;
-    if (!meta) {
-      if (newest && newest.checksum !== null) {
-        throw codedError('ECORRUPT', `Committed record ${id} is missing`);
-      }
-      return;
-    }
-    if (meta.audit === null && !newest && !this.entity(meta.entity).isAudited) {
-      return;
-    }
-    if (newest?.hash !== meta.audit || newest.checksum !== meta.checksum) {
-      throw codedError(
-        'ECORRUPT',
-        `Record ${id} contradicts its latest audit commitment`,
-      );
     }
   }
 
@@ -33926,9 +31656,8 @@ class Storage {
   // Marks in batches under short shared locks, so a write waits for one
   // batch, not for the whole scan. Under the sweep's lock it marks again
   // only what the journal lists since the scan started: an early mark can
-  // keep a body too long, never remove a live one. An audit chain, whose
-  // count check needs one consistent scan, or a journal reset meanwhile
-  // marks everything under the sweep's lock
+  // keep a body too long, never remove a live one. A journal reset
+  // meanwhile marks everything under the sweep's lock
   collectBinary(namespace, options = {}) {
     const { signal } = options;
     const journal = this.#publication.journal;
@@ -33945,28 +31674,18 @@ class Storage {
       }
     };
     const markAll = async () => {
-      let audited = 0;
       for await (const { meta, text } of this.#records.scan('', true)) {
         const envelope = await this.#records.read(meta.id, text);
         if (!envelope) {
           throw codedError('ECORRUPT', 'Binary mark record is missing');
         }
-        if (envelope.meta.audit !== null) audited++;
         await markRecord(envelope);
-      }
-      const expected = this.#chain ? await this.#chain.recordCount() : 0;
-      if (audited !== expected) {
-        throw codedError(
-          'ECORRUPT',
-          'Missing audited records during binary collection',
-        );
       }
       return marked;
     };
     // The first read settles a failed write: collecting frees the space
     const premark = async () => {
       const position = await this.#observe(() => journal.cursor());
-      if (this.#chain) return;
       let after = '';
       let generation = -1;
       let scan = null;
@@ -34014,8 +31733,7 @@ class Storage {
     const mark = () => {
       if (this.#closing) throw this.#closedError();
       if (this.#publication.failure) throw this.#publication.failure;
-      const isFull = start === null || Boolean(this.#chain);
-      return isFull ? markAll() : markSince();
+      return start === null ? markAll() : markSince();
     };
     return this.#binary.gc(namespace, mark, options, premark);
   }
@@ -34089,22 +31807,13 @@ class Storage {
     return count;
   }
 
-  // The audit chain, then, for a whole validation, every stored revision
-  // node: a node that no longer matches its hash makes the result invalid
+  // Every stored revision node: a node that no longer matches its hash
+  // makes the result invalid
   async validate(options = {}) {
-    const chain = this.#chain;
-    const checkpoints = this.#checkpoints;
-    const result = chain
-      ? await this.#observe(() => chain.validate({ ...options, checkpoints }))
-      : { valid: true, count: 0, detail: 'none' };
-    const isWhole =
-      (options.from ?? null) === null &&
-      (options.last ?? Infinity) === Infinity;
-    if (!result.valid || !isWhole) return result;
     const { signal } = options;
     const verify = () => this.#verifyNodes(signal);
     const reason = await this.#entry(signal, verify);
-    return reason ? { ...result, valid: false, reason } : result;
+    return reason ? { valid: false, reason } : { valid: true };
   }
 
   // Pages of records in slot order. Each record's heads are checked in a
@@ -34198,10 +31907,6 @@ class Storage {
     }
     const command = commandOf('insert', id, data, { entity });
     return this.#run(command);
-  }
-
-  commitResult(request) {
-    return this.#entry(request.signal, () => this.#commitResult(request));
   }
 
   async #commitResult(request) {
@@ -34302,8 +32007,10 @@ class Storage {
           return this.#apply(command);
         },
         async (revision) => {
-          const row = await this.#records.read(id);
-          return { revision, block: row.meta.audit };
+          const { contract, invocation } = evidence;
+          const list = this.#invocationList(contract);
+          const found = await this.#entries.find(list, invocation);
+          return { revision, entry: entryReference(found) };
         },
         recheck,
       );
@@ -34312,37 +32019,60 @@ class Storage {
     }
   }
 
+  // An application event: an entry of the system list `audit` in `scope`.
+  // A retry with the same `operation` returns the stored entry
   async audit(data, options = {}) {
-    return this.#entry(options.signal, () => this.#auditNow(data));
+    const { scope = DEFAULT_SCOPE, operation = createUuid() } = options;
+    checkAuditScope(scope);
+    const list = auditList(scope, this.#listNode());
+    const append = () => this.#appendSystem(list, operation, data);
+    return this.#entry(options.signal, () => this.#write(append));
   }
 
-  #auditNow(data) {
-    return this.#write(async () => (await this.#ensureChain()).addBlock(data));
+  // The events of `audit()` in a scope, read only
+  auditLog(scope = DEFAULT_SCOPE) {
+    this.#assertOpen();
+    return new EntryLog(this.#logRun, AUDIT_ENTITY, scope, this.#listNode());
   }
 
-  // Seal elapsed audit periods; returns the published checkpoints
-  async seal(now = Date.now(), options = {}) {
-    if (!this.#chain) return [];
-    const seal = async () => {
-      await this.#checkpointKey(options);
-      return this.#write(() => this.#checkpoints.seal(now));
-    };
-    if (options.wait === false) return seal();
-    return this.#entry(options.signal, seal);
+  // The calls of a contract, by its hash, as the storage wrote them
+  invocations(contract) {
+    this.#assertOpen();
+    if (!isDigest(contract)) throw new TypeError('Invalid contract hash');
+    const node = this.#listNode();
+    return new EntryLog(this.#logRun, INVOCATION_ENTITY, contract, node);
   }
 
-  // The default checkpoint key is created at the first seal, outside every
-  // lock: a locked store waits for unlock, or fails with `wait: false`
-  async #checkpointKey({ signal, wait }) {
-    const signer = this.#checkpointSigner;
-    if (signer?.keyId !== CHECKPOINT_KEY || !signer.isStored) return;
-    const keys = this.#keys;
-    if (await keys.loadPublic(CHECKPOINT_KEY)) return;
-    if (wait === false) {
-      await keyAccess(keys).loadOrCreate(CHECKPOINT_KEY, 'sign');
-    } else {
-      await keys.loadOrCreate(CHECKPOINT_KEY, 'sign', { signal });
-    }
+  #invocationList(contract) {
+    return invocationList(contract, this.#listNode());
+  }
+
+  // The target commits first. Recovery adds the entry if a crash cut it off.
+  #invoked(evidence, meta) {
+    const list = this.#invocationList(evidence.contract);
+    const content = { ...evidence, revision: meta.revision };
+    return this.#appendSystem(list, evidence.invocation, content);
+  }
+
+  // A call that failed is an entry with its status and no result
+  #commitFailure(evidence) {
+    const isFailure =
+      hasExactKeys(evidence, FAILURE_FIELDS) &&
+      FAILURE_STATUSES.includes(evidence.status) &&
+      isDigest(evidence.contract) &&
+      isUuid(evidence.invocation);
+    if (!isFailure) throw new TypeError('Invalid contract failure');
+    const list = this.#invocationList(evidence.contract);
+    const append = () =>
+      this.#appendSystem(list, evidence.invocation, evidence);
+    return this.#write(append);
+  }
+
+  async #appendSystem(list, operation, content) {
+    const part = { list, batches: [appendItems({ operation, content })] };
+    const [outcome] = await this.#entries.appendLists([part]);
+    if (outcome.error !== null) throw outcome.error;
+    return outcome.results[0].entries[0];
   }
 
   // Internal access for the synchronization module
@@ -35317,14 +33047,6 @@ export {
   Reference,
   Record,
   Collection,
-  Blockchain,
-  openChain,
-  Checkpoints,
-  compareAnchor,
-  verifyProof,
-  verifyInclusion,
-  verifyCheckpoint,
-  verifyReceipt,
   SmartContract,
   DataReader,
   KeyStore,
@@ -35335,13 +33057,15 @@ export {
   verifyEntries,
   entryPath,
   skipOf,
-  PERIOD_TABLE,
-  periodStart,
-  periodEnd,
   periodHash,
   verifyPeriodRecord,
   verifyEntryProof,
   comparePeriodRecords,
+  compareRecordReference,
+  verifyNodeKeys,
+  nodeKeyLink,
+  endorseNodeKey,
+  signRestart,
   registerStorage,
   canonical,
   compoundId,

@@ -71,7 +71,7 @@ test('every route name is accepted', async (t) => {
     authorizeContract,
   });
   t.after(() => service.close());
-  assert.equal(names.length, 14);
+  assert.equal(names.length, 13);
   assert.deepEqual(Object.keys(host.units.globalstorage).sort(), names.sort());
 });
 
@@ -87,7 +87,6 @@ test('invalid route lists throw before anything is registered', async (t) => {
     [{}, { boundary: true }],
     [{}, { boundary: undefined }],
     [{ binaryOnly: true }, { boundary: 'public' }],
-    [{ binaryOnly: true }, { manifest: 'public', anchor: 'public' }],
     [{}, { invokeContract: 'public' }],
     [
       { binaryOnly: true, authorizeContract: () => true },

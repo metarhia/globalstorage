@@ -87,6 +87,18 @@ export function verify(
   value: unknown,
   signature: string,
 ): Promise<boolean>;
+/** As `sign` and `verify`, by the kind of the key: P-256 or Ed25519. */
+export function signAs(
+  key: CryptoKey,
+  domain: string,
+  value: unknown,
+): Promise<string>;
+export function verifyAs(
+  key: CryptoKey,
+  domain: string,
+  value: unknown,
+  signature: string,
+): Promise<boolean>;
 export function deriveSessionKeys(
   privateKey: CryptoKey,
   peer: CryptoKey,

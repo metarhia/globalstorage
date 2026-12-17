@@ -30,7 +30,6 @@ const ROUTES = {
     'exportPage',
     'revisionNodes',
     'importPage',
-    'anchor',
   ]),
 };
 

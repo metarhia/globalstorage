@@ -518,3 +518,26 @@ test('pages no state names go when the index opens behind', async (t) => {
     assert.equal(left.has(path), false, path);
   }
 });
+
+test('a scan page reads a bounded share of the rows', async () => {
+  const records = recordsOf(generator(9), 3000);
+  const { index } = await builtIndex(records);
+  let pages = 0;
+  const observe = (read) => {
+    pages++;
+    return read();
+  };
+  const scan = async (query) => {
+    const ids = [];
+    for await (const id of index.scanIds('kind', query, observe)) ids.push(id);
+    return ids;
+  };
+  // Rows of other indexes and keys end a page as well as matches do
+  assert.deepEqual(await scan({ eq: ['none'] }), []);
+  assert.ok(pages >= 3, `${pages} pages`);
+  const kind = encodeKey(['a']);
+  const expected = records.filter(([, keys]) => keys.get('kind')[0] === kind);
+  const found = await scan({ eq: ['a'] });
+  assert.deepEqual(found.toSorted(), expected.map(([id]) => id).toSorted());
+  await index.close();
+});

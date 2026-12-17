@@ -50,6 +50,10 @@ export interface BinaryProgress {
   readonly ranges: readonly BinaryRange[];
 }
 
+/**
+ * Chunks one `open` checked of the bytes a crash left beyond the receipt:
+ * 64 MiB at most, and the next `open` goes on where it stopped.
+ */
 export interface BinaryRecovery {
   readonly checked: number;
   readonly confirmed: number;

@@ -9,7 +9,7 @@ const { createUnlockKey } = require('./utils/keys.js');
 const TRANSITIONS = ['enable', 'change', 'disable'];
 const schema = {
   entities: {
-    Log: { fields: { text: 'string' }, audit: true },
+    Log: { fields: { text: 'string' }, sign: 'required' },
     Secret: { strategy: 'mutable', encrypt: 'data' },
   },
 };

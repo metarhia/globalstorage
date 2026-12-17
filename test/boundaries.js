@@ -6,7 +6,6 @@ const assert = require('node:assert/strict');
 const { open } = require('../lib/storage.js');
 const { BinaryStore } = require('../lib/binary.js');
 const { KeyStore } = require('../lib/keys.js');
-const { openChain } = require('../lib/chain.js');
 const { createMemoryFiles } = require('../lib/fsi-memory.js');
 const { codedError } = require('../lib/format.js');
 const { installStorageBrowser, openOwner } = require('./utils/owner.js');
@@ -183,12 +182,10 @@ test('a key rotation in flight completes before a takeover', async (t) => {
   assert.equal(loaded.version, rotated.version);
 });
 
-test('a stale owner appends no block and no encrypted bytes', async (t) => {
+test('a stale owner writes no encrypted bytes', async (t) => {
   const browser = installStorageBrowser(t);
-  const path = `chain-${crypto.randomUUID()}`;
+  const path = `binary-${crypto.randomUUID()}`;
   const files = await openOwner(t, browser.context('tab'), path);
-  const chain = await openChain({ files });
-  await chain.addBlock({ n: 1 });
   const keys = new KeyStore(files);
   const encryption = { secret: 'media-key' };
   const store = new BinaryStore(files, { keys, encryption });
@@ -197,7 +194,6 @@ test('a stale owner appends no block and no encrypted bytes', async (t) => {
   await takeOver(t, browser, path);
   await until(() => files.owner.signal.aborted);
   const before = await snapshotRoot(browser, path);
-  await assert.rejects(chain.addBlock({ n: 2 }), { code: 'ESTALE' });
   await assert.rejects(draft.write(Uint8Array.of(4), 3), { code: 'ESTALE' });
   assert.deepEqual(await snapshotRoot(browser, path), before);
   await draft.close();

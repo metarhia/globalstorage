@@ -395,3 +395,56 @@ test('a sealed push sends no records encrypted after a lock', (t) =>
 
 test('a sealed push sends no revision nodes encrypted after a lock', (t) =>
   sealedPush(t, 'Diary'));
+
+// A relay keeps the sealed replies it carries and answers a later call
+// of the same route with one of them
+const relayed = async (connection) => {
+  await connection.load('globalstorage');
+  const api = connection.api.globalstorage;
+  const relay = { replay: false };
+  for (const method of ['importPage', 'exportPage']) {
+    const forward = api[method];
+    let kept = null;
+    api[method] = async (args, options) => {
+      if (relay.replay && kept !== null) return kept;
+      kept = await forward(args, options);
+      return kept;
+    };
+  }
+  return relay;
+};
+
+test('a relay cannot answer a sealed call with an older reply', async (t) => {
+  const local = await open({ memory: true, schema });
+  const remote = await open({ memory: true, schema });
+  const server = serve(remote);
+  t.after(async () => {
+    await local.close();
+    await server.close();
+    await remote.close();
+  });
+  const { secretKey: key } = await generateKeys('data');
+  const { connection, token, access } = server.connect({ cipher: key });
+  t.after(() => connection.close());
+  const relay = await relayed(connection);
+  const options = { token, key, peer: 'remote', mode: 'manual', access };
+  await local.sync.attach(connection, options);
+  const first = await local.insert({ text: 'a' }, { entity: 'Note' });
+  await local.sync.sync();
+  // The push of the next record gets the acknowledgement of the first
+  const next = await local.insert({ text: 'b' }, { entity: 'Note' });
+  relay.replay = true;
+  await assert.rejects(local.sync.sync(), { code: 'ECIPHER' });
+  relay.replay = false;
+  await local.sync.sync();
+  assert.equal(await remote.has(first), true);
+  assert.equal(await remote.has(next), true);
+  // A pull gets the page of another request
+  const later = await remote.insert({ text: 'c' }, { entity: 'Note' });
+  relay.replay = true;
+  await assert.rejects(local.sync.sync(), { code: 'ECIPHER' });
+  relay.replay = false;
+  await local.sync.sync();
+  assert.equal(await local.has(later), true);
+  await local.sync.detach();
+});

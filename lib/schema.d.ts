@@ -73,7 +73,6 @@ export interface EntityOptions {
   strategy?: EntityStrategy;
   version?: number;
   indexes?: readonly IndexDeclaration[];
-  audit?: boolean;
   sign?: false | 'optional' | 'required';
   encrypt?: string;
   authority?: string | { keyId: string; epoch: number } | null;
@@ -90,6 +89,17 @@ export interface EntityOptions {
   conflicts?: import('./conflicts').ConflictPolicy;
   scope?: string;
   strict?: boolean;
+  /**
+   * False keeps writes of its records out of the change lists of a
+   * storage with period hashes. Default true.
+   */
+  changes?: boolean;
+  /**
+   * A log whose entries are never erased: every append names the head it
+   * was made against, and `erase` refuses, in copies too. Only with
+   * strategy `log`.
+   */
+  ledger?: boolean;
 }
 
 /** Flat field declarations take precedence when policy-only shorthand is ambiguous. */
@@ -130,4 +140,6 @@ export interface Entity {
   readonly conflicts: import('./conflicts').ConflictPolicy | null;
   readonly scope: string;
   readonly isStrict: boolean;
+  readonly hasChanges: boolean;
+  readonly isLedger: boolean;
 }

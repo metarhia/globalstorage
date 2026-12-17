@@ -3,12 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, registerStorage, generateKeys } = require('..');
+const { open, Permissions, registerStorage } = require('..');
 const { createMemoryFiles } = require('../lib/fsi-memory.js');
 const { codedError } = require('../lib/format.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { installStorageBrowser, openOwner } = require('./utils/owner.js');
-const { takeOver, snapshotRoot, until } = require('./utils/owner.js');
 const { leaseDbName } = require('../lib/ownership.js');
 
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
@@ -137,100 +136,4 @@ test('a replaced owner dispatches no mutating call', async (t) => {
   await assert.rejects(local.sync.sync(), { code: 'ESTALE' });
   const after = methods().filter((name) => name === 'importPage').length;
   assert.equal(after, pushed);
-});
-
-const signerOf = async (keyId) => {
-  const pair = await generateKeys('sign');
-  return { keyId, ...pair };
-};
-
-const anchorService = (t, parent, identity) => {
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), parent, {
-    permissions,
-    methods: ROUTES,
-    resolveCheckpointKey: async () => identity,
-  });
-  t.after(() => service.close());
-  const connect = () => {
-    const socket = new Connection(units);
-    socket.open();
-    t.after(() => socket.close());
-    const token = permissions.grant([
-      { write: true, entity: 'anchor', scope: 'audit' },
-    ]);
-    return { socket, token };
-  };
-  const unit = Object.keys(units).find((name) => units[name].anchor);
-  return { connect, routes: units[unit] };
-};
-
-test('a new owner retries an anchor its predecessor sent', async (t) => {
-  const browser = installStorageBrowser(t);
-  const path = `anchor-${crypto.randomUUID()}`;
-  const parentSigner = await signerOf('host');
-  const childSigner = await signerOf('child');
-  const files = await openOwner(t, browser.context('tab'), path);
-  const settings = { audit: true, signer: childSigner };
-  const child = await open({ files, ...settings });
-  const parent = await open({
-    memory: true,
-    audit: true,
-    signer: parentSigner,
-  });
-  t.after(() => parent.close());
-  const identity = {
-    chain: child.chain.id,
-    signer: childSigner.keyId,
-    publicKey: childSigner.publicKey,
-  };
-  const server = anchorService(t, parent, identity);
-  const options = {
-    access: Permissions.local([
-      { read: true, entity: 'anchor', scope: 'audit' },
-    ]),
-    mode: 'manual',
-    peer: 'node-a',
-    anchorIssuer: {
-      chain: parent.chain.id,
-      signer: parentSigner.keyId,
-      publicKey: parentSigner.publicKey,
-    },
-  };
-  const attach = async (storage) => {
-    const { socket, token } = server.connect();
-    await storage.sync.attach(socket, { ...options, token });
-  };
-  await child.seal(Date.now() + 300000);
-  await attach(child);
-  const accepted = await child.sync.anchor();
-  assert.equal(accepted.proof, null);
-  await parent.seal(Date.now() + 300000);
-  // The parent receives the retry, but its reply reaches a replaced owner
-  const { anchor } = server.routes;
-  const replied = Promise.withResolvers();
-  const delivered = Promise.withResolvers();
-  server.routes.anchor = async (...args) => {
-    const result = await anchor(...args);
-    delivered.resolve();
-    await replied.promise;
-    return result;
-  };
-  const late = assert.rejects(child.sync.anchor(), { code: 'ESTALE' });
-  await delivered.promise;
-  const next = await takeOver(t, browser, path, { close: false });
-  await until(() => files.owner.signal.aborted);
-  const before = await snapshotRoot(browser, path);
-  replied.resolve();
-  await late;
-  assert.deepEqual(await snapshotRoot(browser, path), before);
-  server.routes.anchor = anchor;
-  const recovered = await open({ files: next, ...settings });
-  t.after(() => recovered.close());
-  await attach(recovered);
-  const final = await recovered.sync.anchor();
-  assert.equal(final.hash, accepted.hash);
-  assert.notEqual(final.proof, null);
-  assert.notEqual(await parent.checkpoints.receipt(final.hash), null);
 });

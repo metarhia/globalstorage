@@ -12,17 +12,9 @@ import type { RecordView, RecordFields, Collection } from './lib/views';
 import type { Entity, Schema, RecordStrategy, CrdtKind } from './lib/schema';
 import type { SyncPolicy } from './lib/schema';
 import type { Query, QueryResult } from './lib/query';
-import type {
-  Blockchain,
-  Signer,
-  KeySigner,
-  ValidationOptions,
-  ChainValidation,
-} from './lib/chain';
-import type { KeyStore } from './lib/keys';
-import type { EntryLog } from './lib/entries';
+import type { KeyStore, Signer, KeySigner } from './lib/keys';
+import type { EntryLog, LogEntry } from './lib/entries';
 import type { EntryCopy } from './lib/entry-copies';
-import type { Checkpoint, Checkpoints } from './lib/checkpoints';
 import type {
   PeriodChain,
   PeriodClock,
@@ -35,17 +27,6 @@ export type * from './lib/schema';
 export type * from './lib/query';
 export * from './lib/binary';
 export * from './lib/media';
-export { Blockchain, openChain } from './lib/chain';
-export type * from './lib/chain';
-export {
-  Checkpoints,
-  compareAnchor,
-  verifyProof,
-  verifyInclusion,
-  verifyCheckpoint,
-  verifyReceipt,
-} from './lib/checkpoints';
-export type * from './lib/checkpoints';
 export { SmartContract, DataReader } from './lib/contract';
 export type * from './lib/contract';
 export { KeyStore, verifyKeyHistory } from './lib/keys';
@@ -54,13 +35,15 @@ export { verifyEntries, entryPath, skipOf } from './lib/entries';
 export type * from './lib/entries';
 export type * from './lib/entry-copies';
 export {
-  PERIOD_TABLE,
-  periodStart,
-  periodEnd,
   periodHash,
   verifyPeriodRecord,
   verifyEntryProof,
   comparePeriodRecords,
+  compareRecordReference,
+  verifyNodeKeys,
+  nodeKeyLink,
+  endorseNodeKey,
+  signRestart,
 } from './lib/periods';
 export type * from './lib/periods';
 export {
@@ -161,8 +144,7 @@ export type StorageUsageArea =
   | 'entries'
   | 'binaries'
   | 'drafts'
-  | 'audit'
-  | 'checkpoints'
+  | 'periods'
   | 'indexes'
   | 'keys'
   | 'journals'
@@ -319,8 +301,6 @@ export interface StorageOptions {
   durable?: boolean;
   files?: FileSystem;
   schema?: Schema;
-  /** Initialize the audit chain at open. Entity policies select audited writes. */
-  audit?: boolean;
   unlockKey?: CryptoKey;
   /**
    * Runs before every protected key use; anything but `true` locks the key
@@ -340,10 +320,6 @@ export interface StorageOptions {
     meta: RecordMeta,
     epoch: number,
   ) => Awaitable<CryptoKey | null>;
-  /** Default: the storage signer, else the store key `audit-checkpoint`. */
-  checkpointSigner?: Signer | KeySigner;
-  checkpoints?: ConstructorParameters<typeof Checkpoints>[2];
-  retention?: unknown;
   binary?: BinaryOptions;
   cacheEntries?: number;
   cacheBytes?: number;
@@ -352,11 +328,16 @@ export interface StorageOptions {
   journalBytes?: number;
   /**
    * Clock of entry periods in ms (default `Date.now`): an entry is
-   * accepted into the 5-minute UTC period of this time (the base level of
-   * `periods`), or of the newest period accepted before when the clock
-   * went back or is held.
+   * accepted into the 5-minute UTC period of this time, or of the newest
+   * period accepted before when the clock went back or is held.
    */
   now?: () => number;
+  /**
+   * Clock of elapsed time in ms: `periods` hold when `now` runs ahead of
+   * it by more than a minute. Default: the system uptime in Node.js, which
+   * goes on in a suspend, `performance.now` in a browser.
+   */
+  elapsed?: () => number;
   /**
    * Signed hashes of periods over every entry log. A storage that has
    * them opens only with this option; one with entries and without them
@@ -407,7 +388,6 @@ export interface RecordMeta extends Omit<Snapshot, 'data'> {
   sync: SyncPolicy;
   deleted: boolean;
   checksum: string;
-  audit: string | null;
   encrypted: string | null;
   proof?: {
     keyId: string;
@@ -473,11 +453,6 @@ export class Storage {
   readonly schema: Schema | null;
   readonly binary: BinaryStore;
   readonly keys: KeyStore;
-  readonly chain: Pick<
-    Blockchain,
-    'id' | 'head' | 'readBlock' | 'validate'
-  > | null;
-  readonly checkpoints: Checkpoints | null;
   /** Null unless opened with `periods`. */
   readonly periods: PeriodChain | null;
   readonly sync: Synchronization;
@@ -485,10 +460,24 @@ export class Storage {
   collection<T extends RecordFields = RecordFields>(
     name: string,
   ): Collection<T>;
-  /** The entries of a `log` entity in a scope, by default the entity's. */
+  /**
+   * The entries of a `log` entity in a scope, by default the entity's. The
+   * node of `periods` orders the list, '' without them: the node, entity
+   * and scope name the list and its start.
+   */
   entryLog(entity: string, scope?: string): EntryLog;
-  /** A copy of a list of a `log` entity that another storage owns. */
-  entryCopy(entity: string, scope?: string): EntryCopy;
+  /**
+   * A copy of a list of a `log` entity that `node` (default '') orders,
+   * as it names itself in `periods`.
+   */
+  entryCopy(entity: string, scope?: string, node?: string): EntryCopy;
+  /**
+   * With period hashes, the writes of synchronized records in a scope:
+   * `{ id, revision }` under the operation `String(seq)` of each write,
+   * appended in its commit. Entity `changes`; read, find, prove and verify
+   * it as a list. `EINVALID` in a storage without period hashes.
+   */
+  changes(scope?: string): EntryLog;
   entity(name: string): Entity;
   /**
    * Record ids are well-formed strings of 1 to 1,024 UTF-8 bytes, compared
@@ -556,6 +545,10 @@ export class Storage {
     policy: SyncPolicy,
     options?: MutationOptions,
   ): Promise<string | false>;
+  /**
+   * Drops a record from this replica. `EINVALID` for a record that a change
+   * list names: a storage with period hashes keeps those.
+   */
   evict(
     id: string,
     options?: MutationOptions & {
@@ -571,10 +564,20 @@ export class Storage {
     name: 'refused',
     listener: (event: import('./lib/conflicts').RefusedRecord) => void,
   ): this;
-  /** Records made by a pass that closed or merged periods. */
+  /** Records made by a pass that closed periods. */
   on(name: 'periods', listener: (records: PeriodRecord[]) => void): this;
-  /** The clock jumped more than a day ahead: periods wait for confirm. */
+  /** The clock jumped ahead: periods wait for confirm. */
   on(name: 'clock', listener: (state: PeriodClock) => void): this;
+  /**
+   * A signed record of this node is missing or differs at the same
+   * sequence number. Periods wait for an administrator's restart.
+   */
+  on(name: 'rollback', listener: (record: PeriodRecord) => void): this;
+  /**
+   * Another opening of the root, as another process, saved the period
+   * state: this storage closes no more periods.
+   */
+  on(name: 'superseded', listener: (event: { opening: string }) => void): this;
   on(name: 'error', listener: (error: Error | MergeRefusal) => void): this;
   on(name: string, listener: (event: any) => void): this;
   off(name: string, listener: (event: any) => void): this;
@@ -693,24 +696,34 @@ export class Storage {
       transform(data: RecordFields): RecordFields;
     },
   ): Promise<number>;
-  audit(data: unknown, options?: { signal?: AbortSignal }): Promise<string>;
   /**
-   * Waits for unlock when the checkpoint key is locked, cancelled by
-   * `signal`; with `wait: false` it fails at once with `ELOCKED`.
+   * An application event: an entry of the list `audit` in `scope`
+   * (default `default`), under `operation` (default a new UUID); a retry
+   * with the same operation returns the stored entry. With period hashes
+   * a record covers it as any entry. JSON up to 512 KiB.
    */
-  seal(
-    now?: number,
-    options?: { signal?: AbortSignal; wait?: boolean },
-  ): ReturnType<Checkpoints['seal']>;
+  audit(
+    data: unknown,
+    options?: { scope?: string; operation?: string; signal?: AbortSignal },
+  ): Promise<LogEntry>;
+  /** The events of `audit()` in a scope, to read, find, prove and verify. */
+  auditLog(scope?: string): EntryLog;
+  /**
+   * The calls of a contract, scoped by its hash, under their invocation
+   * ids: `{ contract, version, invocation, target, observed, result,
+   * revision, status: 'ok' }` written after the target commits, or a
+   * failure with `status` `failed` or `conflict` and no result.
+   */
+  invocations(contract: string): EntryLog;
   usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
   /**
-   * Validates the audit chain; without `from` and `last` it also reads
-   * every stored revision node and reports the first that is damaged or a
-   * missing head. Encrypted nodes wait for unlock, cancelled by `signal`.
+   * Reads every stored revision node and reports the first that is
+   * damaged or a missing head. Encrypted nodes wait for unlock, cancelled
+   * by `signal`.
    */
-  validate(
-    options?: ValidationOptions & { signal?: AbortSignal },
-  ): Promise<boolean | ChainValidation>;
+  validate(options?: {
+    signal?: AbortSignal;
+  }): Promise<{ valid: boolean; reason?: string }>;
   /**
    * Also runs when `files.owner` ends: operations then reject with `ESTALE`
    * after replacement and `ECLOSED` after close.
@@ -830,38 +843,28 @@ export interface SyncWatermark {
 }
 export interface SyncBoundary extends SyncWatermark {
   replica: string;
-  anchor: Checkpoint | null;
-  evidence?: unknown[];
 }
 export interface SyncRecovery {
   approve: true;
-  anchor?: Checkpoint;
   replica?: string;
 }
 export interface SyncOptions {
-  anchorIssuer?: import('./lib/checkpoints').CheckpointIssuer;
   access: Access;
   token: string;
   selection?: Selection;
   peer?: string;
   policyId?: string;
   unit?: string;
+  /**
+   * Seals each request and reply, the grant's `cipher` on the other side.
+   * A reply is sealed with the fresh `nonce` of its request, so a relay
+   * cannot answer a call with an older reply.
+   */
   key?: CryptoKey;
   direction?: 'push' | 'pull' | 'both';
   mode?: 'manual' | 'live';
   interval?: number;
   verify?(boundary: SyncBoundary): Awaitable<boolean>;
-  verifyAnchor?(anchor: unknown): Awaitable<boolean>;
-  compareAnchor?(
-    previous: unknown,
-    next: unknown,
-    evidence?: unknown[],
-  ): Awaitable<string>;
-  checkpointKey?: CryptoKey;
-  verifyRecovery?(
-    previous: Checkpoint | null,
-    next: SyncRecovery,
-  ): Awaitable<boolean>;
   allowReset?: boolean;
 }
 export interface SyncState {
@@ -873,7 +876,8 @@ export interface PeerSession extends SyncState {
   run(): Promise<void>;
   /**
    * Asks again for what this session refused, offers again what the
-   * uplink refused, then synchronizes.
+   * uplink refused, then synchronizes: up to 1,024 kept refusals of each
+   * direction, from where the last retry or session stopped.
    */
   retry(): Promise<void>;
   close(): Promise<void>;
@@ -980,7 +984,6 @@ export interface Synchronization {
    * itself. `EDETACHED` without an uplink.
    */
   retry(): Promise<void>;
-  anchor(): Promise<import('./lib/checkpoints').AnchorReceipt | null>;
   invokeContract(
     request: import('./lib/contract').InvokeContract,
   ): Promise<import('./lib/contract').InvocationReference>;
@@ -1072,7 +1075,6 @@ export type StorageRoute =
   | 'exportPage'
   | 'revisionNodes'
   | 'importPage'
-  | 'anchor'
   | 'editing'
   | 'invokeContract'
   | 'contractEvidence';
@@ -1107,10 +1109,6 @@ export function registerStorage(
       context: object,
       access: Access,
     ): Awaitable<boolean>;
-    resolveCheckpointKey?(
-      commitment: object,
-      context: object,
-    ): Awaitable<import('./lib/checkpoints').CheckpointIssuer | null>;
     publishBinary?(
       ref: BinaryReference,
       context: object,

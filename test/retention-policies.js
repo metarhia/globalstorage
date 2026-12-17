@@ -10,7 +10,6 @@ const {
   createMemoryFiles,
   generateKeys,
 } = require('..');
-const { periodOf } = require('../lib/checkpoints.js');
 const { retentionPlan } = require('../lib/retention.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
@@ -267,24 +266,15 @@ test('heads, merge bases and deletions survive every policy', async (t) => {
   }
 });
 
-test('audit validation passes after retention at every level', async (t) => {
+test('validation passes after retention', async (t) => {
   const schema = {
-    entities: {
-      doc: { strategy: 'versioned', retention: 'state', audit: true },
-    },
+    entities: { doc: { strategy: 'versioned', retention: 'state' } },
   };
   const db = await open({ memory: true, schema });
   t.after(() => db.close());
   const id = await db.insert({ n: 0 }, { entity: 'doc' });
   for (let n = 1; n < 10; n++) await db.update(id, { n });
   assert.equal((await db.describeHistory(id)).order.length, 1);
-  const now = Date.now();
-  const end = periodOf('year', now).end;
-  await db.seal(end);
-  for (const level of ['epoch', 'hour', 'day', 'month', 'year']) {
-    const { start } = periodOf(level, now);
-    assert.ok(await db.checkpoints.read(level, start), level);
-  }
   assert.equal((await db.validate()).valid, true);
 });
 

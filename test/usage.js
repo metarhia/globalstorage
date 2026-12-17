@@ -20,11 +20,9 @@ const text = (size) => 'x'.repeat(size);
 const populate = async (files) => {
   await files.write('records/ab', 'a.json', text(10));
   await files.write('revisions/ab/a', 'h.json', text(20));
-  await files.write('audit', 'tail.json', text(1));
-  await files.write('audit/blocks/cd', 'b.json', text(2));
-  await files.write('audit/periods', 'state.json', text(3));
-  await files.write('audit/periods/300/ab', '1.json', text(4));
-  await files.write('audit/periods/scan', '0.json', text(5));
+  await files.write('periods', 'state.json', text(3));
+  await files.write('periods/records/0', '1.json', text(4));
+  await files.write('staging', '0.json', text(5));
   await files.write('journal', '0.json', text(6));
   await files.write('keys', 'k.json', text(7));
   await files.write('state', 'meta.json', text(8));
@@ -46,8 +44,7 @@ const populate = async (files) => {
 const expected = {
   records: 10,
   revisions: 20,
-  audit: 3,
-  checkpoints: 7,
+  periods: 7,
   journals: 6,
   keys: 7,
   metadata: 8 + 9 + 18 + 19,
@@ -163,12 +160,11 @@ test('storage.usage on disk leaves nothing unrecognized', async (t) => {
   const id = await storage.insert({ ok: true });
   await storage.edit(id, { reserve: true });
   await storage.audit({ event: 'x' });
-  await storage.seal(Date.now() + 3600000).catch(() => {});
   const usage = await storage.usage();
   const { areas } = usage;
   assert.deepEqual(areas.unrecognized.paths, []);
   assert.ok(areas.records.observable > 0);
-  assert.ok(areas.audit.observable > 0);
+  assert.ok(areas.entries.observable > 0);
   assert.ok(areas.metadata.observable > 0);
   assert.ok(areas.records.allocated >= areas.records.observable);
   assert.equal(usage.total.partial, false);

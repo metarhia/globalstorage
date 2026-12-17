@@ -1,10 +1,13 @@
 import type {
+  EntryLog,
+  EntryReplay,
+  EntryValidation,
   LogEntry,
   LogHead,
   LogOptions,
   LogPage,
-  LogVerification,
 } from './entries';
+import type { EntryProofLink } from './periods';
 
 /**
  * Entries of a list another storage owns, as its `read` and `verify`
@@ -12,14 +15,14 @@ import type {
  * 2,048 entries in any order: a page and the skip paths that link it.
  */
 export interface LogCopyPage {
-  entries: readonly LogEntry[];
+  entries: readonly (LogEntry | EntryProofLink)[];
   head: LogHead;
 }
 
 export interface LogCopyStore {
   /** The trusted head, now stored. */
   readonly head: LogHead;
-  /** Entries the copy did not hold before. */
+  /** Newly available entries, including filled links. Links alone add zero. */
   readonly added: number;
   /** Stored entries that lost their content: only with `erasures`. */
   readonly erased: number;
@@ -39,7 +42,7 @@ export interface LogCopySize {
 export interface LogCopyRead {
   /** The stored entries of the asked window, ascending, with gaps. */
   readonly entries: LogEntry[];
-  /** Ranges of the window the copy lacks, ascending. */
+  /** Holes and positions with only a proof link, ascending. */
   readonly missing: LogRange[];
   readonly head: LogHead;
 }
@@ -50,7 +53,8 @@ export interface LogCopyRead {
  * under the newest head it was given, all of one history. A list is either
  * own or a copy, decided by its first write: `append` on a copy and `store`
  * on an own list fail with `EINVALID`. Locking, encryption and grants are
- * as in `EntryLog`; nothing stays in memory between calls.
+ * as in `EntryLog`; nothing stays in memory between calls. A copy of a
+ * ledger refuses `erase` and `drop` with `EINVALID` and takes no erasures.
  */
 export class EntryCopy {
   readonly entity: string;
@@ -67,11 +71,12 @@ export class EntryCopy {
    * stored one, `EUNTRUSTED` for an entry that fails its hash, digest,
    * period or links, or a new head not linked to the stored one,
    * `ELIMIT` for content over 512 KiB. Each changes nothing. The same
-   * entries again change nothing. `erased` is outside the hash: by
-   * default an erased entry never touches a stored one and only links a
-   * hole. With `erasures: true`, for pages of the
-   * owner only, it erases the stored one or is stored erased; an erased
-   * entry never gets content back. Needs `write`.
+   * entries again change nothing. Links keep positions until matching
+   * entries arrive and never replace an entry. An owner's erasure replaces
+   * a stored entry or link, or fills a hole. An erased entry never gets
+   * content back. `erased` is outside the hash, so a page from
+   * anyone else takes `erasures: false`: an erased entry then never
+   * touches a stored one and only links a hole. Needs `write`.
    */
   store(
     page: LogCopyPage,
@@ -87,30 +92,33 @@ export class EntryCopy {
   ): Promise<LogCopyRead>;
   /**
    * Up to `limit` stored entries (default 50, at most 1,024) before
-   * position `before`, newest first, skipping holes.
+   * position `before`, newest first, skipping holes and proof links.
    */
   scan(
     options?: LogOptions & { before?: number; limit?: number },
   ): Promise<LogPage>;
-  /** A stored entry by its operation id; `null` when not stored. */
+  /** A stored entry by operation id, null if absent or only a link. */
   find(operation: string, options?: LogOptions): Promise<LogEntry | null>;
+  /** As `EntryLog.replay`; `ENOTFOUND` names the first entry not held. */
+  replay(
+    validate: EntryValidation,
+    options?: LogOptions & { after?: number },
+  ): Promise<EntryReplay>;
   /**
    * Erases a stored entry here only. `ENOTFOUND` past the head or when the
    * copy does not hold it. Needs `delete`.
    */
   erase(seq: number, options?: LogOptions): Promise<boolean>;
   /**
-   * Removes the stored entries of a range, which becomes a hole, and
-   * returns how many went. The head stays. Needs `delete`.
+   * Removes entries and links in a range and counts the entries only.
+   * The head stays. Needs `delete`.
    */
   drop(range: LogRange, options?: LogOptions): Promise<number>;
   /**
-   * As `EntryLog.verify`; `ENOTFOUND` names the first entry of the path
-   * the copy does not hold.
+   * As `EntryLog.verify`. Stored links suffice with `links: true`.
+   * Otherwise `ENOTFOUND` names the first missing entry.
    */
-  verify(
-    options?: LogOptions & { from?: number; to?: number; hash?: string },
-  ): Promise<LogVerification>;
+  verify: EntryLog['verify'];
   /** Files and bytes of the copy's folder, operation index included. */
   size(options?: LogOptions): Promise<LogCopySize>;
   /**

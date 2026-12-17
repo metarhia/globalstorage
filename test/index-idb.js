@@ -452,3 +452,19 @@ test('IndexedDB apply keeps rows of another id in the slot', async (t) => {
   assert.ok(entries.rows.some((row) => row.value.id === foreign.id));
   assert.ok(!entries.rows.some((row) => row.value.id === IDS[0]));
 });
+
+test('an IndexedDB scan page reads a bounded share of the rows', async (t) => {
+  const ids = Array.from({ length: 5000 }, (_, i) => `other ${i}`);
+  const { idb } = await prepare(t, ids);
+  let pages = 0;
+  const observe = (read) => {
+    pages++;
+    return read();
+  };
+  const found = [];
+  for await (const id of idb.scanIds(KIND, { eq: ['none'] }, observe)) {
+    found.push(id);
+  }
+  assert.deepEqual(found, []);
+  assert.ok(pages >= 3, `${pages} pages`);
+});

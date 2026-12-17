@@ -17,8 +17,17 @@ because no migration or reader for earlier roots is provided.
   storage). Appends that wait for the record lock together share one
   commit across lists, each list and each call with its own result.
   Content over 512 KiB fails with `ELIMIT`. `verifyEntries`, `entryPath`
-  and `skipOf` check entries received from elsewhere. `entryLog` is now a
-  reserved entity name
+  and `skipOf` check entries received from elsewhere. `verify({ links: true })`
+  returns the proof links of `prove` without opening entry bodies.
+  `verifyEntries` accepts whole entries and links together, and refuses
+  given entries that reach a position by `prev` and by `skip` with two
+  entries (`Links to the entry differ`). A grant with `filter` or
+  `validate` fails on a list with `EACCESS`; the grant's signal ends a list
+  call, and a write asks the grant again in the record lock. A list whose
+  head is missing beside block 0 fails with `ECORRUPT` instead of reading
+  as empty; a first append that fills a block writes an empty head before
+  it, so a crash there leaves an empty list. `entryLog` is now a reserved
+  entity name
 - `storage.entryCopy(entity, scope)` keeps a copy of a list another storage
   owns, with holes: `store({ entries, head })` verifies a page and the skip
   paths that link it against the trusted head and the stored entries, and
@@ -26,52 +35,166 @@ because no migration or reader for earlier roots is provided.
   stored entries of a window and its `missing` ranges; `scan` goes back
   over stored entries across holes; `drop` frees a range; `remove`
   deletes the whole copy; `head`, `size`, `find`, `erase` and `verify` as
-  on an own list. A rewritten history fails with `EREWRITTEN`, an older
+  on an own list. A rewritten history fails with `EREWRITTEN`, also a page
+  whose `prev` or `skip` names another entry at a position than the stored
+  entries do by either link, an older
   head with `ECONFLICT`, a broken or unlinked entry with `EUNTRUSTED`,
-  content over 512 KiB with `ELIMIT`. Erased entries erase stored content
-  only with `store(page, { erasures: true })`, meant for pages of the
-  owner. A list is either own or a copy; `entryCopy` is now a reserved
+  content over 512 KiB with `ELIMIT`. A copy keeps proof links, reports
+  their positions as missing and fills them when matching entries arrive.
+  Erased entries erase stored content
+  unless a page is stored with `{ erasures: false }`, meant for pages from
+  anyone but the owner. A signed restart never changes the copy's history.
+  A list is either own or a copy. `entryCopy` is now a reserved
   entity name
-- Period hashes: `open({ periods: { node, signer, levels, from, to } })`
-  signs a record
-  `{ node, level, start, previous, root, count, signerVersion }` for each
-  5-minute UTC period with entries, over the newest entry of every list,
-  updating only the paths of lists marked as changed in a stored tree.
-  Hours, days, months and years merge the records below them, which then
-  go; levels come from `PERIOD_TABLE`. `log.prove(seq)` with
-  `verifyEntryProof`, `comparePeriodRecords` for records a client keeps,
-  and `storage.periods` with `records`, `children`, `advance`, `verify`,
-  `state` and `confirm`. A clock jump of more than a day, or a stop that
-  long, holds the periods until `confirm()`; events `periods` and `clock`.
-  `erase(seq, { mark })` needs the position of the later entry that asks
-  for the erasure, keeps it in place of the content and returns `'erased'`
-  or, before the hour of the entry is closed, `'marked'`; `restore(seq)`
-  takes a mark back. A locked key store signer holds a close until the
-  unlock, and `log.prove` answers `EBUSY` while a close is stopped
-  halfway. A key store signer without a version signs with the newest
-  version after a rotation; `storage.periods.keyHistory()` and
-  `keys.publicHistory(id)` give the public history of a signing key and
-  `verifyKeyHistory` checks it from a trusted version. Endorsements cover
-  when each version was created, by the time the periods trust and never
-  before the version before, and the lookup `publicKey(record, end)` takes
-  a version only for periods that end by the time the next one was
-  created. `verifyPeriodRecord(record, publicKey, { levels })` and
-  `verifyEntryProof` take the node's `levels` for that end and refuse a
-  record of a level outside them.
-  `verifyEntryProof` checks the content of an entry against its digest and
-  says in `proven` whether the entry or only its link was proven;
-  `comparePeriodRecords` refuses records of another node and records or
-  bodies that do not name the one before them as `previous`.
-  `periods.verify({ limit, cursor })` checks in steps that hold off closes
-  only while they run and go on after a restart. Storage usage counts
-  `periods/` as `checkpoints`. `periods` is now a reserved entity name
+- Period hashes: `open({ periods: { node, signer } })` signs a record
+  `{ node, seq, start, end, root, count, signerVersion, prev, skip }` for
+  each 5-minute UTC period with entries, over the newest entry of every
+  list, updating only the paths of lists marked as changed in a stored
+  tree. The records of a node are one list linked like entries, `prev` to
+  the record before and `skip` to record `skipOf(seq)`, and the node keeps
+  all of them in blocks of 16. A close writes at most one record file,
+  keeps a record saved before a crash and never rewrites a full block.
+  Verification problems name the affected record in `seq`.
+  `log.prove(seq)` with `verifyEntryProof`, and
+  `storage.periods` with `head`, `path(from, to)`, `advance`, `verify`,
+  `state` and `confirm`; `comparePeriodRecords(kept, path, { publicKey })`
+  checks the path from the newest record down to the one a client kept and
+  answers `same`, `extends`, `rollback`, `conflict` or `unverifiable`.
+  Readers refuse a record that ends more than an hour past their clock
+  (`now`). The trusted time moves at most a minute further than the
+  elapsed time (option `elapsed`, by default the system uptime in Node.js,
+  which counts a suspend, and `performance.now()` in a browser), and a
+  start more than a day after the time saved last holds the periods until
+  `confirm({ time })` names a time within a minute of the node's clock
+  (`ECLOCK` otherwise); events `periods` and `clock`. `erase(seq, { mark })` needs the position of the later
+  entry that asks for the erasure, keeps it in place of the content and
+  returns `'erased'`, or with period hashes `'marked'`: the first close an
+  hour after the 5-minute step of the call erases the entry, once a record
+  covers its period. Until then `restore(seq)` takes the mark back, and
+  `restoreUntil(seq)` gives the node time it works until; asking again
+  keeps the first mark, and the node lists the marks once after it opens.
+  A locked key
+  store signer holds a close until the unlock, and `log.prove` answers
+  `EBUSY` while a close is stopped halfway. A key store signer without a
+  version signs with the newest version after a rotation; the node keeps
+  its own key history, `storage.periods.keyHistory()`, in which each
+  version names `first`, the first record it signs, with a proof by its
+  own key, an endorsement by the version before while the key store holds
+  it, and `admin`, the signature of a present administrator of
+  `periods.admin` that `endorseNodeKey` makes and `periods.endorse(version,
+signature)` keeps in place of the one before. `admin` is a key, a list
+  of keys or a function, also async, that returns them when needed; a key
+  is a P-256 or Ed25519 `CryptoKey`, P-256 SPKI in base64url or `{ ed25519
+}` with the raw key, and `endorseNodeKey` and `signRestart` sign by the
+  kind of the private key. `verifyNodeKeys(history, { admin })` or `{
+trusted }` checks it, and its `publicKey(record)` takes a version only
+  for the records of the history's node from its `first` to the next
+  one's, and none when the history fails; with `seen`, the highest version
+  a reader saw, a history cut below it fails. A path whose key version
+  goes back is `unverifiable`. A replaced version signs no newest record
+  of a path (`publicKey(record, isNewest)`): its records count only below
+  a record of the next version.
+  A key in `admin` that fails to import throws a TypeError naming the
+  option, even if another key is valid.
+  `periods.notice(record)` stops closes and emits `rollback` for a signed
+  record of the node that it does not hold and that ends at most an hour
+  after the node's clock. `periods.openings()` keeps up
+  to 16 openings, giving priority to both sides of a drop in the head.
+  `signRestart` signs a restart at a record the node holds.
+  `periods.restart(restart)` saves the restart and resumes closes.
+  Retrying or reopening finishes this step after a crash. An earlier
+  restart cannot clear a later halt. `notice` ignores records above a
+  restart's sequence that ended by the administrator's time `at`.
+  A new `at` must follow the last restart, cover the newest and halting
+  records and be at most a minute ahead of the node's clock or of the
+  earliest time these allow (`ECLOCK`), so a restart is always possible.
+  `periods.restarts()` lists restarts oldest first.
+  `compareRecordReference(kept, { seq, hash }, path)` checks a record
+  another device names against the kept one, on a path that holds both
+  and may start at a newer record; a path that leaves the kept record
+  counts only with its newest record signed or `trusted`. With
+  `restarts` and `admin`,
+  both comparisons report the newest restart a present administrator
+  signed for this node at or below the conflict or rollback, ignoring
+  times more than an hour ahead of the reader. The `restart` field is a
+  hint for a person and never authorizes acceptance. Otherwise it is null.
+  `periods.verify()` checks every signature and names records above the
+  saved head. Each opening saves a random id with the state. Once another
+  opening saves there, `advance` fails with `EBUSY`, the `superseded`
+  event fires and the close saves nothing. `log.pin()` makes the record
+  of the open period keep the path of the list, and
+  `log.prove(seq, { record })` proves an entry by it. A ledger pins every
+  period it has entries in. `verifyEntryProof` checks the
+  content of an entry against its digest and says in `proven` whether the
+  entry or only its link was proven. A proof's entries must be the path
+  `entryPath` gives, with one entry at each position by both links, so a
+  record proves one entry at a position. `path` anchors the record below
+  a signed, `trusted` or `kept` one, and holds `kept` too when it is
+  given. `periods.verify({ limit, cursor })`
+  compares each stored record and its links with the entries, in steps
+  that hold off closes only while they run and go on after a restart;
+  each entry of a change list counts in `limit`.
+  Storage usage counts `periods/` as the area `periods`. `periods` is now a
+  reserved entity name
+- Change lists: with period hashes every write of a synchronized record
+  appends `{ id, revision }` under the operation `String(seq)` to the list
+  of entity `changes` in its scope, in the commit of the write; recovery
+  appends one a crash left out. `storage.changes(scope)` reads, proves and
+  verifies them and refuses `append` and `erase` with `EINVALID`. Entity
+  option `changes: false` keeps an entity out. `evict` refuses a record a
+  change list names, and period hashes no longer start on a storage with
+  records (`ECONFLICT`). `periods.verify()` compares the change lists with
+  the stored records; a problem names the record in `id`. `changes` is now
+  a reserved entity name
+- The audit chain and the signed checkpoints are gone: `lib/chain.js`,
+  `lib/checkpoints.js`, `openChain`, `Checkpoints`, `storage.chain`,
+  `storage.checkpoints`, `storage.seal`, the entity option `audit` (now
+  refused with `ESCHEMA`), the storage options `audit`, `checkpoints`,
+  `checkpointSigner` and `retention`, the `audit` and `audited` fields of a
+  record's meta and the sync anchors (the `anchor` route, `sync.anchor`,
+  `anchor` in a boundary and in a recovery, `resolveCheckpointKey`). Period
+  hashes and change lists prove what a node holds. `validate({ signal })`
+  checks every revision node and returns `{ valid }` or
+  `{ valid: false, reason }`. Storage usage has no `audit` or `checkpoints`
+  area; `entries` and `periods` hold their lists
+- `storage.audit(data, { scope, operation })` appends an application event
+  to the system list `audit` of `scope` and returns the entry; the same
+  `operation` returns the stored entry. `storage.auditLog(scope)` reads it.
+  Audit events are never erased and must hold no personal data
+- Contract calls are entries: `storage.invocations(contract)` lists every
+  call with `status` `ok`, `conflict` or `failed`. A committed call writes
+  its entry after the write of its target commits, from the evidence in
+  the write's intent, and recovery appends an entry a crash cut off, so an
+  entry never names a write that did not commit. `execute` returns
+  `entry` (`{ seq, hash }`), the `contractEvidence` route answers
+  `{ entry, proof }` once a record covers the entry or `{ pending: true }`,
+  and
+  `SmartContract.verifyEvidence(packet, reference, trust, output)` checks
+  them against the node's period records. Only a contract call adds an
+  entry: the storage has no public method that commits a result or a
+  failure
+- Entry lists are named by the node that orders them, the `node` of
+  `periods` or '': the start of a list is a digest of entity, scope and
+  node, `entryCopy(entity, scope, node)` names the owner and
+  `verifyEntries` takes `node`. With `head`, `append` stores 1 to 16 entries
+  alone, all or none. `validate` requires `head` and runs once before the
+  record lock. A different head at either check gives `EPRIOR`.
+  If the list holds all the operations, it returns their entries before
+  either check. If it holds only some, the call fails with `ECONFLICT`.
+  `replay(validate, { after })` runs the same check on each stored entry
+  of a list or a copy.
+  Entity option `ledger: true` for a `log`: every append names its head,
+  and `erase`, and on a copy `erase`, `drop` and erasures from pages, are
+  refused
 - Node keeps indexes of a file storage in page files under `indexes/`,
   saved by checkpoints and caught up from the journal after a crash,
   instead of building them in memory on the first query of every open. A
   build sorts the rows (in files when they do not fit in memory) and
   writes each page once; checkpoints wait for 1,024 changed pages, 2,048
   commits, half of the journal or a minute. `FileSystem.write` and
-  `remove` take `durable: false`. Storage usage has an `entries` area
+  `remove` take `durable: false`. Storage usage has an `entries` area. A
+  scan page of an index on disk or in IndexedDB reads about 4,096 rows of
+  any index at most, however few of them match
 - A pull or a push goes on past a record refused for what it carries and
   lists it without its content, by direction: `sync.refused(query)`,
   `sync.dismiss(id, direction)`, `sync.retry()`, `PeerSession#retry()`, a
@@ -81,7 +204,15 @@ because no migration or reader for earlier roots is provided.
   change of a listed record travels whole, not as a delta. Retention keeps
   the history of a record the uplink refused. A differing
   received immutable record is now `EIMMUTABLE`, and concurrent signed
-  versions are `EACCESS` under `snapshot` too
+  versions are `EACCESS` under `snapshot` too. A page looks up the refused
+  entries of its own records, not the whole list. A session asks again for
+  up to 1,024 entries of each direction from one listing, from where the
+  last stopped, and in turn for all of them
+- A sealed sync call carries a fresh `nonce` that seals its reply, so a
+  relay cannot answer a call with an older reply (`ECIPHER`). Both sides
+  need this version
+- An encrypted binary namespace keeps the plaintext SHA-256 as the name
+  of a sealed binary and its readable chunk digests, as documented
 - A received or joined record time more than one day ahead of the device
   clock is `ECLOCK`; a store whose saved clock is beyond that, or invalid,
   opens with the device time instead of failing with `ECORRUPT`, and an
@@ -110,7 +241,10 @@ because no migration or reader for earlier roots is provided.
 - `collectBinary(namespace, { draftsBefore })` and `binary.gc` also remove
   drafts last written before that time that no handle holds open, and list
   them in `drafts`; with `references: []` only drafts, without reading the
-  records. A draft receipt keeps the time of its last write
+  records. A draft receipt keeps the time of its last write. A draft is
+  checked for bytes its receipt leaves out after the storage opens, not at
+  every `open`: one `open` reads at most 64 MiB of them, and the next goes
+  on until the body's end
 - A store opened without any commit keeps its indexes current from the
   first write, so its first query no longer rebuilds them from every
   record. A full record scan, an index rebuild among them, reads each

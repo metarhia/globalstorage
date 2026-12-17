@@ -20,8 +20,8 @@ const fill = async (log, from, count, text = 'message') => {
 };
 
 // The folder of a list, as `lib/entries.js` names it
-const listFolder = async (files, entity, scope) => {
-  const parts = canonical([entity, scope]);
+const listFolder = async (files, entity, scope, node = '') => {
+  const parts = canonical([entity, scope, node]);
   const text = `gs:entry:list:1\n${parts}`;
   const slot = createHash('sha256').update(text).digest('hex');
   return `entries/${slot.slice(0, 2)}/${slot}`;

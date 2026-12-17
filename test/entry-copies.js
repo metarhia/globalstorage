@@ -4,6 +4,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, Permissions, entryPath } = require('..');
+const { digest, skipOf, verifyEntries } = require('..');
+const { entryGenesis, entryHash } = require('../lib/entries.js');
+const { entryList, entryProofLink } = require('../lib/entries.js');
+const { generateKeys, periodHash, verifyEntryProof } = require('..');
+const { sign } = require('../lib/crypto.js');
+const { leafHash } = require('../lib/merkle.js');
 const { crashed, crashable } = require('./utils/crash.js');
 const { fill, listFolder } = require('./utils/entries.js');
 
@@ -113,6 +119,95 @@ const headOf = (entry) => ({
   period: entry.period,
 });
 
+test('links join a copy and content comes later', async (t) => {
+  const log = await source(t, 40, { schema: secret });
+  const disk = await crashable();
+  const device = await openMemory(t, { files: disk.files, schema: secret });
+  await device.keys.loadOrCreate('data', 'data');
+  const copy = device.entryCopy('Message', 'room');
+  const page = await log.read();
+  const first = page.entries[0];
+  await copy.store({ entries: [first], head: headOf(first) });
+  const path = await log.verify({ links: true });
+  const { head } = page;
+  const last = page.entries.at(-1);
+  const entries = [last, ...path.entries];
+  assert.deepEqual(await copy.store({ entries, head }), {
+    head,
+    added: 1,
+    erased: 0,
+  });
+  const again = await openMemory(t, {
+    files: (await crashable(disk.disk)).files,
+    schema: secret,
+  });
+  const held = again.entryCopy('Message', 'room');
+  assert.deepEqual(await held.read(), {
+    head,
+    entries: [first, last],
+    missing: [{ first: 2, last: 39 }],
+  });
+  assert.deepEqual((await held.scan({ limit: 2 })).entries, [last, first]);
+  const link = path.entries[1];
+  assert.equal(await held.find(link.operation), null);
+  assert.deepEqual(await held.verify({ links: true }), path);
+  await assert.rejects(held.verify(), { code: 'ENOTFOUND' });
+  const replayed = [];
+  const replay = () => held.replay((entry) => replayed.push(entry.seq));
+  await assert.rejects(replay(), { code: 'ENOTFOUND', message: /Entry 2 / });
+  assert.deepEqual(replayed, [1]);
+  const entry = page.entries[link.seq - 1];
+  const forged = { ...entry, content: 'other' };
+  for (const items of [[forged], [link, forged], [forged, entry, link]]) {
+    await assert.rejects(held.store({ entries: items, head }), {
+      code: 'EUNTRUSTED',
+    });
+  }
+  assert.equal(await held.find(link.operation), null);
+  const filled = await held.store({ entries: [link, entry], head });
+  assert.equal(filled.added, 1);
+  assert.equal((await held.store({ entries, head })).added, 0);
+  assert.deepEqual(await held.find(link.operation), entry);
+  assert.equal((await held.store(page)).added, 37);
+  assert.deepEqual((await held.read()).entries, page.entries);
+  assert.equal((await replay()).valid, true);
+});
+
+test('only an erasure can erase a link or its content', async (t) => {
+  const log = await source(t, 5);
+  const { head, entries } = await log.read();
+  const [one, two, three, four, five] = entries;
+  const links = (await log.verify({ links: true })).entries.reverse();
+  const device = await openMemory(t);
+  const copy = device.entryCopy('Message', 'room');
+  const store = (items, erasures = true) =>
+    copy.store({ head, entries: items }, { erasures });
+  await assert.rejects(store([{ ...links[4], erased: true }]), TypeError);
+  assert.equal((await store(links)).added, 0);
+  assert.deepEqual((await copy.read()).missing, [{ first: 1, last: 5 }]);
+  assert.equal((await store([one, links[0], links[1], two])).added, 2);
+  for (let seq = 1; seq <= 4; seq++) await log.erase(seq, { mark: 5 });
+  const gone = (await log.read()).entries;
+  await store([...gone, ...links, three], false);
+  assert.deepEqual((await copy.read()).entries, [one, two, three, five]);
+  await store([...links, ...gone, one, four]);
+  await store(entries);
+  assert.deepEqual((await copy.read()).entries, gone);
+});
+
+test('a copy drops links without counting them as entries', async (t) => {
+  const log = await source(t, 4);
+  const device = await openMemory(t);
+  const copy = device.entryCopy('Message', 'room');
+  const path = await log.verify({ links: true });
+  const head = await log.head();
+  await copy.store({ head, entries: path.entries });
+  assert.equal(await copy.erase(1), true);
+  assert.equal((await copy.find('op-0')).erased, true);
+  assert.equal(await copy.drop({ first: 1, last: 4 }), 1);
+  await assert.rejects(copy.verify({ links: true }), { code: 'ENOTFOUND' });
+});
+
 test('a copy refuses stale, rewritten, forged, unlinked pages', async (t) => {
   const log = await source(t, 120);
   const fork = await source(t, 100);
@@ -169,7 +264,131 @@ test('a copy refuses stale, rewritten, forged, unlinked pages', async (t) => {
   assert.equal((await held(copy)).length, before.length + stored.added);
 });
 
-test('erased entries erase a copy only with the option', async (t) => {
+// Entries 1 to 7 made by hand, as a lying node would: entry 6 skips to
+// `other`, another entry 3 than the one entries 4 and 5 follow
+const forkedRoutes = async (list) => {
+  const genesis = await entryGenesis(list);
+  const make = async (seq, prev, skip, text) => {
+    const salt = seq.toString(16).padStart(32, '0');
+    const content = { text };
+    const sealed = await digest('gs:entry:content:1', [salt, content]);
+    const operation = `op-${seq}`;
+    const fields = { seq, period: 0, prev, skip, digest: sealed, hash: '' };
+    const entry = { ...fields, operation, salt, content, erased: false };
+    return { ...entry, hash: await entryHash(entry) };
+  };
+  const hashes = [genesis];
+  const entries = [];
+  let other = null;
+  for (let seq = 1; seq <= 7; seq++) {
+    const position = skipOf(seq);
+    let skip = position === 0 ? genesis : hashes[position];
+    if (seq === 3) other = await make(3, hashes[2], skip, 'other');
+    if (seq === 6) skip = other.hash;
+    const entry = await make(seq, hashes[seq - 1], skip, `entry ${seq}`);
+    hashes.push(entry.hash);
+    entries.push(entry);
+  }
+  return { entries, other };
+};
+
+test('one head cannot name two entries at one position', async (t) => {
+  const list = { entity: 'Message', scope: 'room', node: 'node-1' };
+  const { entries, other } = await forkedRoutes(list);
+  const [, , e3, e4, e5, e6, e7] = entries;
+  const headOf7 = { seq: 7, hash: e7.hash, period: 0 };
+  const options = { hash: e7.hash, ...list };
+  // Each route alone is a path from the head; one path with both is not
+  const both = await verifyEntries([e7, e6, e5, e4, e3], options);
+  assert.equal(both.reason, 'Links to the entry differ');
+  assert.equal(both.seq, 3);
+  assert.equal((await verifyEntries([e7, e6, other], options)).valid, true);
+  assert.equal((await verifyEntries([e7, e6, e5, e4], options)).valid, true);
+  const device = await openMemory(t);
+  const copy = device.entryCopy('Message', 'room', 'node-1');
+  await copy.store({ entries: [e7, e6], head: headOf7 });
+  const below = { entries: [e5, e4, e3], head: headOf7 };
+  await assert.rejects(copy.store(below), {
+    code: 'EREWRITTEN',
+    message: /links to 3 differ/,
+  });
+  const whole = { entries: [e7, e6, e5, e4, e3], head: headOf7 };
+  const second = await openMemory(t);
+  const together = second.entryCopy('Message', 'room', 'node-1');
+  await assert.rejects(together.store(whole), { code: 'EREWRITTEN' });
+  // A copy that holds entry 3 from an earlier head refuses a skip past it
+  const third = await openMemory(t);
+  const earlier = third.entryCopy('Message', 'room', 'node-1');
+  const headOf5 = { seq: 5, hash: e5.hash, period: 0 };
+  await earlier.store({ entries: entries.slice(0, 5), head: headOf5 });
+  await assert.rejects(earlier.store({ entries: [e7, e6], head: headOf7 }), {
+    code: 'EREWRITTEN',
+    message: /entry 6 skips to another entry/,
+  });
+  assert.equal((await earlier.head()).seq, 5);
+});
+
+test('a record proves one entry at a position', async () => {
+  const list = { entity: 'Message', scope: 'room', node: 'node-1' };
+  const { entries, other } = await forkedRoutes(list);
+  const [, , e3, e4, e5, e6, e7] = entries;
+  const keys = await generateKeys('sign');
+  const { folder } = entryList(
+    { name: 'Message', encrypt: '' },
+    'room',
+    'node-1',
+  );
+  const slot = folder.slice(folder.lastIndexOf('/') + 1);
+  const signed = async (head) => {
+    const body = {
+      node: 'node-1',
+      seq: 1,
+      start: 0,
+      end: 300000,
+      root: await leafHash(`list:${slot}`, head.hash),
+      count: 1,
+      signerVersion: 1,
+      prev: '0'.repeat(64),
+      skip: '0'.repeat(64),
+    };
+    const hash = await periodHash(body);
+    const signature = await sign(keys.privateKey, 'gs:period:2', hash);
+    return { ...body, signature };
+  };
+  const record = await signed(e7);
+  const proofOf = (links, top = record) => ({
+    entity: 'Message',
+    scope: 'room',
+    entries: links.map(entryProofLink),
+    index: 0,
+    path: [],
+    record: top,
+  });
+  const trust = { publicKey: keys.publicKey };
+  // Only the path `entryPath` gives counts: here the skip route
+  assert.deepEqual(entryPath(7, 3), [7, 6, 3]);
+  const routes = proofOf([e7, e6, e5, e4, e3]);
+  const byPrev = await verifyEntryProof(routes, { ...trust, entry: e3 });
+  assert.equal(byPrev.reason, 'Not the entry path');
+  const bySkip = await verifyEntryProof(proofOf([e7, e6, other]), {
+    ...trust,
+    entry: other,
+  });
+  assert.equal(bySkip.valid, true);
+  // Both links of an entry on the path name one entry
+  const salt = 'f'.repeat(32);
+  const content = { text: 'fork' };
+  const sealed = await digest('gs:entry:content:1', [salt, content]);
+  const fields = { seq: 4, period: 0, prev: e3.hash, skip: other.hash };
+  const link = { ...fields, digest: sealed, hash: '', operation: 'op-4' };
+  const fork = { ...link, hash: await entryHash(link) };
+  assert.notEqual(fork.hash, e4.hash);
+  const split = proofOf([fork, e3], await signed(fork));
+  const differs = await verifyEntryProof(split, { ...trust, entry: e3 });
+  assert.equal(differs.reason, 'Links to the entry differ');
+});
+
+test('erased entries erase a copy unless another sent them', async (t) => {
   const log = await source(t, 64);
   const device = await openMemory(t);
   const copy = device.entryCopy('Message', 'room');
@@ -177,11 +396,11 @@ test('erased entries erase a copy only with the option', async (t) => {
   await log.erase(10, { mark: 64 });
   await log.erase(20, { mark: 64 });
   const page = await serve(log, { after: 0, limit: 64 });
-  const kept = await copy.store(page);
+  const kept = await copy.store(page, { erasures: false });
   assert.deepEqual([kept.added, kept.erased], [0, 0]);
   const before = await copy.read({ before: 11, limit: 1 });
   assert.deepEqual(before.entries[0].content, { text: 'message 9' });
-  const erased = await copy.store(page, { erasures: true });
+  const erased = await copy.store(page);
   assert.deepEqual([erased.added, erased.erased], [0, 2]);
   const after = await copy.read({ before: 11, limit: 1 });
   assert.equal(after.entries[0].erased, true);
@@ -191,7 +410,8 @@ test('erased entries erase a copy only with the option', async (t) => {
   const content = (await log.read({ after: 0, limit: 64 })).entries;
   const device2 = await openMemory(t);
   const other = device2.entryCopy('Message', 'room');
-  const linked = await other.store({ entries: content, head: page.head });
+  const sent = { entries: content, head: page.head };
+  const linked = await other.store(sent, { erasures: false });
   assert.equal(linked.added, 62);
   assert.deepEqual((await other.read({ after: 0, limit: 64 })).missing, [
     { first: 10, last: 10 },

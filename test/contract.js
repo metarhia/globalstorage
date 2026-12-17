@@ -66,7 +66,7 @@ test('reader bounds concurrent reads and enforces grants', async (t) => {
   await assert.rejects(reader.get(id), { code: 'EACCESS' });
 });
 
-test('contract conflicts leave only minimal audit evidence', async (t) => {
+test('a contract conflict is an entry of its calls', async (t) => {
   const storage = await setup();
   t.after(() => storage.close());
   const target = await storage.insert({ count: 0 }, { entity: 'Item' });
@@ -90,9 +90,11 @@ test('contract conflicts leave only minimal audit evidence', async (t) => {
   resume.resolve();
   await assert.rejects(pending, { code: 'ECONFLICT' });
   assert.deepEqual(await storage.get(target), { count: 0 });
-  const { data } = await storage.chain.readBlock(
-    (await storage.chain.head()).hash,
-  );
-  assert.equal(data.status, 'conflict');
-  assert.equal(data.error, undefined);
+  const { entries } = await storage.invocations(hash).read();
+  assert.equal(entries.length, 1);
+  const { content } = entries[0];
+  assert.equal(content.status, 'conflict');
+  assert.equal(content.target, target);
+  assert.equal(content.result, undefined);
+  assert.equal(content.error, undefined);
 });

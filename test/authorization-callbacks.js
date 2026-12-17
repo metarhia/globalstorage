@@ -90,13 +90,11 @@ test('draft.seal publishes only when authorize returns true', async (t) => {
   assert.deepEqual(published, [expected, expected]);
 });
 
-const boundaryUnit = (anchor) => {
+const boundaryUnit = () => {
   const boundary = {
     replica: crypto.randomUUID(),
     epoch: crypto.randomUUID(),
     seq: 0,
-    anchor,
-    evidence: [],
   };
   return {
     globalstorage: {
@@ -106,9 +104,9 @@ const boundaryUnit = (anchor) => {
   };
 };
 
-const attachWith = async (t, anchor, options) => {
+const attachWith = async (t, options) => {
   const storage = await open({ memory: true });
-  const socket = new Connection(boundaryUnit(anchor));
+  const socket = new Connection(boundaryUnit());
   socket.open();
   t.after(async () => {
     await storage.sync.detach();
@@ -125,48 +123,11 @@ const attachWith = async (t, anchor, options) => {
 
 test('sync trusts a peer only when verify returns true', async (t) => {
   for (const { name, verdict } of DENIALS) {
-    const { attached } = await attachWith(t, null, { verify: verdict });
+    const { attached } = await attachWith(t, { verify: verdict });
     const { value, error } = attached;
     const isSuspended = value?.reason === 'identity';
     assert.ok(error === rejection || isSuspended, name);
   }
-  const { attached } = await attachWith(t, null, { verify: allow });
+  const { attached } = await attachWith(t, { verify: allow });
   assert.equal(attached.value.status, 'active');
-});
-
-test('sync keeps an anchor only when verifyAnchor returns true', async (t) => {
-  const anchor = { signature: 'anchor' };
-  const compareAnchor = () => 'same';
-  for (const { name, verdict } of DENIALS) {
-    const options = { compareAnchor, verifyAnchor: verdict };
-    const { attached } = await attachWith(t, anchor, options);
-    const { value, error } = attached;
-    const isSuspended = value?.reason === 'unverified';
-    assert.ok(error === rejection || isSuspended, name);
-  }
-  const options = { compareAnchor, verifyAnchor: allow };
-  const { attached } = await attachWith(t, anchor, options);
-  assert.equal(attached.value.status, 'active');
-});
-
-test('sync recovers only when verifyRecovery returns true', async (t) => {
-  const anchor = { signature: 'anchor' };
-  const recovery = { approve: true, anchor: { signature: 'next' } };
-  const unverified = async (verifyRecovery) => {
-    const options = {
-      compareAnchor: () => 'same',
-      verifyAnchor: () => false,
-      verifyRecovery,
-    };
-    const { storage, attached } = await attachWith(t, anchor, options);
-    assert.equal(attached.value.reason, 'unverified');
-    return storage;
-  };
-  for (const { name, verdict } of DENIALS) {
-    const storage = await unverified(verdict);
-    const { error } = await settle(storage.sync.recover(recovery));
-    assert.ok(error === rejection || error?.code === 'EACCESS', name);
-  }
-  const storage = await unverified(allow);
-  await storage.sync.recover(recovery);
 });

@@ -737,7 +737,16 @@ test('tree hash checks chunk sizes, options and recovery', async (t) => {
   await sameId.close();
   const bodies = `binaries/${namespace}/bodies`;
   await files.binary.write(bodies, id, 0, bytes);
-  const reopened = await binary.open({ namespace, id, existing: true });
+  // Writes keep the receipt, so only a crash leaves bytes it leaves out: a
+  // draft is recovered once after the files are opened
+  const same = await binary.open({ namespace, id, existing: true });
+  assert.deepEqual(same.recovery, { checked: 0, confirmed: 0, bytes: 0 });
+  await same.close();
+  await binary.close();
+  await files.close();
+  const restarted = await openFiles(root);
+  const after = new BinaryStore(restarted);
+  const reopened = await after.open({ namespace, id, existing: true });
   assert.deepEqual(reopened.recovery, {
     checked: 2,
     confirmed: 2,
@@ -746,8 +755,44 @@ test('tree hash checks chunk sizes, options and recovery', async (t) => {
   const ref = await reopened.seal();
   assert.equal(ref.digest, manifest.digest);
   await reopened.close();
+  await after.close();
+  await restarted.close();
+});
+
+test('each open recovers a bounded part of a sparse draft', async (t) => {
+  const root = await useTemp(t);
+  const namespace = 'media';
+  const chunkSize = 4 * 1024 * 1024;
+  const count = 20;
+  const last = new Uint8Array(chunkSize).fill(7);
+  const chunks = [];
+  for (let i = 1; i < count; i++) chunks.push(hash(Uint8Array.of(i)));
+  chunks.push(hash(last));
+  const digest = hash(Uint8Array.of(0));
+  const size = count * chunkSize;
+  const manifest = { hash: 'sha256', size, chunkSize, digest, chunks };
+  const files = await openFiles(root);
+  const binary = new BinaryStore(files);
+  const draft = await binary.open({ namespace, manifest });
+  const { id } = draft;
+  await draft.write(last, (count - 1) * chunkSize);
+  await draft.close();
   await binary.close();
   await files.close();
+  // The holes read as zeros and confirm nothing; an open after a restart
+  // reads 64 MiB of them at most, and the next one goes on
+  const restarted = await openFiles(root);
+  const after = new BinaryStore(restarted);
+  const checked = [];
+  for (let i = 0; i < 3; i++) {
+    const reopened = await after.open({ namespace, id, existing: true });
+    checked.push(reopened.recovery.checked);
+    assert.equal(reopened.recovery.confirmed, 0);
+    await reopened.close();
+  }
+  assert.deepEqual(checked, [16, 3, 0]);
+  await after.close();
+  await restarted.close();
 });
 
 test('media ranges and cancellation keep reader protection', async (t) => {

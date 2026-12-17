@@ -21,6 +21,23 @@ export interface PublicKeys<P extends KeyPurpose = KeyPurpose> {
 export type ImportedKeys<P extends KeyPurpose> = P extends 'data'
   ? { secretKey: CryptoKey | KeyMaterial }
   : { publicKey: CryptoKey | KeyMaterial; privateKey: CryptoKey | KeyMaterial };
+/** A signing key pair the caller holds. */
+export interface Signer {
+  keyId: string;
+  version?: number;
+  publicKey: CryptoKey;
+  privateKey: CryptoKey;
+}
+/**
+ * A key of the key store, loaded for each signature; fails with ELOCKED
+ * while the store is locked. Without `version` the newest one signs.
+ */
+export interface KeySigner {
+  keyId: string;
+  version?: number;
+  publicKey?: CryptoKey;
+  privateKey?: undefined;
+}
 /**
  * One version of a signing key as anyone may see it. From version 2 on,
  * the version before signs the link of both versions, their public keys
@@ -60,14 +77,14 @@ export interface KeyHistoryCheck {
     endorsed: boolean;
   }[];
   /**
-   * The key of a period record's `signerVersion` among the endorsed
-   * versions, null for another; pass it as `publicKey` to the period checks.
-   * A version signs only periods that end, at `end`, by the time the next
-   * version in the history was created, as every period the node closed
-   * with it does; so false for a period still open then, and without
-   * `end`. A later version may sign an earlier period. A version the
-   * history leaves out bounds nothing: keep the newest endorsed version as
-   * `trusted`, so a history without it is refused.
+   * The key of `record.signerVersion` among the endorsed versions, null
+   * for another, for something signed by the time `end`, in milliseconds:
+   * a version signs until the next version in the history was created, so
+   * false for a later `end` and without one. A later version may sign
+   * earlier. A version the history leaves out bounds nothing: keep the
+   * newest endorsed version as `trusted`, so a history without it is
+   * refused. Period records are not checked with it: their checks take
+   * the `publicKey` of `verifyNodeKeys`, which bounds a version by records.
    */
   publicKey(
     record: { signerVersion?: number },
@@ -75,8 +92,9 @@ export interface KeyHistoryCheck {
   ): Promise<CryptoKey | null | false>;
 }
 /**
- * Checks a history a node gives from a version the caller kept, forward
- * to the newest and back to the oldest. Works in Node.js and browsers.
+ * Checks the public history of a `sign` key, as `keys.publicHistory(id)`
+ * gives it, from a version the caller kept, forward to the newest and back
+ * to the oldest. Works in Node.js and browsers.
  */
 export function verifyKeyHistory(
   history: unknown,

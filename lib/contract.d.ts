@@ -1,5 +1,6 @@
-import type { CheckpointProof, CheckpointIssuer } from './checkpoints';
 import type { Access, Storage } from '../globalstorage';
+import type { LogEntry } from './entries';
+import type { EntryProof, PeriodTrust } from './periods';
 
 export interface ContractOptions {
   name: string;
@@ -64,25 +65,21 @@ export interface InvokeContract<I = unknown> {
   /** As in `ExecuteOptions`: a retry must pass it. */
   expected?: string;
 }
+/** A call and the entry of `storage.invocations(contract)` that keeps it. */
 export interface InvocationReference {
   target: string;
   contract: string;
   invocation: string;
   revision: string;
-  block: string;
+  entry: { seq: number; hash: string };
 }
+/**
+ * The call's entry with its content and its proof by the newest closed
+ * period; `pending` until a period covers it.
+ */
 export interface InvocationPacket {
-  signature: string;
-  proof: CheckpointProof;
-  receipt: InvocationReference & {
-    protocol: 1;
-    chain: string;
-    signer: string;
-    version: string | number;
-    status: 'ok';
-    result: string;
-    timestamp: number;
-  };
+  entry: LogEntry;
+  proof: EntryProof;
 }
 export type EvidenceResponse = InvocationPacket | { pending: true };
 export interface ContractAuthorization {
@@ -97,10 +94,14 @@ export class SmartContract<I = unknown, O = unknown> {
   readonly name: string;
   readonly version: string | number;
   readonly hash: string;
+  /**
+   * The packet's entry names the reference and, given `output`, its result,
+   * and its proof checks with the node's key or a trusted record.
+   */
   static verifyEvidence(
     packet: EvidenceResponse,
     reference: InvocationReference,
-    issuer: CheckpointIssuer,
+    issuer: PeriodTrust,
     output?: unknown,
   ): Promise<boolean>;
   static register<I, O>(
@@ -130,7 +131,7 @@ export class SmartContract<I = unknown, O = unknown> {
   ): Promise<{
     result: O;
     revision: string;
-    block: string;
+    entry: { seq: number; hash: string };
     evidence: InvocationEvidence;
   }>;
 }

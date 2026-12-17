@@ -18,7 +18,7 @@ const entities = {
   Broken: pageOf({ conflicts: { custom: 'broken' } }),
   Slow: pageOf({ conflicts: { custom: 'slow' } }),
   Doc: pageOf({ sync: 'snapshot' }),
-  Audited: pageOf({ audit: true }),
+  Audited: pageOf(),
   Secret: pageOf({ encrypt: 'data' }),
   Card: { fields: { title: 'string' } },
 };
@@ -206,7 +206,6 @@ test('manual and preferred resolutions write on the heads', async (t) => {
     { title: 'c' },
   );
   const { key, heads } = await db.conflict(id);
-  const auditBefore = (await db.metadata(id)).audit;
   await assert.rejects(db.resolve(id, { key, strategy: 'manual' }), {
     name: 'TypeError',
   });
@@ -222,7 +221,6 @@ test('manual and preferred resolutions write on the heads', async (t) => {
   assert.deepEqual(await db.get(id), { title: 'c', body: 'x', n: 1 });
   const meta = await db.metadata(id);
   assert.deepEqual(meta.heads, [head]);
-  assert.notEqual(meta.audit, auditBefore);
   assert.equal((await db.validate()).valid, true);
   const second = await branch(db, 'Page', { title: 'b' }, { title: 'c' });
   const conflict = await db.conflict(second.id);

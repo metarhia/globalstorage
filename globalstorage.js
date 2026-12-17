@@ -4,14 +4,6 @@ const { Storage, open } = require('./lib/storage.js');
 const { installStorageOwner, connectStorageOwner } = require('./lib/owner.js');
 const { attachStorageIo, serveStorageIo } = require('./lib/owner.js');
 const { Reference, Record, Collection } = require('./lib/views.js');
-const { Blockchain, openChain } = require('./lib/chain.js');
-const { Checkpoints, compareAnchor } = require('./lib/checkpoints.js');
-const {
-  verifyProof,
-  verifyInclusion,
-  verifyCheckpoint,
-  verifyReceipt,
-} = require('./lib/checkpoints.js');
 const { SmartContract, DataReader } = require('./lib/contract.js');
 const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');
 const { BinaryStore } = require('./lib/binary.js');
@@ -19,9 +11,9 @@ const { serveMedia } = require('./lib/media.js');
 const { Permissions } = require('./lib/permissions.js');
 const { verifyEntries, entryPath, skipOf } = require('./lib/entries.js');
 const periods = require('./lib/periods.js');
-const { PERIOD_TABLE, periodStart, periodEnd, periodHash } = periods;
-const { verifyPeriodRecord, verifyEntryProof } = periods;
-const { comparePeriodRecords } = periods;
+const { periodHash, verifyPeriodRecord, verifyEntryProof } = periods;
+const { comparePeriodRecords, compareRecordReference } = periods;
+const { verifyNodeKeys, nodeKeyLink, endorseNodeKey, signRestart } = periods;
 const { registerStorage } = require('./lib/sync.js');
 const { canonical, digest, createUuid } = require('./lib/format.js');
 const { compoundId } = require('./lib/format.js');
@@ -46,14 +38,6 @@ module.exports = {
   Reference,
   Record,
   Collection,
-  Blockchain,
-  openChain,
-  Checkpoints,
-  compareAnchor,
-  verifyProof,
-  verifyInclusion,
-  verifyCheckpoint,
-  verifyReceipt,
   SmartContract,
   DataReader,
   KeyStore,
@@ -64,13 +48,15 @@ module.exports = {
   verifyEntries,
   entryPath,
   skipOf,
-  PERIOD_TABLE,
-  periodStart,
-  periodEnd,
   periodHash,
   verifyPeriodRecord,
   verifyEntryProof,
   comparePeriodRecords,
+  compareRecordReference,
+  verifyNodeKeys,
+  nodeKeyLink,
+  endorseNodeKey,
+  signRestart,
   registerStorage,
   canonical,
   compoundId,

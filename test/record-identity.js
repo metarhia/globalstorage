@@ -288,8 +288,8 @@ test('string ids reach the disk as slot names and reopen', async (t) => {
   assert.deepEqual(await fs.readdir(path.dirname(root)), ['root']);
 });
 
-test('audited records with string ids are routed by slot', async (t) => {
-  const schema = { entities: { Note: { audit: true } } };
+test('records with string ids stay valid through every write', async (t) => {
+  const schema = { entities: { Note: {} } };
   const { storage } = await store(t, { schema });
   const ids = [
     compoundId('note', 'scope', 'a'),
@@ -303,11 +303,7 @@ test('audited records with string ids are routed by slot', async (t) => {
   for (const id of ids) await storage.insert({ id }, { id, entity: 'Note' });
   await storage.update(ids[0], { changed: true });
   for (const id of ids) {
-    const { audit } = await storage.metadata(id);
-    assert.ok(audit);
-    const block = await storage.chain.readBlock(audit);
-    assert.equal(block.data.id, id);
-    assert.equal(block.routing.id, id);
+    assert.equal((await storage.metadata(id)).id, id);
     assert.deepEqual(
       await storage.get(id),
       id === ids[0] ? { id, changed: true } : { id },

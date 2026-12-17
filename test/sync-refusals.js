@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, Permissions, registerStorage } = require('..');
+const { createMemoryFiles, createUuid } = require('..');
+const { RefusedRecords } = require('../lib/conflicts.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
@@ -97,6 +99,70 @@ test('a pull applies the rest and lists a refused record', async (t) => {
   await reopened.sync.sync();
   assert.deepEqual(await reopened.get(bad), { text: 'bad', bad: true });
   assert.deepEqual((await reopened.sync.refused()).items, []);
+});
+
+test('a page looks up its records, not every refused one', async () => {
+  const files = createMemoryFiles();
+  let lists = 0;
+  const list = (...args) => {
+    lists++;
+    return files.list(...args);
+  };
+  const refused = new RefusedRecords({ ...files, list });
+  const origin = { peer: 'uplink', source: 'uplink', direction: 'pull' };
+  const error = Object.assign(new Error('Refused'), { code: 'EACCESS' });
+  const ids = Array.from({ length: 40 }, () => createUuid());
+  const kept = ids.filter((id, i) => i % 4 === 0);
+  for (const id of kept) {
+    await refused.save({ id, entity: 'record', scope: 'room' }, error, origin);
+  }
+  const found = await refused.listed(ids, 'pull');
+  assert.deepEqual([...found], kept);
+  assert.equal((await refused.listed(ids, 'push')).size, 0);
+  assert.equal(lists, 0);
+});
+
+test('a session asks again for a part of the refusals in turn', async (t) => {
+  const { state, validate } = refusing();
+  const remote = await open({ memory: true, schema });
+  const memory = createMemoryFiles();
+  let listings = 0;
+  const list = (folder) => {
+    if (folder === 'refused') listings++;
+    return memory.list(folder);
+  };
+  const files = { ...memory, list };
+  const local = await open({ files, schema, validate });
+  const server = serve(remote);
+  t.after(async () => {
+    await server.service.close();
+    await Promise.all([local.close(), remote.close()]);
+  });
+  for (let i = 0; i < 1100; i++) await remote.insert({ bad: true }, room);
+  await attach(local, server);
+  await local.sync.sync();
+  const count = async () => {
+    let total = 0;
+    const query = { limit: 1000 };
+    do {
+      const page = await local.sync.refused(query);
+      total += page.items.length;
+      query.cursor = page.cursor;
+    } while (query.cursor !== null);
+    return total;
+  };
+  assert.equal(await count(), 1100);
+  // Each retry reads 1,024 of them from one listing a direction, and the
+  // next goes on
+  state.strict = false;
+  listings = 0;
+  await local.sync.retry();
+  assert.equal(listings, 2);
+  assert.equal(await count(), 76);
+  listings = 0;
+  await local.sync.retry();
+  assert.equal(listings, 2);
+  assert.equal(await count(), 0);
 });
 
 test('retry asks again, dismiss drops an entry', async (t) => {

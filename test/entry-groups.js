@@ -109,10 +109,12 @@ test('a commit of 256 lists keeps 64 writes open at most', async (t) => {
   const results = await Promise.all(calls);
   for (const result of results) assert.equal(result.head.seq, 20);
   assert.equal(open.most, 64);
-  assert.equal(events.filter((event) => event === 'head').length, 256);
-  // A bucket and a block for each list, then the heads
-  assert.equal(events.lastIndexOf('file'), 511);
-  assert.equal(events.indexOf('head'), 512);
+  assert.equal(events.filter((event) => event === 'head').length, 512);
+  // An empty head for each new list that fills a block, a bucket and a
+  // block for each list, then the heads
+  assert.equal(events.indexOf('file'), 256);
+  assert.equal(events.lastIndexOf('file'), 767);
+  assert.equal(events.indexOf('head', 256), 768);
 });
 
 test('a crash at each write of a shared commit of three lists', async () => {
@@ -405,6 +407,7 @@ test('appends to many lists go on while periods close and erase', async () => {
     schema,
     signer: { keyId: 'node', ...keys },
     now: () => clock.time,
+    elapsed: () => clock.time,
     periods: { node: 'node-1' },
   });
   const errors = [];
