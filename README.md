@@ -1120,7 +1120,9 @@ An encrypted namespace seals bytes and chunks, not names: a sealed binary
 and its manifest are named by the SHA-256 of the plaintext, and the
 manifest keeps its chunk digests readable. Whoever has the files can tell
 whether they hold a binary he knows. Leave out of encrypted namespaces the
-binaries whose bare existence must stay hidden.
+binaries whose bare existence must stay hidden. It is written in sectors of
+64 KiB: a draft bound to a manifest with several chunks below that size is
+refused with `ELIMIT`, and local callers should write whole sectors.
 
 Call `await storage.binary.estimate()` to query the browser origin's storage
 estimate or the Node filesystem's capacity. It returns
@@ -1449,17 +1451,31 @@ A peer that serves only byte ranges can register the unit with
 `registerStorage(host, storage, { permissions, unit, binaryOnly: true, methods })`,
 where `methods` lists only binary routes, for example `manifest`, `readRanges`
 and `release`.
+One grant holds at most `maxTransfers` binary handles at once (16 by default)
+across `prepare`, `readRanges`, `writeRanges` and `finish`, and a range
+transfer ends when it waits for its peer for `transferIdle` milliseconds
+(30,000 by default) and receives less than 64 KiB in them. Both are options of
+`registerStorage`, and both answer status 413. Transfers of all services leave
+`binary.reservedHandles` of the 256 handles of a storage (32 by default) to its
+local callers.
 The application grants access to each permitted binary reference and manages
 its connection lifetime. Await `close({ grace })` to drain inbound work.
 The worker uses the same manifest and range methods as the selected uplink.
 Each transfer carries its authorized byte ranges on one Metacom stream.
 An upload can send disjoint ranges that cross hash-chunk boundaries. The
-receiver tracks incomplete fragments separately until it verifies a whole chunk. Ordinary downloads retain confirmed ranges for
+receiver tracks incomplete fragments separately until it verifies a whole chunk.
+One transfer has at most 64 parts more than the manifest has chunks
+(`EPROTOCOL`), and a draft keeps at most 256 disjoint fragments and, with
+chunks below 64 KiB, 1,024 disjoint ranges (`ELIMIT`). Ordinary downloads retain confirmed ranges for
 resumption. Use `retainPartial: false` when a transient peer transfer must
 discard its incomplete local draft on failure.
 
-Uploads of one binary share a draft whatever grant sends them, so a
-transfer resumes under a new grant, and `prepare` answers no missing
+Uploads of one binary with one manifest share a draft whatever grant sends
+them, so a transfer resumes under a new grant. `writeRanges` and `finish` name
+the manifest by the digest in `prepared`. Another manifest of the same binary
+has a draft of its own, so a wrong one does not stop the right one, and a
+draft whose chunks match a manifest with the wrong digest is removed by its
+seal. Also `prepare` answers no missing
 ranges and `finish` publishes at once when the binary is already present.
 So whoever knows a digest can publish it under a write grant without its
 bytes. `permissions.grant(rules, { requireUpload: true })` closes that:

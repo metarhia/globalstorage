@@ -1111,6 +1111,13 @@ export function registerStorage(
      */
     methods: { [route in StorageRoute]?: string };
     unit?: string;
+    /** Binary handles one grant holds at once, 16 by default. */
+    maxTransfers?: number;
+    /**
+     * Milliseconds a range transfer waits for its peer for each 64 KiB
+     * before it fails with status 413, 30000 by default.
+     */
+    transferIdle?: number;
     authorizeContract?(
       request: import('./lib/contract').ContractAuthorization,
       context: object,

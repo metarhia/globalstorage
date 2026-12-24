@@ -16027,10 +16027,14 @@ const BINARY_CHUNK = 4 * 1024 * 1024;
 const BINARY_MAX_CHUNK = 16 * 1024 * 1024;
 const BINARY_MAX_CHUNKS = 16384;
 const BINARY_MAX_RANGES = 16384;
+const BINARY_MAX_FRAGMENTS = 256;
+const BINARY_SMALL_CHUNK = 64 * 1024;
+const BINARY_SMALL_RANGES = 1024;
 const BINARY_MAX_READ = 16 * 1024 * 1024;
 const BINARY_MAX_WRITE = 16 * 1024 * 1024;
 const BINARY_MAX_INFLIGHT = 64 * 1024 * 1024;
 const BINARY_MAX_HANDLES = 256;
+const BINARY_RESERVED_HANDLES = 32;
 const BINARY_MAX_OPERATIONS = 256;
 const BINARY_BLOCK = 1024 * 1024;
 const BINARY_HASHES = 4;
@@ -16041,6 +16045,9 @@ const BINARY_GC_OPTIONS = ['signal', 'references', 'draftsBefore'];
 const binaryMissing = () => codedError('ENOTFOUND', 'Binary is unavailable');
 
 const binaryBusy = () => codedError('EBUSY', 'Binary is in use');
+
+const binaryOverLimit = () =>
+  new RangeError('Binary in-flight byte limit exceeded');
 
 const binaryLocked = () => codedError('ELOCKED', 'Storage is locked');
 
@@ -16373,6 +16380,22 @@ const binaryAuthorize = async (authorize, ref, read) => {
 
 // Receipts are parsed afresh for each operation, so their ranges are not
 // shared with the caller
+// Every write saves the lists of a draft anew, so the disjoint pieces of
+// chunks, and disjoint chunks too small to outweigh a long list, are few.
+// A range that joins its neighbours is always taken
+const binaryCheckGaps = (before, after, limit) => {
+  if (after.length <= limit || after.length <= before.length) return;
+  throw codedError('ELIMIT', 'Binary draft has too many disjoint pieces');
+};
+
+// A write smaller than a sealed sector rewrites the sector and its redo
+// record, and the peer that sends a manifest chooses the size of the writes
+const binaryCheckSealed = ({ chunkSize, chunks }) => {
+  if (chunkSize >= BINARY_SMALL_CHUNK || chunks.length < 2) return;
+  const message = 'Binary chunks are too small for an encrypted namespace';
+  throw codedError('ELIMIT', message);
+};
+
 const binaryProgress = (receipt) => {
   const { size, length, ranges } = receipt;
   return { size, length, confirmed: binaryTotal(ranges), ranges };
@@ -16453,12 +16476,25 @@ const binaryRewind = (hashed, key, receipt, position) => {
   record.length = index * receipt.chunkSize;
 };
 
+// Errors of a seal whose chunks all match a manifest that names another
+// digest: no bytes can complete such a draft
+const refutals = new WeakSet();
+
+const isManifestRefuted = (error) => refutals.has(error);
+
+const binaryRefuted = () => {
+  const message = 'Binary content does not match its manifest';
+  const error = codedError('EINVALID', message);
+  refutals.add(error);
+  return error;
+};
+
 const binaryScanned = async (receipt, chunks, whole) => {
   const { hash, size, chunkSize, manifest } = receipt;
   const digest = whole?.digest('hex');
   if (manifest !== null) {
     if (whole === null || digest === manifest.digest) return manifest;
-    throw codedError('EINVALID', 'Binary content does not match its manifest');
+    throw binaryRefuted();
   }
   if (whole !== null) return { hash, size, chunkSize, digest, chunks };
   const isRoot = hash === 'tree' || chunks.length === 0;
@@ -16470,7 +16506,7 @@ const binaryScanned = async (receipt, chunks, whole) => {
 // several chunks the bytes after its running hash.
 const binaryScan = async (read, receipt, record, budget, signal) => {
   const { hash, size, chunkSize, manifest } = receipt;
-  const available = budget.available;
+  const available = budget.available('write');
   const pairedChunks = Math.floor(available / (2 * chunkSize));
   const block = Math.min(
     binaryBlockSize(chunkSize),
@@ -16495,56 +16531,59 @@ const binaryScan = async (read, receipt, record, budget, signal) => {
     else reads.push({ start, end, isHashed });
   }
   signal?.throwIfAborted();
-  if (reads.length === 0) return binaryScanned(receipt, chunks, whole);
   const readLength = ({ start, end }) => end - start;
-  let peak = 0;
-  let previous = 0;
-  for (const range of reads) {
-    const length = readLength(range);
-    const pair = previous + length;
-    peak = Math.max(peak, pair <= available ? pair : length);
-    previous = length;
-  }
-  const release = budget.reserve(peak);
   const readBlock = async (range) =>
     binaryComplete(await read(range), readLength(range));
-  const startRead = (range) => {
-    const pending = readBlock(range);
-    pending.catch(() => {});
-    return pending;
+  const startRead = (range, release) => {
+    const reading = readBlock(range);
+    reading.catch(() => {});
+    return { reading, release };
   };
-  let reading = null;
+  let current = null;
+  let following = null;
   try {
     for (let r = 0; r < reads.length; r++) {
       signal?.throwIfAborted();
-      reading ??= startRead(reads[r]);
-      const bytes = await reading;
-      reading = null;
+      if (following === null) {
+        const length = readLength(reads[r]);
+        const release = await budget.acquire('write', length, signal);
+        following = startRead(reads[r], release);
+      }
+      current = following;
+      following = null;
+      const bytes = await current.reading;
       signal?.throwIfAborted();
       const next = reads[r + 1];
-      if (next && bytes.byteLength + readLength(next) <= peak) {
-        reading = startRead(next);
-      }
+      // A block read ahead takes free bytes only: a scan that waited while
+      // it holds a block could wait for another one that does the same
+      const ahead = next ? budget.take('write', readLength(next)) : null;
+      if (ahead !== null) following = startRead(next, ahead);
       const { start, isHashed } = reads[r];
       if (whole !== null && start >= from) whole.update(bytes);
-      if (!isHashed) continue;
-      const digests = await binaryChunkDigests(bytes, receipt);
-      const first = start / chunkSize;
-      for (let i = 0; i < digests.length; i++) {
-        if (manifest === null) {
-          chunks[first + i] = digests[i];
-        } else if (digests[i] !== chunks[first + i]) {
-          throw codedError(
-            'EINVALID',
-            'Binary content does not match its manifest',
-          );
+      if (isHashed) {
+        const digests = await binaryChunkDigests(bytes, receipt);
+        const first = start / chunkSize;
+        for (let i = 0; i < digests.length; i++) {
+          if (manifest === null) {
+            chunks[first + i] = digests[i];
+          } else if (digests[i] !== chunks[first + i]) {
+            throw codedError(
+              'EINVALID',
+              'Binary content does not match its manifest',
+            );
+          }
         }
       }
+      current.release();
+      current = null;
     }
     signal?.throwIfAborted();
   } finally {
-    await binarySettle(reading);
-    release();
+    for (const block of [current, following]) {
+      if (block === null) continue;
+      await binarySettle(block.reading);
+      block.release();
+    }
   }
   return binaryScanned(receipt, chunks, whole);
 };
@@ -16604,7 +16643,9 @@ const binaryStream = (open, options = {}) => {
     source ??= await open();
     const size = Math.min(blockSize, source.end - source.position);
     if (size === 0) return null;
-    const release = source.isReserved ? null : budget?.reserve(size);
+    const release = source.isReserved
+      ? null
+      : await budget?.acquire('read', size, signal);
     try {
       const bytes = binaryComplete(
         await source.read(source.position, size),
@@ -16780,10 +16821,13 @@ const binaryPublish = (files, receipt, rechunk, signal, reuse) => {
     let published = manifest;
     if (current !== null) {
       published = current.manifest;
-      const candidate =
-        published.chunkSize === manifest.chunkSize
-          ? manifest
-          : await rechunk(published.chunkSize);
+      const isKept = reuse && current.body !== body;
+      const isSameSize = published.chunkSize === manifest.chunkSize;
+      let candidate = manifest;
+      // The digest proved the draft equal to a body that stays. Reading it
+      // again would tell by the time that the binary was there
+      if (!isSameSize && isKept) candidate = published;
+      else if (!isSameSize) candidate = await rechunk(published.chunkSize);
       if (!binarySameManifest(published, candidate)) {
         throw codedError(
           'ECONFLICT',
@@ -16791,7 +16835,7 @@ const binaryPublish = (files, receipt, rechunk, signal, reuse) => {
         );
       }
       if (current.body === body) return current;
-      if (reuse) {
+      if (isKept) {
         const retention = binaryRetentionKey(namespace, current.body);
         const release = await binaryHold(files, retention);
         return { ...current, release };
@@ -16837,26 +16881,95 @@ const binaryDropSealed = (files, descriptor) => {
   return files.tryLock(binaryRetentionKey(namespace, body), lockDescriptor);
 };
 
+// Bytes in memory for all operations of a store. Reads and writes wait in a
+// queue each, and a part of the bytes is for reads alone. An operation is
+// admitted when its bytes fit or when its queue has none running, so each
+// queue always moves on: the total can exceed the limit by one operation of
+// each queue. Bytes are held for file calls only, never while waiting for a
+// lock or for more bytes. A writer keeps its buffer until it closes: it is
+// refused, not queued, when the buffer does not fit
 class BinaryBudget {
   #maxInflight = 0;
   #inflight = 0;
+  #queues = null;
 
   constructor(maxInflight) {
     this.#maxInflight = maxInflight;
+    const share = Math.min(BINARY_MAX_READ, Math.floor(maxInflight / 4));
+    this.#queues = {
+      read: { running: 0, spare: 0, waiting: [] },
+      write: { running: 0, spare: share, waiting: [] },
+    };
   }
 
-  get available() {
-    return this.#maxInflight - this.#inflight;
+  get limit() {
+    return this.#maxInflight;
+  }
+
+  available(kind) {
+    const free = this.#maxInflight - this.#inflight;
+    return Math.max(0, free - this.#queues[kind].spare);
   }
 
   reserve(bytes) {
-    if (bytes > this.available) {
-      throw new RangeError('Binary in-flight byte limit exceeded');
-    }
+    if (bytes > this.#maxInflight - this.#inflight) throw binaryOverLimit();
     this.#inflight += bytes;
     return () => {
       this.#inflight -= bytes;
+      this.#advance();
     };
+  }
+
+  #start(queue, bytes) {
+    queue.running++;
+    this.#inflight += bytes;
+    return () => {
+      queue.running--;
+      this.#inflight -= bytes;
+      this.#advance();
+    };
+  }
+
+  #advance() {
+    for (const kind of ['read', 'write']) {
+      const queue = this.#queues[kind];
+      while (queue.waiting.length > 0) {
+        const { bytes, resolve } = queue.waiting[0];
+        if (queue.running > 0 && bytes > this.available(kind)) break;
+        queue.waiting.shift();
+        resolve(this.#start(queue, bytes));
+      }
+    }
+  }
+
+  // Bytes that are free now, or null
+  take(kind, bytes) {
+    const queue = this.#queues[kind];
+    const isFree = queue.waiting.length === 0 && bytes <= this.available(kind);
+    return isFree ? this.#start(queue, bytes) : null;
+  }
+
+  async acquire(kind, bytes, signal) {
+    if (bytes > this.#maxInflight) throw binaryOverLimit();
+    signal?.throwIfAborted();
+    const queue = this.#queues[kind];
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const waiter = { bytes, resolve };
+    const abort = () => {
+      const index = queue.waiting.indexOf(waiter);
+      if (index < 0) return;
+      queue.waiting.splice(index, 1);
+      reject(signal.reason);
+      this.#advance();
+    };
+    queue.waiting.push(waiter);
+    signal?.addEventListener('abort', abort, { once: true });
+    this.#advance();
+    try {
+      return await promise;
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
   }
 }
 
@@ -16915,14 +17028,20 @@ class BinaryReader {
     this.#check();
     binaryCheckRange(offset, length, this.size);
     if (length === 0) return new Uint8Array(0);
-    const release = this.#budget.reserve(length);
-    let read;
+    const read = this.#read(offset, length);
+    this.#reads.add(read);
     try {
-      read = this.#source.read(offset, length);
-      this.#reads.add(read);
-      return binaryComplete(await read, length);
+      return await read;
     } finally {
       this.#reads.delete(read);
+    }
+  }
+
+  async #read(offset, length) {
+    const release = await this.#budget.acquire('read', length);
+    try {
+      return binaryComplete(await this.#source.read(offset, length), length);
+    } finally {
       release();
     }
   }
@@ -17099,21 +17218,18 @@ class BinaryDraft {
     }
     if (offset !== undefined) binaryCheckLength(offset, Infinity);
     binaryCheckLength(bytes.byteLength, BINARY_MAX_WRITE);
-    const release = this.#budget.reserve(bytes.byteLength);
-    try {
-      const owned = new Uint8Array(bytes);
-      const writing = this.#track(this.#write(owned, offset, options));
-      return writing.finally(release);
-    } catch (error) {
-      release();
-      throw error;
-    }
+    if (bytes.byteLength > this.#budget.limit) throw binaryOverLimit();
+    const owned = new Uint8Array(bytes);
+    const { byteLength } = owned;
+    return this.#track(this.#write(owned, offset, options, byteLength));
   }
 
   // The bytes are owned here, so the verified bytes are the written ones.
   // Whole manifest chunks need only the manifest, so a positioned write
-  // checks them before the lock and concurrent receivers hash in parallel
-  async #write(bytes, offset, options) {
+  // checks them before the lock and concurrent receivers hash in parallel.
+  // The budget is asked under the lock, for the `held` bytes and for a chunk
+  // to read back: a write queued behind a long seal takes nothing from others
+  async #write(bytes, offset, options, held) {
     const { overwrite = false, signal } = options;
     signal?.throwIfAborted();
     if (this.#reader !== null) {
@@ -17133,7 +17249,18 @@ class BinaryDraft {
       if (start === end) return binaryProgress(receipt);
       signal?.throwIfAborted();
       if (receipt.manifest === null) {
-        return this.#writePlain(receipt, bytes, start, overwrite, signal);
+        const release = await this.#acquire(held, signal);
+        try {
+          return await this.#writePlain(
+            receipt,
+            bytes,
+            start,
+            overwrite,
+            signal,
+          );
+        } finally {
+          release();
+        }
       }
       if (overwrite) {
         throw new TypeError('Manifest-bound binary cannot be overwritten');
@@ -17141,14 +17268,24 @@ class BinaryDraft {
       const whole = isEarly
         ? early
         : await binaryVerifyWhole(receipt.manifest, bytes, start);
+      const isWhole = whole !== null && whole[0] === start && whole[1] === end;
+      const extra = isWhole ? 0 : Math.min(receipt.chunkSize, limit);
+      const release = await this.#acquire(held + extra, signal);
       try {
         return await this.#writeBound(receipt, bytes, start, whole, signal);
       } catch (error) {
         this.#context.hashed.delete(this.#key);
         throw error;
+      } finally {
+        release();
       }
     };
     return this.#change(write, signal);
+  }
+
+  #acquire(bytes, signal) {
+    const { limit } = this.#budget;
+    return this.#budget.acquire('write', Math.min(bytes, limit), signal);
   }
 
   // Overwrite order: withdraw confirmation, write bytes, confirm again.
@@ -17204,8 +17341,12 @@ class BinaryDraft {
       return piece;
     };
     if (whole !== null && !binaryContains(ranges, whole[0], whole[1])) {
+      const added = binaryAddRange(ranges, ...whole);
+      if (chunkSize < BINARY_SMALL_CHUNK) {
+        binaryCheckGaps(ranges, added, BINARY_SMALL_RANGES);
+      }
       const piece = await write(...whole);
-      ranges = binaryAddRange(ranges, ...whole);
+      ranges = added;
       fragments = binaryCutRange(fragments, ...whole);
       binaryHashed(hashed, this.#key, receipt, whole[0], piece);
     }
@@ -17219,11 +17360,12 @@ class BinaryDraft {
       const first = from - (from % chunkSize);
       const limit = Math.min(first + chunkSize, size);
       if (from >= to || binaryContains(ranges, first, limit)) continue;
+      const added = binaryAddRange(fragments, from, to);
+      binaryCheckGaps(fragments, added, BINARY_MAX_FRAGMENTS);
       await write(from, to);
-      fragments = binaryAddRange(fragments, from, to);
+      fragments = added;
       if (!binaryContains(fragments, first, limit)) continue;
       fragments = binaryCutRange(fragments, first, limit);
-      const release = this.#budget.reserve(limit - first);
       try {
         const chunk = await this.#readBody(first, limit - first);
         await binaryVerifyWhole(manifest, chunk, first);
@@ -17231,8 +17373,6 @@ class BinaryDraft {
       } catch (error) {
         await this.#save({ ...receipt, length, ranges, fragments }, signal);
         throw error;
-      } finally {
-        release();
       }
       ranges = binaryAddRange(ranges, first, limit);
     }
@@ -17276,7 +17416,8 @@ class BinaryDraft {
     const flush = async () => {
       if (used === 0) return;
       const bytes = buffer.subarray(0, used);
-      flushing = this.#track(this.#write(bytes, start, { signal }));
+      // The buffer is reserved already
+      flushing = this.#track(this.#write(bytes, start, { signal }, 0));
       try {
         await flushing;
       } finally {
@@ -17379,12 +17520,7 @@ class BinaryDraft {
     this.#check();
     binaryCheckRange(offset, length, Infinity);
     if (this.#reader !== null) return this.#reader.read(offset, length);
-    const release = this.#budget.reserve(length);
-    try {
-      return await this.#track(this.#inspect(() => this.#read(offset, length)));
-    } finally {
-      release();
-    }
+    return this.#track(this.#inspect(() => this.#read(offset, length)));
   }
 
   async #read(offset, length) {
@@ -17394,7 +17530,12 @@ class BinaryDraft {
       throw new RangeError('Binary range is not confirmed');
     }
     if (length === 0) return new Uint8Array(0);
-    return this.#readBody(offset, length);
+    const release = await this.#budget.acquire('read', length);
+    try {
+      return await this.#readBody(offset, length);
+    } finally {
+      release();
+    }
   }
 
   async #readBody(offset, length) {
@@ -17504,7 +17645,7 @@ class BinaryDraft {
       const receipt = await files.protect(freeze, { signal });
       const read = async (offset, length) => {
         binaryCheckRange(offset, length, receipt.size);
-        const release = this.#budget.reserve(length);
+        const release = await this.#budget.acquire('read', length, signal);
         try {
           return await this.#readBody(offset, length);
         } finally {
@@ -17635,6 +17776,7 @@ class BinaryStore {
   #handles = new Set();
   #opening = new Set();
   #chunkSize = BINARY_CHUNK;
+  #remoteHandles = 0;
   #closing = null;
   #closed = new AbortController();
   #context = null;
@@ -17649,6 +17791,7 @@ class BinaryStore {
   constructor(files, options = {}) {
     const { chunkSize = BINARY_CHUNK } = options;
     const { maxInflightBytes = BINARY_MAX_INFLIGHT } = options;
+    const { reservedHandles = BINARY_RESERVED_HANDLES } = options;
     if (!binaryIsChunkSize(chunkSize)) {
       throw new RangeError('Invalid binary chunk size');
     }
@@ -17656,8 +17799,12 @@ class BinaryStore {
     if (!isInflight || maxInflightBytes < 1) {
       throw new RangeError('Invalid binary limits');
     }
+    const isReserve =
+      isNatural(reservedHandles) && reservedHandles < BINARY_MAX_HANDLES;
+    if (!isReserve) throw new RangeError('Invalid binary limits');
     this.#files = binaryCipherFiles(files, options);
     this.#chunkSize = chunkSize;
+    this.#remoteHandles = BINARY_MAX_HANDLES - reservedHandles;
     this.#budget = new BinaryBudget(maxInflightBytes);
     const budget = this.#budget;
     const handles = this.#handles;
@@ -17803,9 +17950,11 @@ class BinaryStore {
     return binaryCheckManifest(manifest);
   }
 
-  #openHandle(open) {
+  // Remote callers leave the reserved handles to the storage's own code
+  #openHandle(open, isRemote = false) {
     this.#check();
-    if (this.#handles.size + this.#opening.size >= BINARY_MAX_HANDLES) {
+    const limit = isRemote ? this.#remoteHandles : BINARY_MAX_HANDLES;
+    if (this.#handles.size + this.#opening.size >= limit) {
       throw codedError('ELIMIT', 'Binary handle limit reached');
     }
     const opening = open().then(async (handle) => {
@@ -17820,7 +17969,8 @@ class BinaryStore {
   async open(options = {}) {
     // A repeated attempt reopens the draft the first one may have created
     const request = { ...options, id: options.id ?? createUuid() };
-    const open = () => this.#openHandle(() => this.#openDraft(request));
+    const { remote } = request;
+    const open = () => this.#openHandle(() => this.#openDraft(request), remote);
     return this.#entered(request.namespace, request, open, true);
   }
 
@@ -17909,6 +18059,8 @@ class BinaryStore {
         fragments: [],
       };
       if (manifest !== null) {
+        const { cipher } = this.#files;
+        if (cipher.isEncrypted(namespace)) binaryCheckSealed(manifest);
         await binaryWriteManifest(this.#files, namespace, id, manifest, signal);
       }
       await binaryWriteReceipt(this.#files, created, signal);
@@ -17964,7 +18116,7 @@ class BinaryStore {
       const count = end - start;
       checked++;
       bytes += count;
-      const release = this.#budget.reserve(count);
+      const release = await this.#budget.acquire('write', count, signal);
       try {
         const chunk = await binaryTryRead(files, bodies, body, start, count);
         const hash = chunk === null ? null : await chunkHash(chunk);
@@ -18032,7 +18184,8 @@ class BinaryStore {
 
   async openSealed(ref, options = {}) {
     const { namespace } = binaryReference(ref);
-    const open = () => this.#openHandle(() => this.#openReader(ref));
+    const { remote } = options;
+    const open = () => this.#openHandle(() => this.#openReader(ref), remote);
     return this.#entered(namespace, options, open, true);
   }
 
@@ -25024,7 +25177,10 @@ const SYNC_STORAGE = Symbol('storage synchronization');
 
 const TRANSFER_MEMORY = 16 * 1024 * 1024;
 const TRANSFER_PARTS = 16384;
+const TRANSFER_PIECES = 64;
 const FRAME_BYTES = 64 * 1024;
+// What a peer has to send within each `idle` of waiting for it
+const PROGRESS_BYTES = 64 * 1024;
 const TRANSFER_CONCURRENCY = 4;
 
 const localBinaryRef = (remote, value) => {
@@ -25038,11 +25194,16 @@ const localBinaryRef = (remote, value) => {
   return { ...local, size };
 };
 
-// The draft of a grant's transfer: by default one per identity, shared by
-// every grant, so a transfer resumes across grants. A grant that requires
-// an upload of its own names a new draft of its own for each identity in
-// `prepare` (with a manifest), finds it again later and forgets it once it
-// is sealed, so the next upload of the identity starts a new one
+// Names a manifest in the calls that follow `prepare`
+const manifestKey = (manifest) => digest('gs:binary:manifest:key', manifest);
+
+// The draft of a grant's transfer: by default one per manifest, shared by
+// every grant, so a transfer resumes across grants. Chunk digests of a
+// SHA-256 manifest do not prove its digest, so two manifests of one identity
+// never meet in a draft: a wrong one does not stop the right one. A grant
+// that requires an upload of its own names a new draft of its own for each
+// identity in `prepare` (with a manifest), finds it again later and forgets
+// it once it is sealed, so the next upload of the identity starts a new one
 const uploadName = (ref, size) =>
   `${ref.namespace}:${binaryIdentity(ref)}:${size}`;
 
@@ -25050,10 +25211,16 @@ const forgetUpload = (uploads, ref) => {
   uploads?.delete(uploadName(ref, ref.size));
 };
 
-const transferId = async (ref, size, manifest, uploads) => {
+const transferId = async (ref, manifest, settings) => {
+  const { uploads, prepared } = settings;
+  const size = manifest?.size ?? ref.size;
   if (!uploads) {
-    const key = [ref.hash, ref.digest, size];
-    return uuidFromDigest(await digest('gs:binary:transfer:2', key));
+    const chunks = manifest ? await manifestKey(manifest) : prepared;
+    if (!isDigest(chunks)) {
+      throw codedError('EPROTOCOL', 'Invalid binary manifest key');
+    }
+    const key = [ref.hash, ref.digest, size, chunks];
+    return uuidFromDigest(await digest('gs:binary:transfer:3', key));
   }
   const name = uploadName(ref, size);
   const known = uploads.get(name);
@@ -25066,9 +25233,8 @@ const transferId = async (ref, size, manifest, uploads) => {
 };
 
 const openTransfer = async (binary, ref, manifest, settings) => {
-  const { signal, wait, uploads } = settings;
-  const size = manifest?.size ?? ref.size;
-  const id = await transferId(ref, size, manifest, uploads);
+  const { signal, wait, remote } = settings;
+  const id = await transferId(ref, manifest, settings);
   return binary.open({
     namespace: ref.namespace,
     id,
@@ -25077,6 +25243,7 @@ const openTransfer = async (binary, ref, manifest, settings) => {
     recover: manifest !== undefined,
     signal,
     wait,
+    remote,
   });
 };
 
@@ -25085,18 +25252,19 @@ const withTransfer = async (
   ref,
   manifest,
   operation,
-  { retainPartial = true, signal, wait, uploads = null } = {},
+  settings = {},
 ) => {
-  const settings = { signal, wait, uploads };
+  const { retainPartial = true } = settings;
   const draft = await openTransfer(binary, ref, manifest, settings);
-  let complete = false;
+  let isKept = true;
   try {
-    const result = await operation(draft);
-    complete = true;
-    return result;
+    return await operation(draft);
+  } catch (error) {
+    isKept = retainPartial && !isManifestRefuted(error);
+    throw error;
   } finally {
     await draft.close();
-    if (!retainPartial && !complete) {
+    if (!isKept) {
       const reference = { namespace: ref.namespace, id: draft.id };
       await binary.discard(reference).catch(() => {});
     }
@@ -25136,12 +25304,15 @@ function* transferParts(ranges, chunkSize, overhead) {
   }
 }
 
+// A resumed transfer asks for whole chunks. Ranges that cross chunk borders
+// split some of them, so a plan may have a few parts more than chunks
 const transferPlan = (ranges, manifest, cipher) => {
   if (!Array.isArray(ranges) || ranges.length > TRANSFER_PARTS) {
     throw invalidRanges();
   }
-  const { size, chunkSize } = manifest;
+  const { size, chunkSize, chunks } = manifest;
   const overhead = cipher ? CRYPTO_FRAME_OVERHEAD : 0;
+  let spare = chunks.length + TRANSFER_PIECES;
   let previous = 0;
   let length = 0;
   for (const range of ranges) {
@@ -25153,7 +25324,10 @@ const transferPlan = (ranges, manifest, cipher) => {
     }
     const first = Math.floor(start / chunkSize);
     const last = Math.floor((end - 1) / chunkSize);
-    length += end - start + (last - first + 1) * overhead;
+    const count = last - first + 1;
+    spare -= count;
+    if (spare < 0) throw invalidRanges();
+    length += end - start + count * overhead;
     previous = end;
   }
   const limit = Math.max(
@@ -25234,19 +25408,56 @@ const makePacket = async (part, lane, signal) => {
   return lane.key ? sealBytes(lane.key, bytes, context) : bytes;
 };
 
-const writeFrames = async (stream, bytes, signal) => {
+// Counts the time a transfer waits for its peer and ends it after `ms` in
+// which less than PROGRESS_BYTES moved, so a trickle keeps no share. The time
+// spent on the bytes here does not count. Without `ms` a wait has no limit
+const createPatience = (ms, fail) => {
+  let timer = null;
+  let left = ms;
+  let since = 0;
+  let moved = 0;
+  const stop = (bytes = 0) => {
+    if (timer === null) return;
+    clearTimeout(timer);
+    timer = null;
+    left -= performance.now() - since;
+    moved += bytes;
+    if (moved < PROGRESS_BYTES) return;
+    moved = 0;
+    left = ms;
+  };
+  const expire = () => {
+    fail(codedError('ELIMIT', 'Binary transfer makes no progress'));
+  };
+  const start = () => {
+    if (ms === undefined) return;
+    since = performance.now();
+    timer = setTimeout(expire, Math.max(left, 0));
+  };
+  return { start, stop };
+};
+
+const writeFrames = async (stream, bytes, signal, patience) => {
   for (let at = 0; at < bytes.byteLength; at += FRAME_BYTES) {
     signal.throwIfAborted();
     const frame = bytes.subarray(at, at + FRAME_BYTES);
-    if (!stream.write(frame)) await stream.drain();
+    if (stream.write(frame)) continue;
+    patience.start();
+    await stream.drain();
+    // A peer that made room has read what filled it
+    patience.stop(PROGRESS_BYTES);
   }
 };
 
-async function* transferPackets(readable, parts, signal) {
+async function* transferPackets(readable, parts, signal, patience) {
   let { value: part } = parts.next();
   let used = 0;
   let packet = null;
+  patience.start();
   for await (const frame of readable) {
+    // An empty frame is no progress
+    if (frame.byteLength === 0) continue;
+    patience.stop(frame.byteLength);
     let at = 0;
     while (at < frame.byteLength) {
       signal.throwIfAborted();
@@ -25272,7 +25483,9 @@ async function* transferPackets(readable, parts, signal) {
         used = 0;
       }
     }
+    patience.start();
   }
+  patience.stop();
   if (part) {
     throw codedError('EPROTOCOL', 'Transfer ended early');
   }
@@ -25295,22 +25508,24 @@ const acceptPacket = async ({ part, packet }, lane, signal) => {
 // receives. Up to plan.concurrency packets are prepared at once and keep their
 // order. The first failure aborts the rest and terminates the stream; every
 // started packet settles before the transfer does. A caller-side transfer
-// resolves to the peer's reply to `request`.
+// resolves to the peer's reply to `request`. With `lane.idle` a transfer whose
+// peer moves no bytes for that many milliseconds fails.
 const transfer = async (stream, plan, lane, outer, request) => {
   const controller = new AbortController();
   const signal = AbortSignal.any([outer, controller.signal]);
   const fail = (error) => controller.abort(error);
+  const patience = createPatience(lane.idle, fail);
   const sending = lane.reader !== undefined;
   const pending = [];
   const next = async () => {
     const bytes = await pending.shift();
-    if (sending) await writeFrames(stream, bytes, signal);
+    if (sending) await writeFrames(stream, bytes, signal, patience);
   };
   const pump = async () => {
     signal.throwIfAborted();
     const items = sending
       ? plan.parts
-      : transferPackets(stream, plan.parts, signal);
+      : transferPackets(stream, plan.parts, signal, patience);
     for await (const item of items) {
       const job = sending
         ? makePacket(item, lane, signal)
@@ -25339,6 +25554,7 @@ const transfer = async (stream, plan, lane, outer, request) => {
     fail(error);
     throw error;
   } finally {
+    patience.stop();
     signal.removeEventListener('abort', stop);
     if (signal.aborted) stop();
     await stopping;
@@ -27345,6 +27561,10 @@ const RECORD_ROUTES = [
 const CONTRACT_ROUTES = ['invokeContract', 'contractEvidence'];
 
 const MAX_TIMER = 2 ** 31 - 1;
+// Binary handles one grant holds at once, and how long a transfer waits for
+// a peer that moves no bytes
+const MAX_TRANSFERS = 16;
+const TRANSFER_IDLE = 30000;
 // Stale wake checks one client keeps for its filter, oldest dropped first
 const MAX_PENDING_WAKES = 1024;
 
@@ -27365,14 +27585,41 @@ const settleWithin = async (tasks, ms) => {
 };
 
 // Routes never wait for unlock: a locked namespace answers ELOCKED at once
-const routeEntry = (signal) => ({ wait: false, signal });
+const routeEntry = (signal) => ({ wait: false, remote: true, signal });
 
 // A grant that requires an upload of its own transfers into its own drafts
 // and never learns whether the binary was there before
-const uploadEntry = (signal, access) => ({
+const uploadEntry = (signal, access, prepared) => ({
   ...routeEntry(signal),
   uploads: access.uploads,
+  prepared,
 });
+
+const limitOption = (value, preset, maximum) => {
+  if (value === undefined) return preset;
+  const isLimit = Number.isSafeInteger(value) && value > 0;
+  if (isLimit && value <= maximum) return value;
+  throw new RangeError('Invalid storage service limit');
+};
+
+// Each grant has a share of the binary handles of the storage
+const createShares = (limit) => {
+  const counts = new Map();
+  return async (token, operation) => {
+    const count = counts.get(token) ?? 0;
+    if (count >= limit) {
+      throw codedError('ELIMIT', 'Binary transfer limit of the grant reached');
+    }
+    counts.set(token, count + 1);
+    try {
+      return await operation();
+    } finally {
+      const left = counts.get(token) - 1;
+      if (left > 0) counts.set(token, left);
+      else counts.delete(token);
+    }
+  };
+};
 
 const streamsOf = (context) => {
   const hasStreams = typeof context.getStream === 'function';
@@ -27502,6 +27749,11 @@ const registerStorage = (host, storage, options = {}) => {
   if (!permissions) throw new TypeError('Permissions are required');
   const entries = checkRoutes(options.methods, options);
   const unit = options.unit ?? SYNC_UNIT;
+  const { maxTransfers, transferIdle } = options;
+  const share = createShares(
+    limitOption(maxTransfers, MAX_TRANSFERS, Number.MAX_SAFE_INTEGER),
+  );
+  const idle = limitOption(transferIdle, TRANSFER_IDLE, MAX_TIMER);
   const clients = new Map();
   const revisions = pushImports(storage);
   const controller = new AbortController();
@@ -27750,29 +28002,34 @@ const registerStorage = (host, storage, options = {}) => {
       }
       const missing = async (draft) => missingRanges(await draft.progress());
       const settings = uploadEntry(signal, access);
-      return withTransfer(binary, target, manifest, missing, settings);
+      return share(access.token, () =>
+        withTransfer(binary, target, manifest, missing, settings),
+      );
     }),
     readRanges: route(async (args, context, access, signal) => {
       const ref = binaryReference(args.reference);
       const authorize = binaryGrant(access, 'read', ref);
       await authorize();
-      const reader = await binary.openSealed(ref, routeEntry(signal));
-      try {
-        const key = access.cipher;
-        const plan = transferPlan(args.ranges, reader.manifest, key);
-        const keyed = keyedSignal(storage, ref.namespace, signal);
-        keyed.throwIfAborted();
-        const stream = streamsOf(context).createStream(
-          binaryIdentity(ref),
-          plan.length,
-          args.streamId,
-        );
-        const prefix = lanePrefix(unit, 'download', ref);
-        const lane = { prefix, key, authorize, reader };
-        await transfer(stream, plan, lane, keyed);
-      } finally {
-        await reader.close();
-      }
+      const send = async () => {
+        const reader = await binary.openSealed(ref, routeEntry(signal));
+        try {
+          const key = access.cipher;
+          const plan = transferPlan(args.ranges, reader.manifest, key);
+          const keyed = keyedSignal(storage, ref.namespace, signal);
+          keyed.throwIfAborted();
+          const stream = streamsOf(context).createStream(
+            binaryIdentity(ref),
+            plan.length,
+            args.streamId,
+          );
+          const prefix = lanePrefix(unit, 'download', ref);
+          const lane = { prefix, key, authorize, idle, reader };
+          await transfer(stream, plan, lane, keyed);
+        } finally {
+          await reader.close();
+        }
+      };
+      return share(access.token, send);
     }),
     writeRanges: route(async (args, context, access, signal) => {
       const ref = binaryReference(args.reference);
@@ -27789,20 +28046,22 @@ const registerStorage = (host, storage, options = {}) => {
           throw codedError('EPROTOCOL', 'Invalid transfer length');
         }
         const prefix = lanePrefix(unit, 'upload', ref);
-        const lane = { prefix, key, authorize, draft };
+        const lane = { prefix, key, authorize, idle, draft };
         const keyed = keyedSignal(storage, ref.namespace, signal);
         await transfer(readable, plan, lane, keyed);
       };
       try {
-        const settings = uploadEntry(signal, access);
-        return await withTransfer(binary, ref, undefined, receive, settings);
+        const settings = uploadEntry(signal, access, args.prepared);
+        return await share(access.token, () =>
+          withTransfer(binary, ref, undefined, receive, settings),
+        );
       } catch (error) {
         await stopStream(readable);
         throw error;
       }
     }),
-    finish: route(async ({ reference }, context, access, signal) => {
-      const ref = binaryReference(reference);
+    finish: route(async (args, context, access, signal) => {
+      const ref = binaryReference(args.reference);
       await access.binary('write', ref);
       if (ref.size === undefined) throw invalidRanges();
       const publish = options.publishBinary;
@@ -27818,28 +28077,37 @@ const registerStorage = (host, storage, options = {}) => {
       };
       const published = access.publishedBinary;
       const reuse = Boolean(access.uploads);
-      const isPresent = reuse
-        ? false
-        : await binary.has(ref, routeEntry(signal));
-      if (isPresent) {
-        const reader = await binary.openSealed(ref, routeEntry(signal));
-        try {
-          const sealed = { ...ref, size: reader.size };
-          await authorize(sealed, (offset, length) =>
-            reader.read(offset, length),
-          );
-          await published?.(sealed);
-          return sealed;
-        } finally {
-          await reader.close();
+      const finish = async () => {
+        const isPresent = reuse
+          ? false
+          : await binary.has(ref, routeEntry(signal));
+        if (isPresent) {
+          const reader = await binary.openSealed(ref, routeEntry(signal));
+          try {
+            const sealed = { ...ref, size: reader.size };
+            await authorize(sealed, (offset, length) =>
+              reader.read(offset, length),
+            );
+            await published?.(sealed);
+            return sealed;
+          } finally {
+            await reader.close();
+          }
         }
-      }
-      const seal = (draft) =>
-        draft.seal({ signal, authorize, published, reuse });
-      const settings = uploadEntry(signal, access);
-      const sealed = await withTransfer(binary, ref, undefined, seal, settings);
-      forgetUpload(access.uploads, ref);
-      return sealed;
+        const seal = (draft) =>
+          draft.seal({ signal, authorize, published, reuse });
+        const settings = uploadEntry(signal, access, args.prepared);
+        const sealed = await withTransfer(
+          binary,
+          ref,
+          undefined,
+          seal,
+          settings,
+        );
+        forgetUpload(access.uploads, ref);
+        return sealed;
+      };
+      return share(access.token, finish);
     }),
   };
   const recordRoutes = {
@@ -28874,6 +29142,7 @@ class SyncSession {
       signal.throwIfAborted();
       const prepare = { reference: remote, manifest };
       const ranges = await this.#call('prepare', prepare, signal);
+      const prepared = await manifestKey(manifest);
       const key = this.#options.key;
       const plan = transferPlan(ranges, manifest, key);
       if (plan.length > 0) {
@@ -28885,12 +29154,16 @@ class SyncSession {
         );
         const lane = { prefix, key, authorize, reader };
         const request = (signal) => {
-          const params = { reference: remote, ranges, streamId: stream.id };
-          return this.#call('writeRanges', params, signal, NO_TIMEOUT);
+          const streamId = stream.id;
+          const params = { reference: remote, prepared, ranges, streamId };
+          // A router between the two routes the stream by this list
+          const options = { ...NO_TIMEOUT, streams: [streamId] };
+          return this.#call('writeRanges', params, signal, options);
         };
         await transfer(stream, plan, lane, keyed, request);
       }
-      const result = await this.#call('finish', { reference: remote }, signal);
+      const finish = { reference: remote, prepared };
+      const result = await this.#call('finish', finish, signal);
       const sealed = binaryReference(result);
       if (
         sealed.namespace !== remote.namespace ||

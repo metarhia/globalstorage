@@ -12,6 +12,7 @@ const {
   ROUTES,
   BINARY_ROUTES,
 } = require('./utils/metacom.js');
+const { manifestKey } = require('../lib/sync-transfer.js');
 
 const media = [{ namespace: 'media', read: true, write: true }];
 
@@ -458,7 +459,8 @@ test('host shutdown waits for a range write before 503', async (t) => {
   const api = host.units.globalstorage;
   const ranges = await api.prepare({ token, reference, manifest }, context);
   const stream = client.createStream('upload', bytes.length);
-  const args = { token, reference, ranges, streamId: stream.id };
+  const prepared = await manifestKey(manifest);
+  const args = { token, reference, prepared, ranges, streamId: stream.id };
   const running = settled(api.writeRanges(args, context));
   stream.write(bytes.subarray(0, 4));
   await until(() => started);

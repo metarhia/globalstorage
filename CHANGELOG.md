@@ -691,6 +691,27 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   metadata, temporary, unrecognized), with logical, observable and allocated
   sizes; unavailable figures are `null` and estimates are marked. A
   `FileSystem` must implement `measure(folder)`.
+- Limit the binary handles of one grant with `maxTransfers` (16) and end a
+  range transfer without progress after `transferIdle` (30 seconds), both
+  options of `registerStorage`; keep `binary.reservedHandles` (32) of the
+  handles of a storage for local callers
+- Keep a transfer draft per manifest, so a wrong SHA-256 manifest no longer
+  blocks a binary, and remove a draft whose seal proves its manifest wrong;
+  `writeRanges` and `finish` carry the digest of the manifest in `prepared`
+- Let binary reads and writes wait for in-flight bytes instead of failing,
+  keep a part of the bytes for reads, and take none for a write that waits
+  for its draft
+- Bound the pieces of a binary transfer: 64 parts more than chunks in one
+  request, 256 disjoint fragments and, with chunks below 64 KiB, 1,024
+  disjoint ranges in a draft
+- Refuse a draft bound to a manifest with several chunks below 64 KiB in an
+  encrypted binary namespace (`ELIMIT`)
+- Read a draft once in a seal with `reuse`, also when the published body has
+  another chunk size, so its time does not tell that the binary was there
+- End a range transfer whose peer sends less than 64 KiB in `transferIdle`
+  milliseconds of waiting; one byte in that time kept its handle
+- Name the stream of an upload in its `writeRanges` call, so that a worker
+  between a tab and the node can route it
 
 ## Local-first implementation
 

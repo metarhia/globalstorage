@@ -158,7 +158,7 @@ test('a push pauses on a locked export and resumes', async (t) => {
 test('a download into a locked namespace pauses and resumes', async (t) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
-  const remote = await open({ memory: true, binary: { chunkSize: 4 } });
+  const remote = await open({ memory: true });
   const server = serve(remote);
   t.after(async () => {
     await local.close();
@@ -294,7 +294,7 @@ test('revision nodes decrypted before a lock are not sent', async (t) => {
 test('a download waits for unlock outside its download lock', async (t) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
-  const remote = await open({ memory: true, binary: { chunkSize: 4 } });
+  const remote = await open({ memory: true });
   const server = serve(remote);
   t.after(async () => {
     await local.close();

@@ -246,32 +246,37 @@ test('sparse transfers expose only verified chunks', async (t) => {
   });
   t.after(() => store.close());
   const { binary } = store;
-  const bytes = Uint8Array.of(1, 2, 3, 4, 5, 6);
-  const manifest = {
-    hash: 'sha256',
-    chunkSize: 4,
-    size: bytes.length,
-    digest: hash(bytes),
-    chunks: [hash(bytes.subarray(0, 4)), hash(bytes.subarray(4))],
-  };
-  for (const namespace of ['plain', 'vault']) {
+  // An encrypted namespace takes several chunks from 64 KiB on
+  for (const [namespace, unit] of [
+    ['plain', 1],
+    ['vault', 16384],
+  ]) {
+    const bytes = new Uint8Array(6 * unit).map((_, i) => 1 + i / unit);
+    const wrong = new Uint8Array(unit).fill(255);
+    const part = (start, end) => bytes.subarray(start * unit, end * unit);
+    const manifest = {
+      hash: 'sha256',
+      chunkSize: 4 * unit,
+      size: bytes.length,
+      digest: hash(bytes),
+      chunks: [hash(part(0, 4)), hash(part(4, 6))],
+    };
     let draft = await binary.open({ namespace, manifest });
     const { id } = draft;
-    const fragment = bytes.subarray(1, 5);
-    const progress = await draft.write(fragment, 1);
+    const progress = await draft.write(part(1, 5), unit);
     assert.deepEqual(progress.ranges, []);
-    await assert.rejects(draft.read(1, 4), /not confirmed/i);
+    await assert.rejects(draft.read(unit, 4 * unit), /not confirmed/i);
     await draft.close();
     draft = await binary.open({ namespace, id, existing: true });
-    await assert.rejects(draft.write(Uint8Array.of(255), 0), {
+    await assert.rejects(draft.write(wrong, 0), {
       code: 'EINVALID',
       message: /chunk hash mismatch/,
     });
-    await draft.write(bytes.subarray(0, 1), 0);
+    await draft.write(part(0, 1), 0);
     assert.deepEqual((await draft.progress()).ranges, []);
-    await draft.write(bytes.subarray(1, 4), 1);
-    await draft.write(Uint8Array.of(255), 2);
-    const completed = await draft.write(bytes.subarray(5), 5);
+    await draft.write(part(1, 4), unit);
+    await draft.write(wrong, 2 * unit);
+    const completed = await draft.write(part(5, 6), 5 * unit);
     assert.deepEqual(completed.ranges, [[0, bytes.length]]);
     const ref = await draft.seal();
     assert.equal(ref.digest, manifest.digest);
@@ -1094,4 +1099,96 @@ test('targeted collection distinguishes hash schemes', async (t) => {
   assert.deepEqual(result.removed, [tree]);
   assert.equal(await storage.binary.has(plain), true);
   assert.equal(await storage.binary.has(tree), false);
+});
+
+test('a write behind a seal takes nothing from others', async (t) => {
+  const files = createMemoryFiles();
+  const binary = new BinaryStore(files, { chunkSize: 4, maxInflightBytes: 8 });
+  t.after(() => binary.close());
+  const namespace = 'media';
+  const other = await binary.open({ namespace });
+  await other.write(Uint8Array.of(9));
+  const draft = await binary.open({ namespace });
+  await draft.write(new Uint8Array(8));
+  const allowed = Promise.withResolvers();
+  const checked = Promise.withResolvers();
+  const authorize = async () => {
+    checked.resolve();
+    return allowed.promise;
+  };
+  const sealed = draft.seal({ authorize });
+  await checked.promise;
+  const refused = [4, 4].map((length) =>
+    assert.rejects(draft.write(new Uint8Array(length), 0), {
+      code: 'EIMMUTABLE',
+    }),
+  );
+  await tick();
+  assert.deepEqual(await other.read(0, 1), Uint8Array.of(9));
+  await other.write(Uint8Array.of(8));
+  allowed.resolve(true);
+  assert.equal((await sealed).size, 8);
+  await Promise.all(refused);
+});
+
+test('reads and writes wait for in-flight bytes', async (t) => {
+  const files = createMemoryFiles();
+  const binary = new BinaryStore(files, { chunkSize: 4, maxInflightBytes: 8 });
+  t.after(() => binary.close());
+  const namespace = 'media';
+  const bytes = Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8);
+  const source = await binary.open({ namespace });
+  await source.write(bytes);
+  const ref = await source.seal();
+  const reader = await binary.openSealed(ref);
+  const drafts = [];
+  for (let i = 0; i < 3; i++) drafts.push(await binary.open({ namespace }));
+  const { write } = files.binary;
+  const gate = Promise.withResolvers();
+  let running = 0;
+  let peak = 0;
+  files.binary.write = async (...args) => {
+    running++;
+    peak = Math.max(peak, running);
+    await gate.promise;
+    running--;
+    return write(...args);
+  };
+  const controller = new AbortController();
+  const { signal } = controller;
+  const writes = drafts.map((draft, i) =>
+    draft.write(bytes, 0, i === 1 ? { signal } : {}),
+  );
+  const aborted = assert.rejects(writes[1], /changed my mind/);
+  await tick();
+  // Reads have a part of their own and go on beside the writes
+  const reads = [reader.read(0, 8), reader.read(0, 8), reader.read(4, 4)];
+  assert.deepEqual(await Promise.all(reads), [bytes, bytes, bytes.slice(4)]);
+  controller.abort(new Error('changed my mind'));
+  await aborted;
+  gate.resolve();
+  await Promise.all([writes[0], writes[2]]);
+  assert.equal(peak, 1);
+  await assert.rejects(source.read(0, 9), RangeError);
+  await assert.rejects(drafts[1].write(new Uint8Array(9)), RangeError);
+});
+
+test('small chunks leave few gaps in a draft', async (t) => {
+  const files = createMemoryFiles();
+  const binary = new BinaryStore(files, { chunkSize: 1 });
+  t.after(() => binary.close());
+  const namespace = 'media';
+  const bytes = new Uint8Array(2100).fill(1);
+  const source = await binary.open({ namespace });
+  await source.write(bytes);
+  const ref = await source.seal();
+  const manifest = await binary.manifest(ref);
+  const draft = await binary.open({ namespace, manifest });
+  const one = bytes.subarray(0, 1);
+  for (let i = 0; i < 1024; i++) await draft.write(one, 2 * i);
+  await assert.rejects(draft.write(one, 2050), { code: 'ELIMIT' });
+  await draft.write(one, 1);
+  await draft.write(one, 2050);
+  await draft.write(bytes, 0);
+  assert.deepEqual(await draft.seal(), ref);
 });

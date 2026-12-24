@@ -111,3 +111,33 @@ test('encrypted OPFS truncation preserves holes and ranges', async (t) => {
   expected.fill(77, 0, 30);
   assert.deepEqual(await binary.read(folder, id, start, 256), expected);
 });
+
+test('a manifest of small chunks is refused at rest', async (t) => {
+  const storage = await open({
+    memory: true,
+    binary: { chunkSize: 1024, encryption: { vault: 'media' } },
+  });
+  t.after(() => storage.close());
+  const { binary } = storage;
+  const manifestOf = async (size) => {
+    const draft = await binary.open({ namespace: 'plain' });
+    await draft.write(new Uint8Array(size).fill(1));
+    const ref = await draft.seal();
+    await draft.close();
+    return binary.manifest(ref);
+  };
+  const several = await manifestOf(2048);
+  await assert.rejects(binary.open({ namespace: 'vault', manifest: several }), {
+    code: 'ELIMIT',
+  });
+  const bound = [
+    ['plain', several],
+    ['vault', await manifestOf(1000)],
+  ];
+  for (const [namespace, manifest] of bound) {
+    const draft = await binary.open({ namespace, manifest });
+    await draft.write(new Uint8Array(manifest.size).fill(1), 0);
+    assert.equal((await draft.seal()).digest, manifest.digest);
+    await draft.close();
+  }
+});

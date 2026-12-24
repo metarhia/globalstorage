@@ -66,7 +66,17 @@ export type BinaryEncryption =
 
 export interface BinaryOptions {
   chunkSize?: number;
+  /**
+   * Bytes of all running reads and writes, 64 MiB by default. More of them
+   * wait; a quarter, 16 MiB at most, is for reads alone. One operation above
+   * the limit is a `RangeError`, as is a `writer()` whose buffer does not fit.
+   */
   maxInflightBytes?: number;
+  /**
+   * Handles of the store's 256 that transfers of a storage service leave to
+   * local callers, 32 by default.
+   */
+  reservedHandles?: number;
   encryption?: BinaryEncryption;
 }
 
@@ -84,6 +94,8 @@ export interface BinaryStorageEstimate {
 export interface BinaryEntryOptions {
   signal?: AbortSignal;
   wait?: boolean;
+  /** Serves a remote caller: fails with ELIMIT before `reservedHandles`. */
+  remote?: boolean;
 }
 
 export interface BinaryOpenOptions extends BinaryEntryOptions {
