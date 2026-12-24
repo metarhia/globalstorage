@@ -9,7 +9,8 @@ const { createMemoryFiles } = require('../lib/fsi-memory.js');
 const { Permissions } = require('../lib/permissions.js');
 const editing = require('../lib/editing.js');
 const { EditRegistry, EditSession, editingRoute, editParents } = editing;
-const { EDIT_REPLICA_LIMIT, EDIT_MAX_DURATION } = editing;
+const { EDIT_REPLICA_LIMIT, EDIT_RECORD_LIMIT } = editing;
+const { EDIT_MAX_DURATION, sessionDigest } = editing;
 
 const HUB = '00000000-0000-4000-8000-000000000001';
 const DEVICE = '00000000-0000-4000-8000-000000000002';
@@ -334,13 +335,16 @@ test('Route checks rights, replicas and limits', async () => {
     message: 'Edit registration limit reached',
   };
   for (let i = 1; i < EDIT_REPLICA_LIMIT; i++) {
-    await editingRoute(registry, registerRequest(session()), peer);
+    const id = i < EDIT_RECORD_LIMIT ? 'doc' : `doc-${i}`;
+    await editingRoute(registry, registerRequest(session(), { id }), peer);
   }
   const last = registerRequest(session());
   await assert.rejects(editingRoute(registry, last, peer), limited);
+  const next = registerRequest(session(), { id: 'doc-next' });
+  await assert.rejects(editingRoute(registry, next, peer), limited);
   const other = writer('device-b');
   const reply = await editingRoute(registry, last, other);
-  assert.equal(reply.others.length, 64);
+  assert.equal(reply.others.length, EDIT_RECORD_LIMIT);
 
   // Another replica's session: no renewal and no release
   const foreign = registerRequest(session(), { reserve: true });
@@ -399,7 +403,7 @@ test('Registrations are shown only to readers of the record', async () => {
   assert.deepEqual(Object.keys(visible), ['doc']);
   assert.equal(visible.doc.length, 2);
   assert.deepEqual(visible.doc[0], {
-    session: reservation.session,
+    session: sessionDigest(reservation.session),
     replica: DEVICE,
     started: 1000,
     expires: 61000,
@@ -582,7 +586,7 @@ test('Many sessions leave no files or entries behind', async () => {
   for (let i = 0; i < 1500; i++) {
     registry.remember(`doc-${i}`, [
       {
-        session: crypto.randomUUID(),
+        session: sessionDigest(crypto.randomUUID()),
         replica: 'device-b',
         started: now(),
         expires: now() + 1000,
@@ -720,4 +724,52 @@ test('Sends behind a hung one join a single waiting send', async () => {
   // One send for all 200 requests, and one for the flush
   assert.ok(calls - 1 <= 2, `${calls - 1} calls after the hang`);
   assert.equal(client.registry.sessionOf(session.session).remote, 'pending');
+});
+
+test('an expired registration still belongs to its replica', async () => {
+  const now = createClock();
+  const { registry } = await createRegistry({ replica: HUB, now });
+  const owner = writer(DEVICE);
+  const other = writer('device-b');
+  const request = registerRequest(crypto.randomUUID());
+  const { session } = request;
+  await editingRoute(registry, request, owner);
+  const own = await registry.open(draft(), { duration: 60000 });
+  now.advance(60000);
+  const denied = { code: 'EACCESS' };
+  const taken = registerRequest(own.session);
+  for (const theirs of [request, taken]) {
+    const release = { op: 'release', session: theirs.session };
+    await assert.rejects(editingRoute(registry, theirs, other), denied);
+    await assert.rejects(editingRoute(registry, release, other), denied);
+  }
+  assert.equal(registry.own(own.session, 'doc').id, 'doc');
+  await editingRoute(registry, request, owner);
+  const list = { op: 'list', ids: ['doc'] };
+  const { doc } = await editingRoute(registry, list, other);
+  assert.deepEqual(
+    doc.map((item) => item.session),
+    [sessionDigest(session)],
+  );
+});
+
+test('one replica leaves room for others in a record', async () => {
+  const { registry } = await createRegistry({ replica: HUB });
+  const crowd = writer(DEVICE);
+  const other = writer('device-b');
+  const plain = registerRequest(crypto.randomUUID());
+  await editingRoute(registry, plain, other);
+  const reserve = () => registerRequest(crypto.randomUUID(), { reserve: true });
+  for (let i = 0; i < 4; i++) await editingRoute(registry, reserve(), crowd);
+  const limited = { code: 'ELIMIT' };
+  await assert.rejects(editingRoute(registry, reserve(), crowd), limited);
+  // The node's own sessions have no such limit, a reply still does
+  for (let i = 0; i < 70; i++) {
+    await registry.open(draft(), { reserve: true });
+  }
+  const list = { op: 'list', ids: ['doc'] };
+  const { doc } = await editingRoute(registry, list, other);
+  const replicas = doc.map((item) => item.replica);
+  assert.equal(replicas.length, 9);
+  assert.equal(replicas.at(-1), 'device-b');
 });

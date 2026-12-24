@@ -767,6 +767,15 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   `{ erasures: true }` for a page of the list's own node
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
+- Keep an edit registration with the replica that made it also after its
+  expiry, and show others a digest of the session id instead of the id
+- Hold at most 4 edit registrations of one replica in one record, and show
+  at most as many of each in a reply
+- Keep the origin of a conflict head from its first arrival, so a later
+  import does not turn a `remote` head into a `local` one
+- Check the readers of an edit registration one at a time for each client;
+  requests made meanwhile for one record share the next check, which waits at
+  most 30 seconds for the one before it
 - Rebuild a file index with a page that leads back to itself, instead of
   following it for ever
 - Hold the periods when the clock runs ahead of the elapsed time by more than
@@ -796,6 +805,8 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   cut the history below it: a record merged in every round no longer grows
 - End a range transfer whose peer sends less than 64 KiB in `transferIdle`
   milliseconds of waiting; one byte in that time kept its handle
+- Go on with the wakes of a client after 30 seconds when a read filter does
+  not answer, and tell its late answer
 - Name the stream of an upload in its `writeRanges` call, so that a worker
   between a tab and the node can route it
 

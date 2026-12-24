@@ -1903,16 +1903,17 @@ expiry revokes nothing, and a reservation made offline only informs the
 local application. Writes reach only their own session.
 
 The `editing` route needs a grant with an attested `replica`. Registering
-needs `write` on the record; renewing or releasing another replica's session
-is `EACCESS`. A registration is shown, in replies, in `list` and in the
+needs `write` on the record; registering, renewing or releasing the session
+of another replica is `EACCESS`, also after it expired. Others see a digest
+of the session's id, never the id. A registration is shown, in replies, in `list` and in the
 `${unit}/editing` notification, only for a record that `exportPage` gives
 the grant, at the record's current policy: never in a local collection or a
 record made local, a versioned record only to grants that receive its
 history, and only to grants that may `read` it. Field rules and read filters
 are checked against its current value, and a check that fails denies. While
 keys are locked, a check that needs a protected value answers 423. A replica
-registers with its uplink only, one hop; a server holds at most 64
-registrations per replica and 4,096 in all.
+registers with its uplink only, one hop; a server holds at most 4
+registrations per replica and record, 64 per replica and 4,096 in all.
 
 A versioned record view edits through a session on the heads it shows when a
 change starts its pending edits, and `save()` writes with it: a compatible

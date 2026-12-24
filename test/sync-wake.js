@@ -3,8 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
+const { setImmediate: tick } = require('node:timers/promises');
 const { open, Permissions, registerStorage } = require('..');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, createHost, ROUTES, until } = require('./utils/metacom.js');
 
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
 
@@ -166,5 +167,107 @@ test(
     // The pass that held, and the newest 1024 ids
     assert.ok(rechecked.size <= 1025, `${rechecked.size} rechecked`);
     assert.ok(rechecked.has(ids.at(-1)));
+  },
+);
+
+test(
+  'a check that never ends holds back no later wake',
+  { timeout: 10000 },
+  async (t) => {
+    const records = { stuck: null, free: null, hidden: null };
+    const gate = Promise.withResolvers();
+    const late = Promise.withResolvers();
+    const asked = [];
+    let isArmed = false;
+    // The first checks of both records wait for the gate, the second check of
+    // `stuck` for ever
+    const filter = async (meta) => {
+      if (!isArmed) return true;
+      if (meta.id === records.hidden) return false;
+      asked.push(meta.id);
+      const times = asked.filter((id) => id === meta.id).length;
+      if (times === 1) await gate.promise;
+      else if (meta.id === records.stuck) await late.promise;
+      return true;
+    };
+    const { remote, socket } = await serveFiltered(t, filter);
+    const woken = [];
+    socket.api.globalstorage.on('change', () => void woken.push(1));
+    for (const name of Object.keys(records)) {
+      woken.length = 0;
+      records[name] = await remote.insert({ n: 0 }, { scope: 'room' });
+      await until(() => woken.length > 0);
+    }
+    woken.length = 0;
+    isArmed = true;
+    await remote.update(records.stuck, { n: 1 });
+    await until(() => asked.length === 1);
+    await remote.update(records.free, { n: 1 });
+    await until(() => asked.length === 2);
+    // A commit the client may not read makes both checks stale
+    await remote.update(records.hidden, { n: 1 });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    gate.resolve();
+    await until(() => asked.length === 3);
+    assert.equal(asked[2], records.stuck);
+    assert.equal(woken.length, 0);
+    t.mock.timers.tick(30000);
+    t.mock.timers.reset();
+    await until(() => woken.length === 1);
+    assert.equal(asked[3], records.free);
+    // A late answer is still told
+    late.resolve();
+    await until(() => woken.length === 2);
+  },
+);
+
+test(
+  'a request during a check that never ends is not lost',
+  { timeout: 10000 },
+  async (t) => {
+    const records = { shared: null, hidden: null };
+    const gates = [];
+    let isArmed = false;
+    let asked = 0;
+    // The first three checks of the record wait, each for its own gate
+    const filter = async (meta) => {
+      if (!isArmed) return true;
+      if (meta.id === records.hidden) return false;
+      const gate = gates[asked++];
+      if (gate) await gate.promise;
+      return true;
+    };
+    const { remote, socket } = await serveFiltered(t, filter);
+    const woken = [];
+    socket.api.globalstorage.on('change', () => void woken.push(1));
+    for (const name of Object.keys(records)) {
+      woken.length = 0;
+      records[name] = await remote.insert({ n: 0 }, { scope: 'room' });
+      await until(() => woken.length > 0);
+    }
+    woken.length = 0;
+    for (let i = 0; i < 3; i++) gates.push(Promise.withResolvers());
+    isArmed = true;
+    const change = (n) => remote.update(records.shared, { n });
+    const hide = (n) => remote.update(records.hidden, { n });
+    await change(1);
+    await until(() => asked === 1);
+    await hide(1);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    // Stale: the second check starts and never ends
+    gates[0].resolve();
+    await until(() => asked === 2);
+    // A newer change is checked beside it and becomes stale as well
+    await change(2);
+    await until(() => asked === 3);
+    await hide(2);
+    gates[2].resolve();
+    for (let i = 0; i < 20; i++) await tick();
+    assert.equal(woken.length, 0);
+    assert.equal(asked, 3);
+    t.mock.timers.tick(30000);
+    t.mock.timers.reset();
+    await until(() => woken.length === 1);
+    assert.equal(asked, 4);
   },
 );

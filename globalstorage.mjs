@@ -22861,11 +22861,15 @@ class Permissions {
 const EDITS_FOLDER = 'edits';
 const EDITS_LOCK = 'edits';
 const EDIT_FORMAT = 1;
+const EDIT_SESSION_DOMAIN = 'gs:edit:session:1';
 const EDIT_DURATION = 600000;
 const EDIT_MAX_DURATION = 3600000;
 const EDIT_LOCAL_LIMIT = 1024;
 const EDIT_REPLICA_LIMIT = 64;
 const EDIT_REMOTE_LIMIT = 4096;
+// Registrations of one replica in one record, also in a reply: one replica
+// never crowds the others out of it
+const EDIT_RECORD_LIMIT = 4;
 const EDIT_BASE_LIMIT = 16;
 const EDIT_LIST_IDS = 64;
 const EDIT_LIST_ENTRIES = 64;
@@ -22981,26 +22985,38 @@ const isEditEntry = (entry) => {
   return isTimed && typeof entry.reserve === 'boolean' && remoteState;
 };
 
+// The id of a session is known to its owner only, since a request names its
+// session by it. Everybody else gets this digest, which the owner can match
+const sessionDigest = (session) => {
+  const text = `${EDIT_SESSION_DOMAIN}:${session}`;
+  return createHash('sha256').update(text).digest('hex');
+};
+
 const isWireRegistration = (item) =>
   hasExactKeys(item, EDIT_REGISTRATION_KEYS) &&
-  isUuid(item.session) &&
+  isDigest(item.session) &&
   isReplicaLabel(item.replica) &&
   isNatural(item.started) &&
   isNatural(item.expires) &&
   typeof item.reserve === 'boolean';
 
+const copyRegistration = (item) => ({
+  session: item.session,
+  replica: item.replica,
+  started: item.started,
+  expires: item.expires,
+  reserve: item.reserve,
+});
+
 const wireRegistration = (entry) => ({
-  session: entry.session,
-  replica: entry.replica,
-  started: entry.started,
-  expires: entry.expires,
-  reserve: entry.reserve,
+  ...copyRegistration(entry),
+  session: sessionDigest(entry.session),
 });
 
 const parseRegistrations = (list) => {
   const isList = Array.isArray(list) && list.length <= EDIT_LIST_ENTRIES;
   if (!isList || !list.every(isWireRegistration)) throw invalidEditing();
-  return list.map(wireRegistration);
+  return list.map(copyRegistration);
 };
 
 const parseRegisterReply = (reply) => {
@@ -23022,10 +23038,12 @@ const parseListReply = (reply, ids) => {
   return result;
 };
 
-const viewRegistration = (entry, origin) => ({
-  ...wireRegistration(entry),
-  origin,
-});
+// Of the entries stored here only this replica's own show their id
+const viewEntry = (entry) => {
+  const isOwn = entry.origin === 'local';
+  const shown = isOwn ? copyRegistration(entry) : wireRegistration(entry);
+  return { ...shown, origin: entry.origin };
+};
 
 // Reservations first, then the oldest: a capped reply keeps the warnings
 const byReservation = (a, b) =>
@@ -23050,6 +23068,11 @@ const isLiveEntry = (entry, now) =>
 // Expiry ends every registration, local or remote, whichever process
 // opened it: a closed tab or a crash leaves nothing behind for good
 const isPurgeable = (entry, now) => entry.expires <= now;
+
+// A client changes only what it registered, also after the expiry: until a
+// purge the entry of another owner keeps its place
+const isOwnedBy = (entry, replica) =>
+  entry.origin === 'remote' && entry.replica === replica;
 
 const checkRequest = (request) => {
   const op = request?.op;
@@ -23091,6 +23114,20 @@ const isAllowed = async (check, resource) => {
   return allowed === true;
 };
 
+const fairEntries = (entries) => {
+  const counts = new Map();
+  const result = [];
+  for (let i = 0; i < entries.length; i++) {
+    const { replica } = entries[i];
+    const count = counts.get(replica) ?? 0;
+    if (count === EDIT_RECORD_LIMIT) continue;
+    counts.set(replica, count + 1);
+    result.push(entries[i]);
+    if (result.length === EDIT_LIST_ENTRIES) break;
+  }
+  return result;
+};
+
 const readableEntries = async (entries, peer) => {
   const visible = [];
   for (let i = 0; i < entries.length; i++) {
@@ -23099,7 +23136,7 @@ const readableEntries = async (entries, peer) => {
       visible.push(entry);
     }
   }
-  return visible.toSorted(byReservation).slice(0, EDIT_LIST_ENTRIES);
+  return fairEntries(visible.toSorted(byReservation));
 };
 
 const matchesBaseKind = (base, target) => {
@@ -23496,13 +23533,13 @@ class EditRegistry {
   editing(id) {
     const now = this.#now();
     const stored = this.registrations(id, '');
-    const result = stored.map((entry) => viewRegistration(entry, entry.origin));
-    const seen = new Set(stored.map((entry) => entry.session));
+    const result = stored.map(viewEntry);
+    const seen = new Set(stored.map((entry) => sessionDigest(entry.session)));
     const known = this.#known.get(id) ?? [];
     for (let i = 0; i < known.length; i++) {
       const item = known[i];
       const isShown = seen.has(item.session) || item.expires <= now;
-      if (!isShown) result.push(viewRegistration(item, 'uplink'));
+      if (!isShown) result.push({ ...item, origin: 'uplink' });
     }
     return result.toSorted(byReservation);
   }
@@ -23819,20 +23856,18 @@ class EditRegistry {
     const duration = Math.min(request.duration, EDIT_MAX_DURATION);
     return this.#locked(async () => {
       const found = this.#entries.get(request.session);
+      if (found && !isOwnedBy(found, replica)) throw accessDenied();
       // An expired one is replaced: the file is written over below
       if (found && isPurgeable(found, this.#now())) this.#drop(found);
       const previous = this.#entries.get(request.session);
       if (previous) {
-        const isTheirs =
-          previous.origin === 'remote' && previous.replica === replica;
-        if (!isTheirs) throw accessDenied();
         const isSameRecord =
           previous.id === request.id &&
           previous.entity === request.entity &&
           previous.scope === request.scope;
         if (!isSameRecord) throw invalidEditing();
       } else {
-        this.#checkRemoteLimits(replica);
+        this.#checkRemoteLimits(replica, request.id);
       }
       const now = this.#now();
       const entry = await this.#store({
@@ -23855,7 +23890,10 @@ class EditRegistry {
     });
   }
 
-  #checkRemoteLimits(replica) {
+  #checkRemoteLimits(replica, id) {
+    const isTheirs = (entry) => isOwnedBy(entry, replica);
+    const inRecord = this.registrations(id, '').filter(isTheirs);
+    if (inRecord.length >= EDIT_RECORD_LIMIT) throw editLimitError();
     const isFull = () =>
       (this.#replicas.get(replica) ?? 0) >= EDIT_REPLICA_LIMIT ||
       this.#remote >= EDIT_REMOTE_LIMIT;
@@ -23867,8 +23905,7 @@ class EditRegistry {
   remoteEntry(replica, session) {
     const entry = this.#entries.get(session);
     if (!entry || !isLiveEntry(entry, this.#now())) throw editNotFound();
-    const isTheirs = entry.origin === 'remote' && entry.replica === replica;
-    if (!isTheirs) throw accessDenied();
+    if (!isOwnedBy(entry, replica)) throw accessDenied();
     return entry;
   }
 
@@ -23888,14 +23925,10 @@ class EditRegistry {
     return this.#locked(async () => {
       const entry = this.#entries.get(session);
       if (!entry) return true;
-      if (isPurgeable(entry, this.#now())) {
-        await this.#erase(entry);
-        return true;
-      }
-      const isTheirs = entry.origin === 'remote' && entry.replica === replica;
-      if (!isTheirs) throw accessDenied();
+      if (!isOwnedBy(entry, replica)) throw accessDenied();
+      const isExpired = isPurgeable(entry, this.#now());
       await this.#erase(entry);
-      this.#notify(entry);
+      if (!isExpired) this.#notify(entry);
       return true;
     });
   }
@@ -24474,7 +24507,9 @@ class ConflictAnnotations {
 
   // Annotates these heads. `origins` names 'local' or 'remote' heads; a
   // conflict that goes on (a head in common) keeps its origins, `since`
-  // and `stale`, and `kept` while the heads are the same
+  // and `stale`, and `kept` while the heads are the same. A head it already
+  // has keeps the origin of its arrival: what came by one import is not
+  // this replica's own at the next
   async mark(id, heads, options = {}) {
     const sorted = heads.toSorted();
     const isHeads = isSortedDigests(sorted) && sorted.length > 1;
@@ -24487,11 +24522,11 @@ class ConflictAnnotations {
     for (let i = 0; i < sorted.length; i++) {
       const head = sorted[i];
       const earlier = isOngoing ? previous.origins[head] : undefined;
-      const origin = given[head] ?? earlier ?? 'unknown';
+      const origin = given[head] ?? 'unknown';
       if (!CONFLICT_ORIGINS.includes(origin)) {
         throw new TypeError('Invalid conflict origin');
       }
-      origins[head] = origin;
+      origins[head] = earlier ?? origin;
     }
     const isSame = isOngoing && sameConflictHeads(previous.heads, sorted);
     return this.#write({
@@ -28145,16 +28180,20 @@ const CLIENT_IMPORTS = 2;
 const IMPORT_IDLE = 5 * 60 * 1000;
 // Stale wake checks one client keeps for its filter, oldest dropped first
 const MAX_PENDING_WAKES = 1024;
+// How long the notices of one client wait for a check of the application
+const NOTICE_WAIT = 30000;
 
 // A refused pushed record is named in the answer by its public message
 const publicRefusal = (code) => ({ code, message: REMOTE_MESSAGE[code] });
 
-// Resolves when every task has settled or the time has passed
-const settleWithin = async (tasks, ms) => {
+// Resolves when every task has settled or the time has passed. With `holds`
+// the wait keeps the process alive
+const settleWithin = async (tasks, ms, holds = true) => {
   let timer = null;
   const expired = new Promise(
     (resolve) => void (timer = setTimeout(resolve, Math.min(ms, MAX_TIMER))),
   );
+  if (!holds) timer.unref?.();
   try {
     await Promise.race([Promise.allSettled([...tasks]), expired]);
   } finally {
@@ -28354,15 +28393,11 @@ const registerStorage = (host, storage, options = {}) => {
       .then(() => client.emit(`${unit}/change`, {}))
       .catch(() => {});
   };
-  // Only the record's readers hear of a registration, and only its id
-  const wakeEditing = (client, access, resource) => {
-    Promise.resolve()
-      .then(() => editingPeer(storage, access).canRead(resource))
-      .then((allowed) => {
-        if (allowed !== true) return null;
-        return client.emit(`${unit}/editing`, { id: resource.id });
-      })
-      .catch(() => {});
+  const tellEditing = async ({ client, access }, resource) => {
+    const allowed = await editingPeer(storage, access).canRead(resource);
+    if (allowed !== true) return;
+    const sent = client.emit(`${unit}/editing`, { id: resource.id });
+    Promise.resolve(sent).catch(() => {});
   };
   const watch = (client, access) => {
     if (clients.has(access.token)) return;
@@ -28372,6 +28407,7 @@ const registerStorage = (host, storage, options = {}) => {
     };
     access.signal.addEventListener('abort', forget, { once: true });
     const pending = new Set();
+    const editing = new Map();
     const entry = {
       client,
       access,
@@ -28379,6 +28415,8 @@ const registerStorage = (host, storage, options = {}) => {
       pending,
       settling: false,
       dirty: false,
+      editing,
+      telling: false,
     };
     clients.set(access.token, entry);
   };
@@ -28450,18 +28488,43 @@ const registerStorage = (host, storage, options = {}) => {
   // read, when the filter read other records at different moments
   const isWatching = (entry) =>
     !lifetime.aborted && clients.get(entry.access.token) === entry;
-  const settlePass = async (entry) => {
-    const { client, access, pending } = entry;
+  // The decision on one record, or null when its check outlasts the wait. A
+  // later answer is still told; one that a commit made stale is asked again,
+  // so there are no more checks than commits
+  const settleCheck = async (entry, id) => {
+    const { client, access } = entry;
     const internal = storage[SYNC_STORAGE];
+    const decide = () =>
+      exportSnapshot(internal, id, null, access)
+        .then((shared) => snapshotDecision(internal, shared, access))
+        .catch(() => 'denied');
+    let result = null;
+    let isLate = false;
+    const check = async () => {
+      result = await decide();
+      if (!isLate) return;
+      let decision = result;
+      while (decision === 'stale' && isWatching(entry)) {
+        decision = await decide();
+      }
+      if (decision === 'allowed' && isWatching(entry)) wake(client);
+    };
+    await settleWithin([check()], NOTICE_WAIT, false);
+    isLate = result === null;
+    return result;
+  };
+  const settlePass = async (entry) => {
+    const { client, pending } = entry;
     for (const id of [...pending]) {
       if (!isWatching(entry)) return;
       if (!pending.has(id)) continue;
-      const snapshot = exportSnapshot(internal, id, null, access);
-      const decision = await snapshot
-        .then((shared) => snapshotDecision(internal, shared, access))
-        .catch(() => 'denied');
-      if (decision === 'stale') continue;
+      // Taken out first: a request that comes during the check stays
       pending.delete(id);
+      const decision = await settleCheck(entry, id);
+      if (decision === 'stale') {
+        pending.add(id);
+        trimOldest(pending, MAX_PENDING_WAKES);
+      }
       if (decision === 'allowed') {
         pending.clear();
         wake(client);
@@ -28481,9 +28544,8 @@ const registerStorage = (host, storage, options = {}) => {
     }
   };
   const schedule = (entry) => {
-    if (entry.pending.size === 0) return;
     if (entry.settling) entry.dirty = true;
-    else settle(entry).catch(() => {});
+    else if (entry.pending.size > 0) settle(entry).catch(() => {});
   };
   // The commit that made the check stale may have notified before the id
   // was pending, so adding it takes that commit's pass. A wake is a hint
@@ -28524,12 +28586,32 @@ const registerStorage = (host, storage, options = {}) => {
       if (access.permit('read', event)) wake(client);
     }
   };
+  // Only the record's readers hear of a registration, and only its id. One
+  // check runs at a time for a client, and requests made meanwhile for one
+  // record share the next
+  // A check that never ends must not end the notices of its client: after
+  // the wait the next one starts, and a late answer is still told
+  const settleEditing = async (entry) => {
+    const { editing } = entry;
+    for (const [id, resource] of editing) {
+      if (!isWatching(entry)) break;
+      editing.delete(id);
+      await settleWithin([tellEditing(entry, resource)], NOTICE_WAIT, false);
+    }
+    entry.telling = false;
+  };
   const notifyEditing = (event) => {
     if (storage.entity(event.entity).sync === 'local') return;
     const { id, entity, scope } = event;
     const resource = { id, entity, scope };
-    for (const { client, access } of clients.values()) {
-      wakeEditing(client, access, resource);
+    for (const entry of clients.values()) {
+      const { editing } = entry;
+      editing.delete(id);
+      editing.set(id, resource);
+      trimOldest(editing, MAX_PENDING_WAKES);
+      if (entry.telling) continue;
+      entry.telling = true;
+      Promise.resolve().then(() => settleEditing(entry));
     }
   };
   const binary = storage.binary;

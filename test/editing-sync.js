@@ -7,6 +7,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { open, Permissions, registerStorage, generateKeys } = require('..');
 const { createMemoryFiles } = require('..');
 const { Connection, createHost, ROUTES, until } = require('./utils/metacom.js');
+const { sessionDigest } = require('../lib/editing.js');
 
 const METHODS = { ...ROUTES, editing: 'public' };
 const ALL = [{ read: true, write: true, delete: true }];
@@ -123,7 +124,7 @@ test('registrations reach the uplink, and local ones never do', async (t) => {
   const local = await phone.edit(draft);
   assert.equal(local.remote, 'local');
   const registered = server.db.editing(id).map((item) => item.session);
-  const expected = [offline.session, online.session];
+  const expected = [offline.session, online.session].map(sessionDigest);
   assert.deepEqual(registered.toSorted(), expected.toSorted());
   for (const item of server.db.editing(id)) {
     assert.deepEqual([item.replica, item.origin], ['phone', 'remote']);
@@ -173,7 +174,7 @@ test('other replicas hear of registrations they may read', async (t) => {
   await until(() => reservation.others.length > 0);
   assert.deepEqual(
     reservation.others.map((item) => [item.session, item.replica]),
-    [[watching.session, 'laptop']],
+    [[sessionDigest(watching.session), 'laptop']],
   );
   await until(() =>
     events.some((event) =>
@@ -183,7 +184,7 @@ test('other replicas hear of registrations they may read', async (t) => {
   const heard = events.at(-1);
   assert.equal(heard.id, id);
   const remote = heard.registrations.find((item) => item.origin === 'uplink');
-  assert.equal(remote.session, reservation.session);
+  assert.equal(remote.session, sessionDigest(reservation.session));
   assert.equal(remote.replica, 'phone');
   assert.equal(remote.reserve, true);
   assert.equal(laptop.editing(id).length, 2);
@@ -539,4 +540,84 @@ test('edits during a save build on it past synced changes', async (t) => {
     assert.equal((await phone.heads(id)).length, 1, entity);
     assert.deepEqual(await phone.get(id), { title: 'c', body: 'v2' }, entity);
   }
+});
+
+test('requests during a check of a client share the next one', async (t) => {
+  const server = await hub(t);
+  const card = { title: 'a', owner: 'b' };
+  const id = await server.db.insert(card, { entity: 'Card' });
+  const laptop = await openStorage(t);
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  let isHeld = false;
+  let checks = 0;
+  const filter = async () => {
+    if (!isHeld) return true;
+    checks++;
+    entered.resolve();
+    await gate.promise;
+    return true;
+  };
+  const socket = await server.attach(laptop, 'laptop', ALL, { filter });
+  const heard = [];
+  socket.api.globalstorage.on('editing', (event) => heard.push(event.id));
+  isHeld = true;
+  const writer = await server.caller('phone');
+  const first = register(id, 'Card', { base: null });
+  await writer(first);
+  await entered.promise;
+  const renew = { op: 'renew', session: first.session, duration: 1000 };
+  for (let i = 0; i < 10; i++) await writer(renew);
+  gate.resolve();
+  await until(() => heard.length >= 2);
+  assert.equal(checks, 2);
+  assert.deepEqual(heard, [id, id]);
+});
+
+test('a check that never ends holds back no later notice', async (t) => {
+  const server = await hub(t);
+  const card = { title: 'a', owner: 'b' };
+  const id = await server.db.insert(card, { entity: 'Card' });
+  const laptop = await openStorage(t);
+  const entered = Promise.withResolvers();
+  const gate = Promise.withResolvers();
+  let isHeld = false;
+  const filter = async () => {
+    if (!isHeld) return true;
+    isHeld = false;
+    entered.resolve();
+    return gate.promise;
+  };
+  const socket = await server.attach(laptop, 'laptop', ALL, { filter });
+  const heard = [];
+  socket.api.globalstorage.on('editing', (event) => heard.push(event.id));
+  const writer = await server.caller('phone');
+  const first = register(id, 'Card', { base: null });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  // Whether each wait for a check keeps the process alive
+  const waits = [];
+  const { setTimeout: start } = globalThis;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    const timer = start(callback, ms, ...args);
+    if (ms !== 30000) return timer;
+    const at = waits.push(true) - 1;
+    return {
+      [Symbol.toPrimitive]: () => timer,
+      unref: () => {
+        waits[at] = false;
+      },
+    };
+  });
+  isHeld = true;
+  await writer(first);
+  await entered.promise;
+  await writer({ op: 'renew', session: first.session, duration: 1000 });
+  assert.deepEqual(heard, []);
+  assert.deepEqual(waits, [false]);
+  t.mock.timers.tick(30000);
+  t.mock.timers.reset();
+  await until(() => heard.length === 1);
+  gate.resolve(true);
+  await until(() => heard.length === 2);
+  assert.deepEqual(heard, [id, id]);
 });

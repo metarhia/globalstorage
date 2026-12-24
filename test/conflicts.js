@@ -674,3 +674,18 @@ test('Annotations follow the heads, list conflicts, skip damage', async () => {
     ['ECORRUPT', 'ECORRUPT'],
   );
 });
+
+test('a head keeps the origin it arrived with', async () => {
+  const annotations = new ConflictAnnotations(createMemoryFiles());
+  const [mine, first, second] = ['1', '2', '3'].map((digit) =>
+    digit.repeat(64),
+  );
+  await annotations.mark('doc', [mine, first], {
+    origins: { [mine]: 'local', [first]: 'remote' },
+  });
+  // The next import finds the first one here
+  const next = await annotations.mark('doc', [first, second], {
+    origins: { [first]: 'local', [second]: 'remote' },
+  });
+  assert.deepEqual(next.origins, { [first]: 'remote', [second]: 'remote' });
+});

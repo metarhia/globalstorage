@@ -26,6 +26,10 @@ export interface EditRenewOptions {
 }
 
 export interface EditRegistration {
+  /**
+   * The id of a session of this replica (`origin: 'local'`), else a digest
+   * of the id: only its owner can name a session in a request.
+   */
   session: string;
   replica: string;
   origin: EditOrigin;
