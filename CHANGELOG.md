@@ -695,6 +695,16 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   range transfer without progress after `transferIdle` (30 seconds), both
   options of `registerStorage`; keep `binary.reservedHandles` (32) of the
   handles of a storage for local callers
+- Refuse a received revision whose depth is above the current time in
+  milliseconds plus one day (`EPROTOCOL`)
+- Limit the scope of a record and the default scope of an entity to 255
+  characters (`ESCHEMA`; a received record is refused with `EPROTOCOL`)
+- Drop a pushed revision import that waits longer than `importIdle` (5
+  minutes) for its next page, let a new offer replace the one that waited
+  longest when 8 are open, and limit the open imports of a client with
+  `clientImports` (2), both options of `registerStorage`
+- Replay a revision delta in time linear in its size: removals of keys no
+  longer copy the object each time
 - Keep a transfer draft per manifest, so a wrong SHA-256 manifest no longer
   blocks a binary, and remove a draft whose seal proves its manifest wrong;
   `writeRanges` and `finish` carry the digest of the manifest in `prepared`
@@ -706,8 +716,15 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   disjoint ranges in a draft
 - Refuse a draft bound to a manifest with several chunks below 64 KiB in an
   encrypted binary namespace (`ELIMIT`)
+- Refuse a received version with which the heads of its record would no longer
+  fit in one page (`ELIMIT`)
+- Read at most 256 local revisions for one page of a revision import, in the
+  read lock: the write lock is held only to stage received bodies
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
+- Limit a received state of a mutable or immutable record, alone and joined
+  into the stored one, with `maxStateBytes` (8 MiB in memory), an option of
+  `open`; a larger one is refused with `ELIMIT`
 - End a range transfer whose peer sends less than 64 KiB in `transferIdle`
   milliseconds of waiting; one byte in that time kept its handle
 - Name the stream of an upload in its `writeRanges` call, so that a worker

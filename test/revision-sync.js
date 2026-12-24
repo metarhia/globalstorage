@@ -441,3 +441,62 @@ test('a cycle that fails after a new request runs again', async (t) => {
   assert.equal(errors.length, 1);
   assert.deepEqual(await b.get(id), { count: 39 });
 });
+
+// An offer of one keyframe on top of `parent`, which its sender declares cut
+// A keyframe and a peer that offers it: as an exporter, the peer also sends
+// each parent it made here that is neither cut nor known to the importer
+const keyframes = new Map();
+const cutKeyframe = async (offer, parent, depth, count, cut = parent) => {
+  const data = { present: true, value: { count } };
+  const parents = [parent];
+  const node = { kind: 'snapshot', schema: 1, parents, depth, data };
+  const hash = await revisionId(offer, node);
+  const message = { ...offer, heads: [hash] };
+  message.revision = await logicalRevision(message);
+  keyframes.set(hash, { hash, node, cut });
+  const revisionNodes = async (offered, cursor, request) => {
+    const known = request?.known ?? [parent];
+    const nodes = [keyframes.get(hash)];
+    while (nodes.at(-1).cut === null) {
+      const [next] = nodes.at(-1).node.parents;
+      if (known.includes(next) || !keyframes.has(next)) break;
+      nodes.push(keyframes.get(next));
+    }
+    return { nodes, cursor: null, depth: null };
+  };
+  return { hash, message, revisionNodes };
+};
+
+test('a received revision depth leaves room for changes', async (t) => {
+  const { storage } = await setup();
+  const { storage: other } = await setup();
+  t.after(() => Promise.all([storage.close(), other.close()]));
+  const access = Permissions.local(rules);
+  const id = await storage.insert({ count: 0 }, { entity: 'Document' });
+  const page = await storage.sync.exportPage(null, { access });
+  const [offer] = page.records;
+  const absent = 'c'.repeat(64);
+  const receive = async (depth) => {
+    const next = await cutKeyframe(offer, absent, depth, 1);
+    const { message, revisionNodes } = next;
+    await other.sync.importPage([message], { access, revisionNodes });
+  };
+  for (const depth of [Number.MAX_SAFE_INTEGER, 2 ** 48]) {
+    await assert.rejects(receive(depth), { code: 'EPROTOCOL' });
+  }
+  assert.equal(await other.has(id), false);
+  // The deepest keyframe accepted still takes changes that others accept
+  await receive(Date.now());
+  await other.update(id, { count: 2 });
+  await storage.sync.importPage(
+    (await other.sync.exportPage(null, { access })).records,
+    {
+      access,
+      revisionNodes: (message, cursor, request) =>
+        other.sync.revisionNodes(message, cursor, { access, ...request }),
+    },
+  );
+  assert.equal((await storage.describeHistory(id)).order.length, 3);
+  await other.delete(id);
+  assert.equal(await other.has(id), false);
+});

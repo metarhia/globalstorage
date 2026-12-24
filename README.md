@@ -334,6 +334,9 @@ An invalid id makes a mutation throw `TypeError('Invalid record id')`. Reads
 References, permission rules (`ids`, `prefix`), indexes, signatures, revision
 identities, contracts and synchronization all use the id you chose.
 
+A scope is a string of at most 255 characters. A longer one makes a write
+fail with `ESCHEMA`, and a received record with it is refused (`EPROTOCOL`).
+
 An id never reaches a path. A record is stored as `records/<xx>/<slot>.json`,
 where `slot` is the SHA-256 of a fixed domain line and the id, in 64 hex
 digits, and `xx` is its first two digits. Revisions live under
@@ -1425,9 +1428,14 @@ pushing it leaves the record to its next cycle, which runs in the same
 `'error'` event and the next cycle runs, up to 8 failures in a row: `sync()`
 resolves once a cycle succeeds and rejects after the eighth failure.
 Limits that remain: a storage service holds at most 8 pending pushed imports,
-one per grant, each until it publishes, fails, is replaced by a new offer of
-its grant or the grant ends; staging has no budget of its own beyond the
-storage quota; and on Node.js a crash inside a staging write can leave a
+one per grant and `clientImports` (2 by default) per client, each until it
+publishes, fails, is replaced by a new offer of its grant, waits longer than
+`importIdle` milliseconds (300,000 by default) until its next page has arrived
+whole, or the grant ends. The timeout of the pusher's calls bounds a page as
+well, so clients on slow links need a longer one there too. An offer over a
+limit takes the place of the import that waited longest, whose pusher starts
+that record again in its next cycle; staging has no budget of its own beyond
+the storage quota; and on Node.js a crash inside a staging write can leave a
 `.partial-` temporary file in `staging/`, which no sweep removes.
 A network session performs this exchange automatically. When copying a page
 directly between stores, use the exporting grant for the revision resolver.
@@ -1528,8 +1536,10 @@ record revision on every replica. Each replica keeps its own local history
 of the versions it stored. An export sends the current heads with their
 states and clocks; `revisionNodes` answers `EACCESS` for these records. The
 receiver drops versions that its heads have seen, adopts successors and keeps
-concurrent versions as competing heads; `get` then answers `ECONFLICT`. Two
-competing heads reconcile automatically only when their states are equal,
+concurrent versions as competing heads; `get` then answers `ECONFLICT`. The
+heads of a record have to fit in one page (1 MiB as UTF-16) together: a
+version that would exceed it is refused with `ELIMIT` until they are resolved.
+Two competing heads reconcile automatically only when their states are equal,
 or when this replica holds every common version both clocks witnessed and
 those agree, and the three-way merge has no field conflict (the collection's
 `conflicts` policy, below, can keep them instead). Nothing is decided by
@@ -1625,6 +1635,22 @@ file error, still stops the page, and it is sent again later. A storage
 service applies the rest of a pushed page, revision offers included, and
 names each refused record in its answer by id, code and the fixed public
 message of the code.
+
+A received state of a mutable or immutable record is refused with `ELIMIT`
+when it takes more than `maxStateBytes` in memory, two bytes for a character
+(8 MiB by default, an option of `open`), and so is a change that would make
+the stored state larger than that. The default admits everything one text
+message of Metacom holds with its default limit of 4 MiB. Local writes are not
+limited, so an application keeps the records it synchronizes below the limits
+of its connection; large content belongs in a binary. A record that several
+write fills up for all of them: one writer can bring its state close to the
+limit, and then every received change that makes it larger is refused. Clearing
+a large value passes, but removing many small fields is refused as well, since
+a mutable state remembers each removed field. A deletion of the record always
+passes and gives the room back. Two replicas that each add a large value to
+one record can both stay below the limit while the joined state is above it.
+Each then refuses the change of the other with `ELIMIT`, and they differ until
+one of them clears its value or deletes the record.
 
 The uplink session lists a refused record without its content, one entry
 per record id and direction, `{ id, entity, scope, revision, code,

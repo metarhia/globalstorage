@@ -877,3 +877,168 @@ test('lists of interrupted publications go with the next commit', async (t) => {
   assert.deepEqual(await db.get(id), { n: 20 });
   assert.deepEqual(await stagedNames(raw), []);
 });
+
+// Clients that offer a history of their own and wait for its first request
+const pushers = async (t, options = {}) => {
+  const { offer, revisionNodes } = await source(t, 2);
+  const { db, files } = await receiver(t);
+  const units = {};
+  const permissions = new Permissions();
+  const service = registerStorage(createHost(units), db, {
+    ...options,
+    permissions,
+    methods: ROUTES,
+  });
+  t.after(() => service.close());
+  const connect = async () => {
+    const socket = new Connection(units);
+    socket.open();
+    t.after(() => socket.close());
+    await socket.load('globalstorage');
+    const remote = socket.api.globalstorage;
+    // Another grant of the same client
+    const start = async () => {
+      const token = permissions.grant(rules);
+      const push = async (envelope) => {
+        const { progress } = await remote.importPage({ token, envelope });
+        return progress;
+      };
+      const progress = await push({ offer });
+      assert.equal(progress.more, true);
+      const finish = async () => {
+        const { nodes, depth } = await revisionNodes(offer, null, progress);
+        return push({ id: progress.id, nodes, depth, more: false });
+      };
+      return { finish };
+    };
+    return { start };
+  };
+  return { connect, db, files, offer };
+};
+
+test('an offer replaces the pushed import that waits longest', async (t) => {
+  const { connect, db, offer } = await pushers(t);
+  const waiting = [];
+  for (let i = 0; i < 9; i++) {
+    const client = await connect();
+    waiting.push(await client.start());
+  }
+  await assert.rejects(waiting[0].finish(), { code: 403 });
+  assert.equal((await waiting[8].finish()).more, false);
+  assert.deepEqual(await db.get(offer.id), { n: 2 });
+});
+
+test('a client has a share of the pushed imports', async (t) => {
+  const { connect } = await pushers(t, { clientImports: 1 });
+  const other = await connect();
+  const kept = await other.start();
+  const client = await connect();
+  const first = await client.start();
+  const second = await client.start();
+  await assert.rejects(first.finish(), { code: 403 });
+  assert.equal((await second.finish()).more, false);
+  assert.equal((await kept.finish()).more, false);
+});
+
+test('a pushed import that waits too long ends', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { connect } = await pushers(t, { importIdle: 1000 });
+  const client = await connect();
+  const slow = await client.start();
+  t.mock.timers.tick(999);
+  const { finish } = await client.start();
+  t.mock.timers.tick(1);
+  await assert.rejects(slow.finish(), { code: 403 });
+  assert.equal((await finish()).more, false);
+  await assert.rejects(pushers(t, { importIdle: 0 }), RangeError);
+});
+
+test('an import passes a long local history in short steps', async (t) => {
+  const raw = createMemoryFiles();
+  let isExclusive = false;
+  let exclusive = 0;
+  let reads = 0;
+  const lock = (key, mode, task, options) => {
+    if (key !== 'records') return raw.lock(key, mode, task, options);
+    const run = async () => {
+      isExclusive = mode === 'exclusive';
+      try {
+        return await task();
+      } finally {
+        isExclusive = false;
+      }
+    };
+    return raw.lock(key, mode, run, options);
+  };
+  const read = (folder, ...args) => {
+    if (folder.startsWith('revisions/')) {
+      reads++;
+      if (isExclusive) exclusive++;
+    }
+    return raw.read(folder, ...args);
+  };
+  const db = await open({ files: { ...raw, lock, read }, schema });
+  const peer = await open({ memory: true, schema });
+  t.after(() => Promise.all([db.close(), peer.close()]));
+  const id = await peer.insert({ n: 0 }, { entity: 'Doc' });
+  const transfer = async () => {
+    const page = await peer.sync.exportPage(null, { access });
+    const steps = [];
+    reads = 0;
+    exclusive = 0;
+    const revisionNodes = (offer, cursor, request) => {
+      steps.push(reads);
+      reads = 0;
+      const options = { access, ...request };
+      return peer.sync.revisionNodes(offer, cursor, options);
+    };
+    await db.sync.importPage(page.records, { access, revisionNodes });
+    return steps;
+  };
+  await transfer();
+  for (let i = 1; i <= 1000; i++) await db.update(id, { n: i });
+  await peer.update(id, { other: true });
+  const steps = await transfer();
+  assert.ok(steps.length >= 4, `${steps.length} requests`);
+  // A window of 256 revisions and the ones read to start
+  assert.ok(Math.max(...steps) <= 300, `${steps} reads`);
+  assert.deepEqual(await db.get(id), { n: 1000, other: true });
+  assert.ok(exclusive < 50, `${exclusive} reads in the write lock`);
+});
+
+test('an import goes on after a commit behind its staging', async (t) => {
+  const { db, id, offer, revisionNodes, files } = await diverged(t, 300);
+  const { write } = files;
+  let edits = 0;
+  let pending = null;
+  files.write = (folder, name, ...args) => {
+    // The edit waits for the lock the staging holds and goes next
+    if (folder === 'staging' && pending === null) {
+      pending = db.update(id, { side: ++edits });
+    }
+    return write(folder, name, ...args);
+  };
+  await db.sync.importPage([offer], {
+    access,
+    async revisionNodes(...args) {
+      await pending;
+      pending = null;
+      return revisionNodes(...args);
+    },
+  });
+  files.write = write;
+  assert.ok(edits >= 3, `${edits} edits`);
+  assert.deepEqual(await db.get(id), { n: 300, side: edits });
+  assert.equal((await db.validate()).valid, true);
+});
+
+test('a pushed import waits for a page over a slow link', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { connect } = await pushers(t);
+  const gone = await (await connect()).start();
+  t.mock.timers.tick(5 * 60 * 1000);
+  await assert.rejects(gone.finish(), { code: 403 });
+  const slow = await (await connect()).start();
+  t.mock.timers.tick(4 * 60 * 1000);
+  assert.equal((await slow.finish()).more, false);
+});

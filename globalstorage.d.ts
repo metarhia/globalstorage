@@ -327,6 +327,13 @@ export interface StorageOptions {
   journalAgeMs?: number;
   journalBytes?: number;
   /**
+   * Bytes a received state of a mutable or immutable record may take in
+   * memory (two for a character), alone and joined into the stored one,
+   * 8 MiB by default. A larger one is refused with `ELIMIT`. Local writes
+   * are not limited.
+   */
+  maxStateBytes?: number;
+  /**
    * Clock of entry periods in ms (default `Date.now`): an entry is
    * accepted into the 5-minute UTC period of this time, or of the newest
    * period accepted before when the clock went back or is held.
@@ -1118,6 +1125,13 @@ export function registerStorage(
      * before it fails with status 413, 30000 by default.
      */
     transferIdle?: number;
+    /** Pushed revision imports one client has open, 2 by default. */
+    clientImports?: number;
+    /**
+     * Milliseconds a pushed revision import waits until its next page has
+     * arrived whole, 300000 by default. Then it is dropped.
+     */
+    importIdle?: number;
     authorizeContract?(
       request: import('./lib/contract').ContractAuthorization,
       context: object,

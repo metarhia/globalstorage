@@ -10,6 +10,7 @@ const HEX = Array.from({ length: 256 }, (_, i) =>
   i.toString(16).padStart(2, '0'),
 );
 const MAX_RECORD_ID_BYTES = 1024;
+const MAX_SCOPE_LENGTH = 255;
 const MAX_REPLICA_BYTES = 256;
 const formatEncoder = new TextEncoder();
 
@@ -72,6 +73,10 @@ const isBoundedText = (value, max) =>
 
 // Record ids are compared exactly: no normalization, folding or trimming
 const isRecordId = (value) => isBoundedText(value, MAX_RECORD_ID_BYTES);
+
+// Each journal entry of a record repeats its scope
+const isRecordScope = (value) =>
+  typeof value === 'string' && value.length <= MAX_SCOPE_LENGTH;
 
 // The label an application attests for a replica that holds a grant
 const isReplicaLabel = (value) => isBoundedText(value, MAX_REPLICA_BYTES);
@@ -4235,6 +4240,10 @@ const patchRevision = (node, op, index, owned) => {
   const isLast = index === path.length - 1;
   if (isLast && op.length === 1) {
     if (!Object.hasOwn(node, key)) return node;
+    if (owned.has(node)) {
+      delete node[key];
+      return node;
+    }
     const result = omitRevisionKey(node, key);
     owned.add(result);
     return result;
@@ -6641,7 +6650,7 @@ const checkEntity = (entity, names) => {
     throw schemaError(`Invalid authority policy of ${entity.name}`);
   }
   entity.authority = copyJson(entity.authority);
-  if (typeof entity.scope !== 'string' || !isJson(entity.scope)) {
+  if (!isRecordScope(entity.scope) || !isJson(entity.scope)) {
     throw schemaError(`Invalid scope of ${entity.name}`);
   }
   for (const field of entity.fields.values()) {
@@ -24758,6 +24767,16 @@ const checkTime = (time) => {
   throw codedError('ECLOCK', 'Record time is ahead of the local clock');
 };
 
+// The depth of a keyframe without its parent is a claim. A record gets far
+// less than one revision a millisecond, so the depths of any history stay
+// below the time, and changes of the record always have room above a claim
+const checkDepth = (depth) => {
+  if (depth <= Date.now() + MAX_AHEAD_MS) return;
+  throw codedError('EPROTOCOL', 'Revision depth exceeds its limit');
+};
+
+const stateLimit = () => codedError('ELIMIT', 'Record state exceeds its limit');
+
 const scopeOf = (command, entity, before) =>
   before?.meta.scope ?? command.options.scope ?? entity.scope;
 
@@ -24770,10 +24789,12 @@ const planOf = (command, entity, before, state, isDeleted) => {
   if (policy !== 'local' && policy !== entity.sync) {
     throw schemaError('Invalid synchronization policy for this entity');
   }
+  const scope = scopeOf(command, entity, before);
+  if (!isRecordScope(scope)) throw schemaError('Invalid record scope');
   return {
     id: command.id,
     entity,
-    scope: scopeOf(command, entity, before),
+    scope,
     state,
     deleted: isDeleted,
     heads: before?.meta.heads ?? [],
@@ -24781,6 +24802,8 @@ const planOf = (command, entity, before, state, isDeleted) => {
     // This replica's highest dot counter for a versioned snapshot record,
     // kept before its heads are dropped
     counter: 0,
+    // Limit of a state that received parts join into, see `maxStateBytes`
+    stateBytes: Infinity,
     sync: policy,
     before,
     signal: options.signal,
@@ -26183,6 +26206,8 @@ const VERSION_KEYS = ['id', 'schema', 'clock', 'state'];
 const ADVERTISED = 1;
 const LOCAL = 2;
 const staleImport = Symbol('retry import');
+// Pushed imports one storage service has open
+const MAX_IMPORTS = 8;
 // Changes of the record one import call goes through before it fails
 const STALE_ATTEMPTS = 8;
 const changedThroughout = () =>
@@ -26203,8 +26228,7 @@ const checkIncoming = (storage, message, before) => {
     throw codedError('EPROTOCOL', 'Invalid record message');
   }
   const entity = storage.entity(message.entity);
-  const isScope = typeof message.scope === 'string';
-  const isIdentity = isRecordId(message.id) && isScope;
+  const isIdentity = isRecordId(message.id) && isRecordScope(message.scope);
   if (!isIdentity || entity.strategy !== message.strategy) {
     throw codedError('EPROTOCOL', 'Unexpected record identity or strategy');
   }
@@ -26242,6 +26266,18 @@ const checkIncoming = (storage, message, before) => {
   const isSame = meta.entity === message.entity && meta.scope === message.scope;
   if (!isSame) throw codedError('EPROTOCOL', 'Record identity conflicts');
   return entity;
+};
+
+const STATE_KINDS = ['state', 'immutable', 'delta'];
+
+// A state arrives whole, so it has a budget of its own, checked before any
+// lock is taken. The commit checks the state it joins into
+const checkReceivedState = (message, limit) => {
+  if (!STATE_KINDS.includes(message.kind)) return;
+  if (!isJson(message.state)) {
+    throw codedError('EPROTOCOL', 'Invalid record state');
+  }
+  if (jsonCost(message.state) > limit) throw stateLimit();
 };
 
 const receivedPlan = (entity, message, before, state, deleted, access) => {
@@ -26307,6 +26343,7 @@ const receiveMutable = async (internals, entity, message, before, access) => {
   if (next === state && isCurrent(before, entity, message)) return false;
 
   const plan = receivedPlan(entity, message, before, next, !isLive, access);
+  plan.stateBytes = internals.stateBytes;
   const delta = diff(state, next);
   await internals.commit(plan, { kind: 'delta', delta }, previous, data);
   return true;
@@ -26572,6 +26609,21 @@ const reconcileHeads = async (internals, entity, message, heads, options) => {
   return { ...merged, state: decision.state };
 };
 
+// An export sends all heads in one message, so the ones a record collects
+// fit in the page budget together, as each offer does
+const checkHeadsCost = async (message, heads, load, stateOf) => {
+  const header = { ...publicMeta(message), kind: 'versions', heads };
+  let cost = jsonCost({ ...header, versions: heads });
+  for (const id of heads) {
+    const { schema, clock } = await load(id);
+    const state = await stateOf(id);
+    cost += jsonCost({ id, schema, clock, state });
+    if (cost > PAGE_BUDGET) {
+      throw codedError('ELIMIT', 'Version heads exceed the page budget');
+    }
+  }
+};
+
 // Imports the head versions of a versioned snapshot record (N4 3.6). Only
 // states and clocks arrive; stored versions get this replica's own parents
 const receiveVersions = async (
@@ -26654,6 +26706,7 @@ const receiveVersions = async (
   const addsProof = Boolean(message.proof) && !before?.meta.proof;
   if (sameHeads(heads, previous) && !addsProof) return false;
   const stateOf = (hash) => states.get(hash) ?? reconstruct(hash, load);
+  if (heads.length > 1) await checkHeadsCost(message, heads, load, stateOf);
   const current = heads.length === 1 ? await stateOf(heads[0]) : null;
   const prior =
     previous.length === 1 ? await reconstruct(previous[0], stored) : null;
@@ -26709,6 +26762,7 @@ class RevisionImport {
     this.last = null;
     this.cuts = new Set();
     this.received = false;
+    this.isPlaced = false;
   }
 
   // The record changed under the import (`staleImport`), read again in the
@@ -26809,20 +26863,18 @@ class RevisionImport {
   }
 
   // The exporter is at `depth`: list local revisions from there down by a
-  // page of depth levels, and forget those it has passed
+  // page of depth levels, and forget those it has passed. One call reads a
+  // window of local revisions: with more of them above `depth` the exporter
+  // has nothing to send and asks again with the lower floor
   async advance(depth) {
     const { known, local } = this;
     for (const [hash, at] of known) if (at > depth) known.delete(hash);
-    let added = 0;
-    while (local.size > 0 && !this.done) {
+    for (let i = 0; i < KNOWN_WINDOW; i++) {
+      if (local.size === 0 || this.done) break;
       const { depth: at } = local.top;
-      const isEnough = at < depth - NODE_PAGE || added >= KNOWN_WINDOW;
-      if (at < depth && isEnough) break;
+      if (at < depth - NODE_PAGE) break;
       const { hash } = await local.next();
-      if (at <= depth) {
-        this.know(hash, at);
-        added++;
-      }
+      if (at <= depth) this.know(hash, at);
     }
     this.floor = local.size > 0 ? local.top.depth + 1 : 0;
   }
@@ -26833,6 +26885,9 @@ class RevisionImport {
     return { known: [...this.known.keys()].sort(), floor: this.floor };
   }
 
+  // Bodies are staged in the write lock, local revisions read in the read
+  // lock. A change of the record between the two makes the caller give the
+  // same page again, whose bodies are in place by then
   async receive(nodes, depth, more) {
     if (
       !Array.isArray(nodes) ||
@@ -26842,69 +26897,77 @@ class RevisionImport {
       throw codedError('ELIMIT', 'Invalid revision page');
     }
     if (more ? !isNatural(depth) : depth !== null) throw invalidOrder();
+    const { write, observe } = this.internal;
+    if (nodes.length > 0 && !this.isPlaced) {
+      await this.guard(write, () => this.place(nodes));
+      this.isPlaced = true;
+    }
+    await this.guard(observe, async () => {
+      if (!more) {
+        if (this.done) return;
+        const message = 'Incomplete advertised revision ancestry';
+        throw codedError('EPROTOCOL', message);
+      }
+      if (this.last && depth > this.last.depth) throw invalidOrder();
+      if (depth < this.floor) {
+        await this.advance(depth);
+        return;
+      }
+      if (nodes.length > 0) return;
+      throw codedError('EPROTOCOL', 'Revision continuation made no progress');
+    });
+    this.isPlaced = false;
+  }
+
+  async place(nodes) {
     const { id } = this.message;
     const { records } = this.internal;
-    await this.guard(this.internal.write, async () => {
-      for (const item of nodes) {
-        this.signal.throwIfAborted();
-        const { hash, node: body, cut } = item ?? {};
-        const child = this.frontier.get(hash);
-        if (child === undefined) {
-          throw codedError('EPROTOCOL', 'Unrequested revision body');
-        }
-        if (!body) throw codedError('EPROTOCOL', 'Missing revision body');
-        const text = await records
-          .sealNode(id, hash, body, this.message)
-          .catch(invalidBody);
-        const node = body;
-        if (cut !== null && (!isKeyframe(node) || cut !== node.parents[0])) {
-          throw codedError('EPROTOCOL', 'Invalid revision body or boundary');
-        }
-        const position = { depth: node.depth, hash };
-        if (
-          node.depth >= child ||
-          (this.last && compareDepth(position, this.last) >= 0)
-        ) {
-          throw invalidOrder();
-        }
-        if (!this.staged.has(hash)) {
-          await records.stageNode(this.stage, hash, text);
-          this.staged.add(hash);
-        }
-        this.load.remember(hash, node);
-        this.frontier.delete(hash);
-        this.last = position;
-        this.received = true;
-        if (cut !== null) this.cuts.add(cut);
-        for (const parent of node.parents) {
-          if (parent === cut) continue;
-          const at = this.known.get(parent);
-          if (at !== undefined) {
-            if (at >= node.depth) throw invalidOrder();
-            continue;
-          }
-          const below = this.frontier.get(parent) ?? Infinity;
-          this.frontier.set(parent, Math.min(below, node.depth));
-        }
-        if (this.frontier.size > REVISION_FRONTIER) {
-          throw codedError('ELIMIT', 'Revision frontier exceeds its limit');
-        }
+    for (const item of nodes) {
+      this.signal.throwIfAborted();
+      const { hash, node: body, cut } = item ?? {};
+      const child = this.frontier.get(hash);
+      if (child === undefined) {
+        throw codedError('EPROTOCOL', 'Unrequested revision body');
       }
-      if (!more) {
-        if (!this.done) {
-          throw codedError(
-            'EPROTOCOL',
-            'Incomplete advertised revision ancestry',
-          );
-        }
-      } else if (this.last && depth > this.last.depth) {
+      if (!body) throw codedError('EPROTOCOL', 'Missing revision body');
+      const text = await records
+        .sealNode(id, hash, body, this.message)
+        .catch(invalidBody);
+      const node = body;
+      if (cut !== null && (!isKeyframe(node) || cut !== node.parents[0])) {
+        throw codedError('EPROTOCOL', 'Invalid revision body or boundary');
+      }
+      checkDepth(node.depth);
+      const position = { depth: node.depth, hash };
+      if (
+        node.depth >= child ||
+        (this.last && compareDepth(position, this.last) >= 0)
+      ) {
         throw invalidOrder();
-      } else if (depth < this.floor) {
-        await this.advance(depth);
-      } else if (nodes.length === 0) {
-        throw codedError('EPROTOCOL', 'Revision continuation made no progress');
       }
-    });
+      if (!this.staged.has(hash)) {
+        await records.stageNode(this.stage, hash, text);
+        this.staged.add(hash);
+      }
+      this.load.remember(hash, node);
+      this.frontier.delete(hash);
+      this.last = position;
+      this.received = true;
+      if (cut !== null) this.cuts.add(cut);
+      for (const parent of node.parents) {
+        if (parent === cut) continue;
+        const at = this.known.get(parent);
+        if (at !== undefined) {
+          if (at >= node.depth) throw invalidOrder();
+          continue;
+        }
+        const below = this.frontier.get(parent) ?? Infinity;
+        this.frontier.set(parent, Math.min(below, node.depth));
+      }
+      if (this.frontier.size > REVISION_FRONTIER) {
+        throw codedError('ELIMIT', 'Revision frontier exceeds its limit');
+      }
+    }
   }
 
   async validate(state, schema) {
@@ -27233,10 +27296,6 @@ const receiveWith = async (
   const before = await internals.records.read(message.id);
   const entity = checkIncoming(storage, message, before);
   assertAuthority(entity, message, before);
-  const hasState = message.kind === 'state' || message.kind === 'immutable';
-  if (hasState && !isJson(message.state)) {
-    throw codedError('EPROTOCOL', 'Invalid record state');
-  }
   const revision =
     message.kind === 'delta'
       ? message.revision
@@ -27362,6 +27421,7 @@ const prepareImport = async (storage, message, access, signal, options) => {
 
 const receiveRecord = async (storage, message, access, signal, options) => {
   checkIncoming(storage, message, null);
+  checkReceivedState(message, storage[SYNC_STORAGE].stateBytes);
   for (let attempt = 0; attempt < STALE_ATTEMPTS; attempt++) {
     signal?.throwIfAborted();
     access.signal.throwIfAborted();
@@ -27434,12 +27494,17 @@ const rebased = async (entry, operation) => {
   }
 };
 
-const pushImports = (storage) => {
+// `pending` lists the import used last at its end. One more import than the
+// service or its client may have open takes the place of the one that waits
+// for its pusher the longest, and `idle` milliseconds end such a wait
+const pushImports = (storage, limits) => {
+  const { clientImports, idle } = limits;
   const pending = new Map();
   const releasing = new Set();
   // An entry leaves at once; its staging is removed after, and an exchange
   // in flight releases its own import when it ends. Releases never reject
   const drop = (entry) => {
+    clearTimeout(entry.timer);
     entry.signal.removeEventListener('abort', entry.abort);
     if (pending.get(entry.owner) === entry) pending.delete(entry.owner);
     const released = entry.transfer?.release() ?? Promise.resolve();
@@ -27447,30 +27512,43 @@ const pushImports = (storage) => {
     return released.then(() => releasing.delete(released));
   };
   const dropIdle = (entry) => (entry.busy ? null : drop(entry));
+  const wait = (entry) => {
+    pending.delete(entry.owner);
+    pending.set(entry.owner, entry);
+    entry.timer = setTimeout(dropIdle, idle, entry);
+    entry.timer.unref?.();
+  };
+  const makeRoom = (client) => {
+    const entries = [...pending.values()];
+    const own = entries.filter((entry) => entry.client === client);
+    const isOwn = own.length >= clientImports;
+    if (!isOwn && entries.length < MAX_IMPORTS) return null;
+    const oldest = (isOwn ? own : entries).find(({ busy }) => !busy);
+    if (oldest) return drop(oldest);
+    throw codedError('ELIMIT', 'Pending revision import limit');
+  };
   return {
     clear: () =>
       Promise.all([...[...pending.values()].map(dropIdle), ...releasing]),
-    async exchange(message, access) {
+    async exchange(message, access, client) {
       const owner = access.token;
       let entry = pending.get(owner);
       let released;
       if (entry?.busy) throw codedError('ECONFLICT', 'Revision import is busy');
       if (message?.offer) {
-        if (!entry && pending.size >= 8) {
-          throw codedError('ELIMIT', 'Pending revision import limit');
-        }
-        released = entry ? drop(entry) : undefined;
+        released = entry ? drop(entry) : makeRoom(client);
         const { signal } = access;
         const id = createUuid();
         const abort = () => dropIdle(entry);
-        entry = { id, signal, abort, owner, busy: false, transfer: null };
-        entry.stale = 0;
+        const state = { busy: false, transfer: null, timer: null, stale: 0 };
+        entry = { id, signal, abort, owner, client, ...state };
         signal.addEventListener('abort', abort, { once: true });
         pending.set(owner, entry);
       } else if (!entry || entry.id !== message?.id) {
         throw accessDenied();
       }
       entry.busy = true;
+      clearTimeout(entry.timer);
       const { id } = entry;
       try {
         await released;
@@ -27493,6 +27571,7 @@ const pushImports = (storage) => {
         }
         if (!entry.transfer.done) {
           const request = await entry.transfer.request();
+          wait(entry);
           return { id, more: true, ...request };
         }
         await rebased(entry, () => entry.transfer.publish());
@@ -27561,10 +27640,17 @@ const RECORD_ROUTES = [
 const CONTRACT_ROUTES = ['invokeContract', 'contractEvidence'];
 
 const MAX_TIMER = 2 ** 31 - 1;
+const MAX_COUNT = Number.MAX_SAFE_INTEGER;
 // Binary handles one grant holds at once, and how long a transfer waits for
 // a peer that moves no bytes
 const MAX_TRANSFERS = 16;
 const TRANSFER_IDLE = 30000;
+// Pushed imports one client has open, and how long one waits for its pusher.
+// The wait lasts until the whole next page has arrived: up to 2.7 MiB in a
+// sealed call, which 80 kbit/s bring in time. The table stays bounded by its
+// counts, so a long wait only keeps the staging of an import nobody replaced
+const CLIENT_IMPORTS = 2;
+const IMPORT_IDLE = 5 * 60 * 1000;
 // Stale wake checks one client keeps for its filter, oldest dropped first
 const MAX_PENDING_WAKES = 1024;
 
@@ -27751,11 +27837,15 @@ const registerStorage = (host, storage, options = {}) => {
   const unit = options.unit ?? SYNC_UNIT;
   const { maxTransfers, transferIdle } = options;
   const share = createShares(
-    limitOption(maxTransfers, MAX_TRANSFERS, Number.MAX_SAFE_INTEGER),
+    limitOption(maxTransfers, MAX_TRANSFERS, MAX_COUNT),
   );
   const idle = limitOption(transferIdle, TRANSFER_IDLE, MAX_TIMER);
   const clients = new Map();
-  const revisions = pushImports(storage);
+  const { clientImports, importIdle } = options;
+  const revisions = pushImports(storage, {
+    clientImports: limitOption(clientImports, CLIENT_IMPORTS, MAX_COUNT),
+    idle: limitOption(importIdle, IMPORT_IDLE, MAX_TIMER),
+  });
   const controller = new AbortController();
   const lifetime = combinedSignal(
     controller.signal,
@@ -28171,7 +28261,8 @@ const registerStorage = (host, storage, options = {}) => {
       if (Array.isArray(message)) {
         await importPage(storage, message, { access, signal, refuse });
       } else {
-        progress = await revisions.exchange(message, access);
+        const client = clientOf(context);
+        progress = await revisions.exchange(message, access, client);
         const code = progress.refused;
         if (code) progress = { ...progress, refused: publicRefusal(code) };
       }
@@ -29461,6 +29552,9 @@ const DEFAULT_ROOT = 'gs';
 const DEFAULT_SCOPE = 'default';
 const INTERRUPTED_READ = Symbol('interrupted read');
 const RETAIN_LIMIT = 256;
+// A received state in memory, two bytes for a character: one text message
+// of Metacom, 4 MiB by default, never holds more
+const MAX_STATE_BYTES = 8 * 1024 * 1024;
 const MAX_RETAIN = 4096;
 // Records, or blocks of entries, that a binary collection marks under one
 // short lock before its sweep
@@ -29820,6 +29914,7 @@ class Storage {
     if (!this.#views.get(id)?.deref()) this.#views.delete(id);
   });
   #validate = null;
+  #stateBytes = MAX_STATE_BYTES;
   #resolvers = null;
   #policies = new Map();
   #edits = null;
@@ -29884,6 +29979,11 @@ class Storage {
     this.#isRestored = options.restored === true;
     this.#schema = options.schema ?? null;
     this.#validate = options.validate ?? null;
+    const { maxStateBytes = MAX_STATE_BYTES } = options;
+    if (!Number.isSafeInteger(maxStateBytes) || maxStateBytes < 1) {
+      throw new RangeError('Invalid state limit');
+    }
+    this.#stateBytes = maxStateBytes;
     const reserved = Object.getOwnPropertyNames(Storage.prototype);
     this.#entities = normalizeSchema(this.#schema, reserved);
     // Unattended conflict policies, with resolvers that are local code
@@ -31222,6 +31322,11 @@ class Storage {
     if (localPolicy && before?.meta.proof) fields.proof = before.meta.proof;
     const prepared = isEvict ? null : await recordRevision(fields, plan.state);
     if (prepared) fields.revision = prepared.revision;
+    // One that is over the limit by local writes may still shrink
+    const size = textCost(prepared?.text ?? '');
+    if (size > plan.stateBytes && size > jsonCost(before?.state ?? null)) {
+      throw stateLimit();
+    }
     // Writes sign or verify their proof below; a policy change keeps the
     // previous proof, which must still cover the rewritten fields
     if (localPolicy && !isEvict) await this.#verifyProof({ meta: fields });
@@ -32528,6 +32633,7 @@ class Storage {
       history: () => this.#history,
       eviction: () => this.#publication.eviction,
       entities: this.#entities,
+      stateBytes: this.#stateBytes,
       commit: (plan, entry, previous, data) =>
         this.#commit(plan, entry, previous, data),
       retainLater: (id) => this.#retainLater(id),

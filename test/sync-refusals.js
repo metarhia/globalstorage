@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { open, Permissions, registerStorage } = require('..');
 const { createMemoryFiles, createUuid } = require('..');
 const { RefusedRecords } = require('../lib/conflicts.js');
+const { logicalRevision } = require('../lib/records.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
@@ -417,4 +418,122 @@ test('a refused record that changes is pulled again whole', async (t) => {
   await local.sync.sync();
   assert.deepEqual(await local.get(id), { text: 'second', bad: true });
   assert.deepEqual((await local.sync.refused()).items, []);
+});
+
+test('a received scope over its limit leaves the journal', async (t) => {
+  const source = await open({ memory: true });
+  const target = await open({ memory: true });
+  t.after(() => Promise.all([source.close(), target.close()]));
+  const id = await source.insert({ text: 'x' });
+  const page = await source.sync.exportPage(null, { access: plain });
+  const [record] = page.records;
+  const before = await target.sync.exportPage(null, { access: plain });
+  for (const length of [256, 140000]) {
+    const message = { ...record, scope: 's'.repeat(length) };
+    message.revision = await logicalRevision(message, message.state);
+    await assert.rejects(target.sync.importPage([message], { access: plain }), {
+      code: 'EPROTOCOL',
+    });
+  }
+  assert.equal(await target.has(id), false);
+  const after = await target.sync.exportPage(null, { access: plain });
+  assert.deepEqual(after.cursor, before.cursor);
+});
+
+test('a received state fits its budget, also once joined', async (t) => {
+  const entities = {
+    Note: { strategy: 'mutable' },
+    Fact: { strategy: 'immutable' },
+  };
+  const source = await open({ memory: true, schema: { entities } });
+  const target = await open({
+    memory: true,
+    schema: { entities },
+    maxStateBytes: 8192,
+  });
+  t.after(() => Promise.all([source.close(), target.close()]));
+  const refused = [];
+  const refuse = (record, error) =>
+    void refused.push([record.kind, error.code]);
+  const move = async (cursor = null, options = {}) => {
+    const page = await source.sync.exportPage(cursor, {
+      access: plain,
+      ...options,
+    });
+    await target.sync.importPage(page.records, { access: plain, refuse });
+    return page.cursor;
+  };
+  const text = (length) => 'x'.repeat(length);
+  const note = await source.insert({ a: text(2000) }, { entity: 'Note' });
+  const fact = await source.insert({ a: text(3000) }, { entity: 'Fact' });
+  const cursor = await move();
+  assert.deepEqual(refused, []);
+  assert.deepEqual(await target.get(fact), { a: text(3000) });
+  // Each change fits, the state they add up to does not
+  await source.update(note, { b: text(2200) });
+  await move(cursor);
+  assert.deepEqual(refused, [['delta', 'ELIMIT']]);
+  assert.deepEqual(await target.get(note), { a: text(2000) });
+  await source.update(note, { a: 'short' });
+  refused.length = 0;
+  await move(null, { snapshots: true });
+  assert.deepEqual(refused, []);
+  assert.deepEqual(await target.get(note), { a: 'short', b: text(2200) });
+  // One message past the budget, whatever its kind
+  await source.insert({ a: text(5000) }, { entity: 'Note' });
+  await source.insert({ a: text(5000) }, { entity: 'Fact' });
+  await move(cursor);
+  await move(null, { snapshots: true });
+  assert.deepEqual(refused.map(([kind]) => kind).sort(), [
+    'delta',
+    'immutable',
+    'immutable',
+    'state',
+  ]);
+  assert.ok(refused.every(([, code]) => code === 'ELIMIT'));
+  // A state made larger here can still shrink, and nothing local is refused
+  await target.update(note, { c: text(9000) });
+  await source.update(note, { b: 'short' });
+  refused.length = 0;
+  await move(null, { snapshots: true, selection: { ids: [note] } });
+  assert.deepEqual(refused, []);
+  assert.equal((await target.get(note)).b, 'short');
+  await assert.rejects(open({ memory: true, maxStateBytes: 0 }), RangeError);
+});
+
+test('a full record is opened again by a deletion alone', async (t) => {
+  const entities = { Note: { strategy: 'mutable' } };
+  const schema = { entities };
+  const server = await open({ memory: true, schema, maxStateBytes: 8192 });
+  const writer = await open({ memory: true, schema });
+  const user = await open({ memory: true, schema });
+  const all = [server, writer, user];
+  t.after(() => Promise.all(all.map((storage) => storage.close())));
+  const refused = [];
+  const refuse = (record, error) => void refused.push(error.code);
+  const move = async (from, to) => {
+    const options = { access: plain, snapshots: true };
+    const { records } = await from.sync.exportPage(null, options);
+    await to.sync.importPage(records, { access: plain, refuse });
+  };
+  const id = await server.insert({ a: 1 }, { entity: 'Note' });
+  await move(server, writer);
+  await writer.update(id, { junk: 'x'.repeat(3700) });
+  await move(writer, server);
+  await move(server, user);
+  assert.deepEqual(refused, []);
+  await user.update(id, { mine: 'y'.repeat(300) });
+  await move(user, server);
+  assert.deepEqual(refused, ['ELIMIT']);
+  refused.length = 0;
+  await user.delete(id);
+  await move(user, server);
+  assert.deepEqual(refused, []);
+  assert.equal(await server.get(id), null);
+  await server.set(id, { a: 2 });
+  await move(server, user);
+  await user.update(id, { mine: 'y'.repeat(300) });
+  await move(user, server);
+  assert.deepEqual(refused, []);
+  assert.equal((await server.get(id)).a, 2);
 });

@@ -953,3 +953,34 @@ test('null record data is refused locally as on import', async (t) => {
     refused,
   );
 });
+
+test('competing heads fit in one page together', async (t) => {
+  const { a, b } = await openPair(t);
+  const id = await a.insert({ text: '' }, { entity });
+  const base = await messageOf(a, id);
+  const offers = [];
+  for (let i = 1; i <= 4; i++) {
+    const clock = {
+      dot: [replicaId(i), 1],
+      seen: { [replicaId(i)]: [[1, 1]] },
+    };
+    const state = present({ text: `${i}`.repeat(150 * 1024) });
+    offers.push(await offerOf(base, [await versionOf(base, state, clock)]));
+  }
+  for (const offer of offers.slice(0, 3)) {
+    await b.sync.importPage([offer], { access });
+  }
+  const refused = { code: 'ELIMIT' };
+  await assert.rejects(b.sync.importPage([offers[3]], { access }), refused);
+  assert.equal((await b.metadata(id)).heads.length, 3);
+  // Whoever reads the record can import it, and a resolution makes room
+  const c = await open({ memory: true, schema });
+  t.after(() => c.close());
+  await move(b, c);
+  const { heads } = await c.metadata(id);
+  assert.equal(heads.length, 3);
+  await c.set(id, { text: 'resolved' }, { parents: heads });
+  await move(c, b);
+  await b.sync.importPage([offers[3]], { access });
+  assert.equal((await b.metadata(id)).heads.length, 2);
+});

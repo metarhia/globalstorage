@@ -51,6 +51,25 @@ test('insert accepts any valid string id and rejects the rest', async (t) => {
   assert.equal(Buffer.byteLength('a'.repeat(1024)), 1024);
 });
 
+test('a scope is a string of at most 255 characters', async (t) => {
+  const { storage } = await store(t);
+  const scope = 's'.repeat(255);
+  const id = await storage.insert({ n: 1 }, { scope });
+  await storage.update(id, { n: 2 });
+  assert.equal((await storage.metadata(id)).scope, scope);
+  for (const invalid of [`${scope}s`, 5]) {
+    const options = { scope: invalid };
+    await assert.rejects(storage.insert({ n: 1 }, options), {
+      code: 'ESCHEMA',
+      message: 'Invalid record scope',
+    });
+    const entities = { Note: { scope: invalid } };
+    await assert.rejects(open({ memory: true, schema: { entities } }), {
+      code: 'ESCHEMA',
+    });
+  }
+});
+
 test('changing scope cannot reuse a record id', async (t) => {
   const { storage } = await store(t);
   const id = 'opaque/message-73';

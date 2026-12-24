@@ -9,6 +9,8 @@ const { Journal } = require('../lib/journal.js');
 const { useTemp } = require('./utils/temp.js');
 const { recordFolder, recordName } = require('./utils/layout.js');
 const { recordSlot } = require('../lib/records.js');
+const { revisionId, reconstruct } = require('../lib/revisions.js');
+const { canonical } = require('../lib/format.js');
 const { nodeFolder } = require('./utils/layout.js');
 
 const cmp = (a, b) => Number(a > b) - Number(a < b);
@@ -475,4 +477,35 @@ test('fields named like Object methods are plain fields', async (t) => {
   await storage.update(id, { toString: 'y', hasOwnProperty: undefined });
   assert.deepEqual(await storage.get(id), { a: 5, toString: 'y' });
   assert.equal(changes.length, 2);
+});
+
+test('a delta replays in one copy of the state it changes', async () => {
+  const identity = { id: 'wide', entity: 'Document', scope: 'default' };
+  const value = {};
+  for (let i = 0; i < 2000; i++) value[`k${i}`] = { n: i };
+  const data = { present: true, value };
+  const snapshot = { parents: [], kind: 'snapshot', schema: 1, depth: 0, data };
+  const base = await revisionId(identity, snapshot);
+  const added = { n: 0 };
+  const ops = [[['value', 'k1']], [['value', 'k2', 'n']]];
+  for (let i = 0; i < 6000; i++) {
+    ops.push([['value', 'z'], added], [['value', 'z']]);
+  }
+  ops.push([['value', 'z'], added], [['value', 'z', 'n'], 1]);
+  const parents = [base];
+  const delta = { parents, kind: 'delta', schema: 1, depth: 1, data: ops };
+  const head = await revisionId(identity, delta);
+  const nodes = new Map([
+    [base, snapshot],
+    [head, delta],
+  ]);
+  const before = canonical([snapshot, delta]);
+  const start = performance.now();
+  const state = await reconstruct(head, async (hash) => nodes.get(hash));
+  // A copy for each removal takes over two seconds
+  assert.ok(performance.now() - start < 1000);
+  const expected = { ...value, k2: {}, z: { n: 1 } };
+  delete expected.k1;
+  assert.deepEqual(state, { present: true, value: expected });
+  assert.equal(canonical([snapshot, delta]), before);
 });
