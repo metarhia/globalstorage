@@ -2860,7 +2860,8 @@ test('a record another device checked is compared with the kept', async () => {
   // Records nobody signed show no other history
   const keptFour = records[3];
   const forgedFour = { ...keptFour, root: 'a'.repeat(64) };
-  const forgedFive = { ...records[4], prev: await periodHash(forgedFour) };
+  const link = await periodHash(forgedFour);
+  const forgedFive = { ...records[4], prev: link, skip: link };
   const forgedPath = [forgedFive, forgedFour];
   const forged = { seq: 5, hash: await periodHash(forgedFive) };
   const trust = { publicKey };
@@ -3468,5 +3469,69 @@ test('a rotation during a close leaves the record to the old key', async () => {
   const compared = await comparePeriodRecords(first, path, { publicKey });
   assert.equal(compared.status, 'extends');
   assert.deepEqual(node.errors, []);
+  await storage.close();
+});
+
+test('a record whose links name two histories anchors neither', async () => {
+  const { publicKey, privateKey } = await generateKeys('sign');
+  const genesis = await digest('gs:period:genesis:2', ['node']);
+  const chain = [];
+  const linkOf = (seq) => (seq === 0 ? genesis : periodHash(chain[seq]));
+  const make = async (seq, root, links = {}) => {
+    const start = seq * FIVE;
+    const body = {
+      node: 'node',
+      seq,
+      start,
+      end: start + FIVE,
+      root: root.repeat(64),
+      count: 1,
+      signerVersion: 1,
+      prev: await linkOf(seq - 1),
+      skip: await linkOf(skipOf(seq)),
+      ...links,
+    };
+    const hash = await periodHash(body);
+    return { ...body, signature: await sign(privateKey, DOMAIN, hash) };
+  };
+  for (let seq = 1; seq <= 5; seq++) chain[seq] = await make(seq, `${seq}`);
+  assert.equal(skipOf(6), 3);
+  const other = await make(3, 'a');
+  const honest = await make(6, '6');
+  chain[6] = await make(6, '6', { skip: await periodHash(other) });
+  const options = { publicKey, now: () => 10 * FIVE };
+  const kept = chain[3];
+  const long = [5, 4, 3].map((seq) => chain[seq]);
+  const compare = async (path) =>
+    (await comparePeriodRecords(kept, path, options)).status;
+  assert.equal(await compare([chain[6], ...long]), 'unverifiable');
+  assert.equal(await compare([chain[6], other]), 'conflict');
+  assert.equal(await compare([honest, ...long]), 'extends');
+  assert.equal(await compare([honest, kept]), 'extends');
+  const reference = { seq: 3, hash: await periodHash(kept) };
+  const check = async (path) =>
+    (await compareRecordReference(chain[6], reference, path, options)).status;
+  assert.equal(await check([chain[6], ...long]), 'unverifiable');
+  assert.equal(await check([chain[6], other]), 'conflict');
+});
+
+test('small steps of the clock add up to a jump', async () => {
+  const node = await openNode();
+  const { storage, clock } = node;
+  clock.elapsed = T0;
+  const isHeld = () => storage.periods.state().held;
+  for (let step = 1; step <= 2; step++) {
+    clock.time = T0 + (step * MINUTE) / 2;
+    assert.equal(isHeld(), false);
+  }
+  clock.time += 1000;
+  assert.equal(isHeld(), true);
+  await storage.periods.confirm({ time: clock.time });
+  // A clock that drifts by seconds a day goes on for years
+  for (let day = 0; day < 1000; day++) {
+    clock.elapsed += DAY;
+    clock.time += DAY + 20000;
+    assert.equal(isHeld(), false);
+  }
   await storage.close();
 });

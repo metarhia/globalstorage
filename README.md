@@ -472,7 +472,11 @@ already holds, or one repeated in the call, appends nothing and returns the
 stored entry, so a retried request is safe. `find(operation)` returns that
 entry. `read` returns entries in ascending order with the `head`: the newest
 `limit` entries (default 50, at most 1,024), those before a position, or
-those after one. `head()` returns `{ seq, hash, period }`.
+those after one. Stored contents that take more than 8 MiB in memory end a
+page early, with one entry at least, so its length does not tell the end.
+`next` does: pass it as `before`, or as `after` in a page asked with
+`after`, to go on in the same direction; it is null when nothing is left.
+`head()` returns `{ seq, hash, period }`.
 
 Each entry has a position `seq` from 1, the start of the 5-minute UTC
 `period` in which this storage accepted it, links `prev` and `skip` to the
@@ -663,11 +667,11 @@ const page = async ({ room, before, after, limit, known }) => {
 
 // Device: the newest page first, then older pages on demand
 const copy = storage.entryCopy('Message', 'room-1', 'node-1');
-// Pages of the node erase; pages from another device take `erasures: false`
+// Pages of the node may erase; pages from another device must not
 const ask = async (options) => {
   const known = (await copy.head()).seq;
   const page = await api.chat.page({ room: 'room-1', known, ...options });
-  return copy.store(page);
+  return copy.store(page, { erasures: true });
 };
 await ask({ limit: 50 });
 const shown = await copy.read({ limit: 50 });
@@ -686,23 +690,23 @@ back. A head past the stored one must link back to it through the given
 page or a skip path (a join), which the server above adds for `known`.
 So a copy always holds one history.
 
-- `EREWRITTEN`: the owner rewrote history. Another head or entry at a
-  stored position, or a link to the stored head or a stored entry that
-  names another hash.
+- `EREWRITTEN`: the owner rewrote history. Another head, or another entry
+  that the head or a linked entry names, at a stored position, or a link to
+  the stored head or a stored entry that names another hash.
 - `ECONFLICT`: the head is older than the stored one, as with a late
   response.
 - `EUNTRUSTED`: an entry fails its hash, digest, list start, period or
   links, is past the head or is linked to nothing, or a new head is not
   linked to the stored head.
 
-Each changes nothing. The same page again changes nothing. A page of the
-owner, the node, erases: an erased entry erases the stored one with the
-same hash, or is stored erased in a hole, and an erased entry never gets
-its content back, so an erasure reaches every copy, also one that comes
-back after a year. `erased` is not covered by the hash, so any other
-sender could mark an entry erased: store its pages with `{ erasures: false
-}`, and an erased entry then never touches a stored one, and one for a hole
-only serves as a link: the hole stays.
+Each changes nothing. The same page again changes nothing. `erased` is not
+covered by the hash, so any sender could mark an entry erased. By default an
+erased entry therefore never touches a stored one, and one for a hole only
+serves as a link: the hole stays. Store the pages of the owner, the node,
+with `{ erasures: true }`: an erased entry then erases the stored one with
+the same hash, or is stored erased in a hole, and never gets its content
+back, so an erasure reaches every copy, also one that comes back after a
+year.
 
 The copy keeps proof links. A matching whole entry fills a link, even in
 the same page, and a link never replaces an entry. An allowed erasure
@@ -716,7 +720,8 @@ with `ECONFLICT` or `EREWRITTEN` and leaves the copy intact, even if an
 administrator signed a restart.
 
 `read` takes the windows of an own list and returns the stored entries of
-the window, ascending, its `missing` ranges `{ first, last }` and the head.
+the window, ascending, its `missing` ranges `{ first, last }`, the head and
+`next`, which goes on past the holes too.
 Positions with only a link are in `missing` along with holes. `scan` skips
 them, `find` returns null and `replay` stops with `ENOTFOUND` at the first
 missing entry.
@@ -725,8 +730,8 @@ positions between its old head and that page then read as missing until it
 asks for them. Holes fill from either side in pages: `before` the stored
 entry above a hole, or `after` the one below it with the path to the head.
 `scan({ before, limit })` returns up to `limit` stored entries before a
-position, newest first, skipping holes, for a search; the next page is
-`before` the last one returned. `drop({ first, last })` removes the entries
+position, newest first, skipping holes, for a search, and ends early like
+`read`; pass `next` as `before` for the next page until it is null. `drop({ first, last })` removes the entries
 and links of a range to free space and counts only the entries. They become
 a hole and the head stays. `size()` returns the `files` and `bytes` of the
 copy's folder. `remove()` deletes the whole copy and returns whether there
@@ -910,8 +915,9 @@ in a later step keeps the first mark and its hour and adds none. The node
 lists the marks once after it opens and then looks up the marks of one
 entry, so these calls cost the same however many marks wait.
 
-Periods never go back. The node trusts its clock while it moves forward by
-no more than the elapsed time, `elapsed`, plus a minute. A larger jump, or
+Periods never go back. The node trusts its clock while it runs ahead of the
+elapsed time, `elapsed`, by no more than a minute. Small steps add up, and a
+gain of a minute a day is forgiven as drift. A clock further ahead, or
 a start more than a day after the time it saved last, holds the periods:
 entries go on into the last open period and no period closes until an
 administrator calls `storage.periods.confirm({ time })` with the time read

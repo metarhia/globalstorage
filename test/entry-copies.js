@@ -146,6 +146,7 @@ test('links join a copy and content comes later', async (t) => {
     head,
     entries: [first, last],
     missing: [{ first: 2, last: 39 }],
+    next: null,
   });
   assert.deepEqual((await held.scan({ limit: 2 })).entries, [last, first]);
   const link = path.entries[1];
@@ -388,7 +389,7 @@ test('a record proves one entry at a position', async () => {
   assert.equal(differs.reason, 'Links to the entry differ');
 });
 
-test('erased entries erase a copy unless another sent them', async (t) => {
+test('erased entries erase a copy only when the caller says so', async (t) => {
   const log = await source(t, 64);
   const device = await openMemory(t);
   const copy = device.entryCopy('Message', 'room');
@@ -396,11 +397,11 @@ test('erased entries erase a copy unless another sent them', async (t) => {
   await log.erase(10, { mark: 64 });
   await log.erase(20, { mark: 64 });
   const page = await serve(log, { after: 0, limit: 64 });
-  const kept = await copy.store(page, { erasures: false });
+  const kept = await copy.store(page);
   assert.deepEqual([kept.added, kept.erased], [0, 0]);
   const before = await copy.read({ before: 11, limit: 1 });
   assert.deepEqual(before.entries[0].content, { text: 'message 9' });
-  const erased = await copy.store(page);
+  const erased = await copy.store(page, { erasures: true });
   assert.deepEqual([erased.added, erased.erased], [0, 2]);
   const after = await copy.read({ before: 11, limit: 1 });
   assert.equal(after.entries[0].erased, true);
@@ -861,4 +862,119 @@ test('content over 512 KiB fails an append and a store', async (t) => {
   large.entries[0].content = over;
   await assert.rejects(copy.store(large), { code: 'ELIMIT' });
   assert.equal((await copy.store(page)).added, 1);
+});
+
+test('large contents end a page early in every direction', async (t) => {
+  const log = await source(t, 0);
+  const text = 'x'.repeat(500 * 1024);
+  const count = 20;
+  for (let i = 0; i < count; i++) {
+    await log.append({ operation: `op-${i}`, content: { text } });
+  }
+  const device = await openMemory(t);
+  const copy = device.entryCopy('Message', 'room');
+  const seqs = (page) => page.entries.map((entry) => entry.seq);
+  const range = (first, last) =>
+    Array.from({ length: last - first + 1 }, (_, i) => first + i);
+  const newest = await log.read({ limit: count });
+  assert.deepEqual(seqs(newest), range(13, 20));
+  assert.deepEqual(seqs(await log.read({ before: 13 })), range(5, 12));
+  assert.deepEqual(seqs(await log.read({ after: 2 })), range(3, 10));
+  assert.deepEqual(seqs(await log.read({ after: 17 })), range(18, 20));
+  await copy.store(newest);
+  for (const before of [13, 5]) {
+    await copy.store(await serve(log, { before }));
+  }
+  assert.deepEqual(seqs(await copy.read({ limit: count })), range(13, 20));
+  const forward = await copy.read({ after: 2 });
+  assert.deepEqual(seqs(forward), range(3, 10));
+  assert.deepEqual(forward.missing, []);
+  const scanned = seqs(await copy.scan({ limit: count }));
+  assert.deepEqual(scanned, range(13, 20).reverse());
+  const found = [];
+  const read = await copy.replay((entry) => {
+    found.push(entry.seq);
+  });
+  assert.equal(read.valid, true);
+  assert.deepEqual(found, range(1, 20));
+});
+
+test('an entry nobody names is untrusted, not a rewrite', async (t) => {
+  const log = await source(t, 3);
+  const device = await openMemory(t);
+  const copy = device.entryCopy('Message', 'room');
+  const { entries, head } = await log.read();
+  await copy.store({ entries, head });
+  const salt = '00'.repeat(16);
+  const content = { text: 'forged' };
+  const forge = async (entry, links = {}) => {
+    const made = { ...entry, salt, content, ...links };
+    made.digest = await digest('gs:entry:content:1', [salt, content]);
+    made.hash = await entryHash(made);
+    return made;
+  };
+  const [first, second, third] = entries;
+  for (const entry of [first, second, third]) {
+    const page = { entries: [await forge(entry)], head };
+    await assert.rejects(copy.store(page), { code: 'EUNTRUSTED' });
+  }
+  // The same entry under a head that names it is a rewrite
+  const other = await forge(third);
+  const { seq, hash, period } = other;
+  const rewritten = { entries: [other], head: { seq, hash, period } };
+  await assert.rejects(copy.store(rewritten), { code: 'EREWRITTEN' });
+  const page = await copy.read();
+  assert.deepEqual(page.entries, entries);
+});
+
+test('next leads through a list and a copy to the end', async (t) => {
+  const log = await source(t, 0);
+  const device = await openMemory(t);
+  const copy = device.entryCopy('Message', 'room');
+  const start = await log.read();
+  assert.deepEqual([start.entries, start.next], [[], null]);
+  assert.equal((await copy.read()).next, null);
+  assert.equal((await copy.scan()).next, null);
+  // Large contents that fill more than a page, then small ones
+  const text = 'x'.repeat(500 * 1024);
+  for (let i = 0; i < 150; i++) {
+    const content = { text: i < 12 ? text : `${i}` };
+    await log.append({ operation: `op-${i}`, content });
+  }
+  const walk = async (read, side, options) => {
+    const seqs = [];
+    let position = side === 'after' ? 0 : undefined;
+    while (position !== null) {
+      const page = await read({ ...options, [side]: position });
+      for (const entry of page.entries) seqs.push(entry.seq);
+      position = page.next;
+    }
+    return seqs.sort((a, b) => a - b);
+  };
+  const all = Array.from({ length: 150 }, (_, i) => i + 1);
+  const read = (options) => log.read(options);
+  for (const limit of [50, 1024]) {
+    for (const side of ['before', 'after']) {
+      assert.deepEqual(await walk(read, side, { limit }), all);
+    }
+  }
+  const store = async (options) => {
+    const page = await serve(log, options);
+    await copy.store(page);
+    return log.read(options);
+  };
+  await walk(store, 'before', { limit: 1024 });
+  await copy.drop({ first: 1, last: 4 });
+  await copy.drop({ first: 40, last: 110 });
+  const held = all.filter((seq) => seq > 4 && (seq < 40 || seq > 110));
+  const window = (options) => copy.read(options);
+  const scan = (options) => copy.scan(options);
+  for (const limit of [3, 1024]) {
+    assert.deepEqual(await walk(window, 'before', { limit }), held);
+    assert.deepEqual(await walk(window, 'after', { limit }), held);
+    assert.deepEqual(await walk(scan, 'before', { limit }), held);
+  }
+  // As many as are left: nothing is older than the holes
+  assert.equal((await copy.scan({ before: 8, limit: 3 })).next, null);
+  assert.equal((await copy.scan({ before: 9, limit: 3 })).next, 6);
 });

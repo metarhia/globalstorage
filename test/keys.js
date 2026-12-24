@@ -8,6 +8,7 @@ const {
   generateKeys,
   sign,
   verify,
+  verifyKeyHistory,
 } = require('..');
 const { exportKey, cryptoBase64Url } = require('../lib/crypto.js');
 const keyFiles = require('./utils/keys.js');
@@ -319,5 +320,20 @@ test('a key file outside the endorsement format is refused', async () => {
     const reader = new KeyStore(files);
     await assert.rejects(reader.loadPublic(variant.id), CORRUPT);
     await assert.rejects(reader.load(variant.id), CORRUPT);
+  }
+});
+
+test('a malformed key text makes a history not valid', async () => {
+  const store = new KeyStore(createMemoryFiles());
+  await store.loadOrCreate('vault', 'sign');
+  await store.rotate('vault');
+  const history = await store.publicHistory('vault');
+  const [first, second] = history.versions;
+  const trusted = { version: 2, publicKey: second.publicKey };
+  assert.equal((await verifyKeyHistory(history, trusted)).valid, true);
+  for (const publicKey of ['!!!', 'A', 'AB', 'AAAA']) {
+    const versions = [{ ...first, publicKey }, second];
+    const result = await verifyKeyHistory({ ...history, versions }, trusted);
+    assert.equal(result.valid, false, publicKey);
   }
 });

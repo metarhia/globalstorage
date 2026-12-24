@@ -374,8 +374,8 @@ export interface PeriodOptions {
 export interface PeriodClock {
   node: string;
   /**
-   * The clock moved forward by a minute more than the time that elapsed,
-   * or by more than a day while the node was stopped: no period closes
+   * The clock ran ahead of the time that elapsed by more than a minute, in
+   * one jump or in steps that add up (a minute a day is forgiven), or by more than a day while the node was stopped: no period closes
    * until `confirm()`, and new entries stay in the period of `trusted`.
    * The elapsed time is the system uptime in Node.js, which goes on in a
    * suspend, and `performance.now()` in a browser.

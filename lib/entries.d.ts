@@ -55,6 +55,12 @@ export interface LogOptions {
 }
 
 export interface LogPage {
+  /**
+   * To go on, pass it as `before`, or as `after` when the page was asked
+   * with `after`; null when nothing is left. A page can be shorter than its
+   * `limit` and still have a next one.
+   */
+  readonly next: number | null;
   /** Ascending positions. */
   readonly entries: LogEntry[];
   readonly head: LogHead;
@@ -151,7 +157,9 @@ export class EntryLog {
   /**
    * The newest `limit` entries (default 50, at most 1,024), those before
    * position `before`, or those after position `after`. Each page is
-   * checked by its links and by the link of the entry after it.
+   * checked by its links and by the link of the entry after it. It ends
+   * early, with one entry at least, when the contents take more than 8 MiB
+   * in memory.
    */
   read(
     options?: LogOptions & { before?: number; after?: number; limit?: number },

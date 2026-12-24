@@ -743,6 +743,8 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Compute the revisions of an encrypted entity as HMACs under a key derived
   from the first version of its data key: replicas that synchronize it need
   the same key. Seal `confirmed` under a grant `cipher`
+- Compare both links of every period record on a path, so a record whose
+  links name two histories is `unverifiable` instead of accepted
 - Refuse a record whose id is taken in another entity or scope with
   `EACCESS` unless the grant has a right on the stored record
 - End a page of `selection.ids` by the ids asked for, stored or not, read
@@ -753,10 +755,22 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Give contract evidence only to a caller who may read every record the call
   read: its entry names them
 - Refuse a record proof that has members its signature does not cover
+- Answer `valid: false` for a key history with a key text that does not
+  decode, instead of throwing
+- End a page of an entry list early when its contents take more than 8 MiB
+  in memory: `read` of lists and copies and `scan` of copies. Each returns
+  `next`, the position to go on from, null at the end
+- Answer an entry of a page that differs from the stored one with
+  `EUNTRUSTED` unless the trusted head or a linked entry names it; only then
+  it is a rewrite (`EREWRITTEN`)
+- Store a page into a copy without its erasures by default: pass
+  `{ erasures: true }` for a page of the list's own node
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
 - Rebuild a file index with a page that leads back to itself, instead of
   following it for ever
+- Hold the periods when the clock runs ahead of the elapsed time by more than
+  a minute in small steps too, not only in one jump
 - Join the history below a received cut when its parent arrives later: a cut
   names only a revision this replica does not hold
 - Count the revisions that `bounded` keeps back from the heads that lead to

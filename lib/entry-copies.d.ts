@@ -44,6 +44,12 @@ export interface LogCopyRead {
   readonly entries: LogEntry[];
   /** Holes and positions with only a proof link, ascending. */
   readonly missing: LogRange[];
+  /**
+   * Where the next window starts, past the entries and the holes of this
+   * one: pass it as `before`, or as `after` when the window was asked with
+   * `after`. Null at the end of the list.
+   */
+  readonly next: number | null;
   readonly head: LogHead;
 }
 
@@ -66,16 +72,17 @@ export class EntryCopy {
    * entries next to it must link to it. A head past the stored one must
    * name the stored head through the given entries: a page down to it or
    * the skip path from the new head (a join). `EREWRITTEN` when the owner
-   * rewrote history (another head or entry at a stored position, or a link
-   * to one with another hash), `ECONFLICT` for a head older than the
+   * rewrote history (another head, or another entry that is linked, at a
+   * stored position, or a link to one with another hash), `ECONFLICT` for a head older than the
    * stored one, `EUNTRUSTED` for an entry that fails its hash, digest,
    * period or links, or a new head not linked to the stored one,
    * `ELIMIT` for content over 512 KiB. Each changes nothing. The same
    * entries again change nothing. Links keep positions until matching
-   * entries arrive and never replace an entry. An owner's erasure replaces
-   * a stored entry or link, or fills a hole. An erased entry never gets
-   * content back. `erased` is outside the hash, so a page from
-   * anyone else takes `erasures: false`: an erased entry then never
+   * entries arrive and never replace an entry. With `erasures: true` (false
+   * by default) an erased entry replaces a stored entry or link, or fills a
+   * hole. An erased entry never gets
+   * content back. `erased` is outside the hash, so pass `erasures: true`
+   * only for a page of the list's own node: without it an erased entry never
    * touches a stored one and only links a hole. Needs `write`.
    */
   store(
@@ -85,14 +92,16 @@ export class EntryCopy {
   head(options?: LogOptions): Promise<LogHead>;
   /**
    * The same windows as `EntryLog.read`: the stored entries in them and
-   * the ranges missing, to ask the owner for.
+   * the ranges missing, to ask the owner for. A window ends early like a
+   * page of the owner, and `missing` with it.
    */
   read(
     options?: LogOptions & { before?: number; after?: number; limit?: number },
   ): Promise<LogCopyRead>;
   /**
    * Up to `limit` stored entries (default 50, at most 1,024) before
-   * position `before`, newest first, skipping holes and proof links.
+   * position `before`, newest first, skipping holes and proof links; fewer
+   * when their contents take more than 8 MiB in memory.
    */
   scan(
     options?: LogOptions & { before?: number; limit?: number },

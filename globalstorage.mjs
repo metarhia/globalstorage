@@ -12955,8 +12955,9 @@ const publicKeyCache = () => {
   return (text) => {
     let key = imported.get(text);
     if (key === undefined) {
-      const spki = cryptoFromBase64Url(text);
-      key = importKey(spki, 'sign', 'public').catch(() => null);
+      const load = async () =>
+        importKey(cryptoFromBase64Url(text), 'sign', 'public');
+      key = load().catch(() => null);
       imported.set(text, key);
     }
     return key;
@@ -13245,6 +13246,9 @@ const MAX_GROUP_LISTS = 256;
 const MAX_WRITES = 64;
 const MAX_PAGE = 1024;
 const DEFAULT_PAGE = 50;
+// What the stored contents of one page cost in memory: at least eight
+// entries of the largest content
+const ENTRY_PAGE_BUDGET = 8 * 1024 * 1024;
 // Entries one checked append stores together against one head
 const MAX_CHECKED = 16;
 // Canonical content of one entry. The head keeps the up to 15 newest
@@ -13741,6 +13745,26 @@ const pageWindow = (range, last) => {
   }
   const to = Math.min(last, (before ?? last + 1) - 1);
   return { from: Math.max(1, to - limit + 1), to };
+};
+
+// Where the page beyond `from` to `to` starts, null when there is none
+const nextPosition = (isForward, from, to, last) => {
+  if (isForward) return to < last ? to : null;
+  return from > 1 ? from : null;
+};
+
+// Whether a page takes one more stored entry. It always takes the first
+// one, so a reader goes on
+const pageBudget = () => {
+  let left = ENTRY_PAGE_BUDGET;
+  let isEmpty = true;
+  return (entry) => {
+    const cost = jsonCost(entry.body ?? null);
+    if (!isEmpty && cost > left) return false;
+    isEmpty = false;
+    left -= cost;
+    return true;
+  };
 };
 
 const checkSeq = (seq) => {
@@ -14406,25 +14430,37 @@ class EntryFiles {
   }
 
   // Entries in ascending order: the newest page, the page before a
-  // position or the page after one
+  // position or the page after one, each shorter when its budget is spent.
+  // `next` goes on from there in the same direction, null at the end
   async read(list, range) {
     const head = await this.#head(list);
     const genesis = await entryGenesis(list);
     const view = headView(head, genesis);
     const { from, to } = pageWindow(range, view.seq);
-    if (from > to) return { entries: [], head: view };
+    if (from > to) return { entries: [], next: null, head: view };
     const blocks = new Map();
+    const takes = pageBudget();
+    const isForward = range.after !== undefined;
+    const step = isForward ? 1 : -1;
     const views = [];
-    for (let seq = from; seq <= to; seq++) {
+    for (
+      let seq = isForward ? from : to;
+      seq >= from && seq <= to;
+      seq += step
+    ) {
       const entry = await this.#entryAt(list, head, seq, blocks);
+      if (!takes(entry)) break;
       views.push(await this.#view(list, entry));
     }
+    if (!isForward) views.reverse();
+    const top = views.at(-1).seq;
     const anchor =
-      to === view.seq
+      top === view.seq
         ? head.hash
-        : (await this.#entryAt(list, head, to + 1, blocks)).prev;
+        : (await this.#entryAt(list, head, top + 1, blocks)).prev;
     const entries = await checkedViews(list, views, anchor);
-    return { entries, head: view };
+    const next = nextPosition(isForward, views[0].seq, top, view.seq);
+    return { entries, next, head: view };
   }
 
   async find(list, operation) {
@@ -15096,9 +15132,6 @@ class CopyFiles {
         isJoined = true;
       }
       const stored = await this.#entryAt(list, seq, blocks);
-      if (stored !== null && !isSameEntry(stored, entry)) {
-        throw rewrittenLog(list, `entry ${seq} differs from the stored one`);
-      }
       if (!positions.has(seq + 1)) {
         const after = await this.#entryAt(list, seq + 1, blocks);
         if (after) expectLink(list, expected, seq, after.prev, after.period);
@@ -15110,12 +15143,18 @@ class CopyFiles {
         if (above) expectLink(list, expected, seq, above.skip, above.period);
       }
       const link = expected.get(seq);
-      if (link === undefined && stored === null) {
+      const isKept = stored !== null && isSameEntry(stored, entry);
+      if (link === undefined && !isKept) {
         throw untrustedEntry(list, seq, 'not linked to the head or the copy');
       }
       if (link !== undefined && link.hash !== entry.hash) {
-        if (stored !== null) throw rewrittenLog(list, `links to ${seq} differ`);
+        if (isKept) throw rewrittenLog(list, `links to ${seq} differ`);
         throw untrustedEntry(list, seq, 'not the entry its link names');
+      }
+      // Anyone can make an entry for a position: another one than the stored
+      // is a rewrite only when the head or a linked entry names it
+      if (stored !== null && !isKept) {
+        throw rewrittenLog(list, `entry ${seq} differs from the stored one`);
       }
       if (link !== undefined && entry.period > link.period) {
         throw untrustedEntry(list, seq, 'period goes back');
@@ -15352,53 +15391,75 @@ class CopyFiles {
   }
 
   // The stored entries of the window `EntryLog.read` would return,
-  // ascending, and the ranges of it the copy lacks
+  // ascending, and the ranges of it the copy lacks. The window ends where
+  // the budget of the page is spent
   async read(list, range) {
     const head = await this.#head(list);
     const genesis = await entryGenesis(list);
     const view = headView(head, genesis);
-    const { from, to } = pageWindow(range, view.seq);
-    if (from > to) return { entries: [], missing: [], head: view };
+    let { from, to } = pageWindow(range, view.seq);
+    if (from > to) return { entries: [], missing: [], next: null, head: view };
     const blocks = new Map();
+    const takes = pageBudget();
+    const isForward = range.after !== undefined;
     const stored = [];
-    for (let block = blockOf(from); block <= blockOf(to); block++) {
-      const found = await this.#block(list, block, blocks);
-      for (const entry of found.values()) {
-        if (entry.body === undefined) continue;
-        if (entry.seq >= from && entry.seq <= to) stored.push(entry);
+    const first = blockOf(from);
+    const count = blockOf(to) - first + 1;
+    let isFull = false;
+    for (let i = 0; i < count && !isFull; i++) {
+      const block = isForward ? first + i : first + count - 1 - i;
+      const found = [...(await this.#block(list, block, blocks)).values()];
+      if (!isForward) found.reverse();
+      for (const entry of found) {
+        const isInside = entry.seq >= from && entry.seq <= to;
+        if (!isInside || entry.body === undefined) continue;
+        isFull = !takes(entry);
+        if (!isFull) stored.push(entry);
+        else if (isForward) to = entry.seq - 1;
+        else from = entry.seq + 1;
+        if (isFull) break;
       }
     }
+    if (!isForward) stored.reverse();
     const views = await this.#views(list, head, stored, blocks);
     const missing = absentRanges(stored, from, to);
-    return { entries: views, missing, head: view };
+    const next = nextPosition(isForward, from, to, view.seq);
+    return { entries: views, missing, next, head: view };
   }
 
   // Up to `limit` stored entries before a position, newest first, across
-  // holes
+  // holes, fewer when the budget of the page is spent. `next` is the last of
+  // them while an older one is stored, else null
   async scan(list, range) {
     const head = await this.#head(list);
     if (head === null) {
       const genesis = await entryGenesis(list);
-      return { entries: [], head: headView(null, genesis) };
+      return { entries: [], next: null, head: headView(null, genesis) };
     }
     const { before, limit } = range;
     const top = Math.min(head.seq, (before ?? head.seq + 1) - 1);
     const masks = new Map();
     const blocks = new Map();
     const found = [];
+    const takes = pageBudget();
+    let isMore = false;
     const start = top >= 1 ? blockOf(top) : -1;
     let block = await this.#storedBelow(list, head, start, masks);
-    while (block >= 0 && found.length < limit) {
+    while (block >= 0) {
       const stored = [...(await this.#block(list, block, blocks)).values()];
       for (let i = stored.length - 1; i >= 0; i--) {
-        if (found.length === limit) break;
         const entry = stored[i];
-        if (entry.seq <= top && entry.body !== undefined) found.push(entry);
+        if (entry.seq > top || entry.body === undefined) continue;
+        isMore = found.length === limit || !takes(entry);
+        if (isMore) break;
+        found.push(entry);
       }
+      if (isMore) break;
       block = await this.#storedBelow(list, head, block - 1, masks);
     }
+    const next = isMore ? found.at(-1).seq : null;
     const views = await this.#views(list, head, found.reverse(), blocks);
-    return { entries: views.reverse(), head: headView(head, '') };
+    return { entries: views.reverse(), next, head: headView(head, '') };
   }
 
   async find(list, operation) {
@@ -15589,11 +15650,11 @@ class EntryCopy {
 
   // A page of the list's own node erases what it shows erased, so an
   // erasure reaches every copy that comes back; `erased` is outside the
-  // hash, so a page from anyone else takes `erasures: false`. A ledger
-  // copy keeps every content.
+  // hash, so only the caller can say whose page it is: `erasures: true`
+  // for one of the node. A ledger copy keeps every content.
   async store(page, options = {}) {
     const checked = incomingPage(page);
-    const { erasures = true } = options;
+    const { erasures = false } = options;
     if (typeof erasures !== 'boolean') throw new TypeError('Invalid erasures');
     const list = this.#list;
     const isErasing = erasures && !list.isLedger;
@@ -19047,6 +19108,9 @@ const ERASE_AFTER_MS = 3600000;
 // a larger jump holds the periods until an administrator confirms it
 const CLOCK_GAP_MS = 86400000;
 const CLOCK_JUMP_MS = 60000;
+// Of each day that elapsed the clock may gain a minute, far more than two
+// clocks of one machine drift apart
+const CLOCK_GAIN = 1 / 1440;
 // A reader refuses a record that ends further ahead of its own clock
 const FUTURE_MS = 3600000;
 const PERIOD_TIMER_SLACK_MS = 1000;
@@ -19582,9 +19646,13 @@ const withHint = async (status, record, reason, keys, options) => {
 // first, of one node, and ends by the start of the newer one; a first
 // record and a skip link below it name the genesis of the node. Key
 // versions only grow, so a newer record never names an older version: a
-// thief with a replaced version cannot sign above the next one
+// thief with a replaced version cannot sign above the next one. No link
+// jumps over the target of a skip link that starts above it, so each path
+// between two records holds the targets of the links on the direct one, and
+// comparing both links of every record leaves one history below a record
 const chainProblem = async (path, node) => {
   const genesis = await chainGenesis(node);
+  const links = [];
   for (let i = 0; i < path.length; i++) {
     const record = path[i];
     if (!isPeriodRecord(record)) return 'Invalid record';
@@ -19592,16 +19660,18 @@ const chainProblem = async (path, node) => {
     const isFirst = record.seq === 1 && record.prev !== genesis;
     const isLow = skipOf(record.seq) === 0 && record.skip !== genesis;
     if (isFirst || isLow) return 'Wrong chain start';
+    const { seq, prev, skip } = record;
+    const hash = await periodHash(record);
+    links.push({ seq, hash, prev, skip });
     if (i === 0) continue;
     const newer = path[i - 1];
-    const hash = await periodHash(record);
     if (linkTo(newer, record) !== hash) return 'Not linked to the record';
     if (record.end > newer.start) return 'Period goes back';
     if (record.signerVersion > newer.signerVersion) {
       return 'Key version goes back';
     }
   }
-  return '';
+  return otherRoute(links) > 0 ? 'Links to the record differ' : '';
 };
 
 // The records a node gives from its newest one down to the one a reader
@@ -20368,6 +20438,8 @@ class PeriodChain {
   #trusted = 0;
   // The elapsed time when the trusted time last moved with the clock
   #elapsed = 0;
+  // How far the trusted time ran ahead of the elapsed time
+  #lead = 0;
   #clock = 0;
   #isHeld = false;
   #pending = new Set();
@@ -20534,19 +20606,20 @@ class PeriodChain {
     setTimeout(() => this.#hooks.emit('clock', state), 0);
   }
 
-  // The time the node trusts: the clock, unless it moved forward by more
-  // than a minute beyond the time that elapsed since the trusted time last
-  // moved; then new entries stay in the last open period and no period
-  // closes until an administrator confirms the clock. Steps of a minute
-  // add up only as fast as time elapses
+  // The time the node trusts: the clock, unless it ran ahead of the time
+  // that elapsed by more than a minute; then new entries stay in the last
+  // open period and no period closes until an administrator confirms the
+  // clock. Small steps add up in the lead, which falls only as time elapses
   observe() {
     const time = this.#readClock();
     const elapsed = this.#readElapsed();
     if (this.#isHeld || time <= this.#trusted) return this.#trusted;
-    const allowed = elapsed - this.#elapsed + CLOCK_JUMP_MS;
-    if (time - this.#trusted <= allowed) {
+    const passed = (elapsed - this.#elapsed) * (1 + CLOCK_GAIN);
+    const lead = Math.max(0, this.#lead + time - this.#trusted - passed);
+    if (lead <= CLOCK_JUMP_MS) {
       this.#trusted = time;
       this.#elapsed = elapsed;
+      this.#lead = lead;
       return time;
     }
     this.#hold();
@@ -20591,6 +20664,7 @@ class PeriodChain {
       }
       this.#trusted = Math.max(this.#trusted, time);
       this.#elapsed = this.#readElapsed();
+      this.#lead = 0;
       this.#isHeld = false;
       await this.#save({ ...this.#state, time: this.#trusted });
       await this.#advance();
@@ -30811,8 +30885,7 @@ class Storage {
       problems.push({ seq: entry.seq, id, reason });
     }
     const count = entries.length;
-    const next = count < range.limit ? null : entries.at(-1).seq;
-    return { problems, after: next, count };
+    return { problems, after: page.next, count };
   }
 
   async #changeProblem(list, entry) {
