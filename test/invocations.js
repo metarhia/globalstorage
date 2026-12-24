@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, generateKeys } = require('..');
-const { SmartContract } = require('..');
+const { Permissions, SmartContract } = require('..');
 const { remoteContract } = require('../lib/contract.js');
 const { crashable } = require('./utils/crash.js');
 
@@ -178,4 +178,50 @@ test('a contract result and its entry stand or fall together', async () => {
     }
   }
   assert.ok(steps > 2);
+});
+
+test('evidence needs the right to read what the call read', async (t) => {
+  const keys = await generateKeys('sign');
+  const clock = { time: T0 };
+  const now = () => clock.time;
+  const storage = await open({
+    files: createMemoryFiles(),
+    schema,
+    signer: { keyId: 'node', ...keys },
+    periods: { node: 'node-1' },
+    now,
+    elapsed: now,
+  });
+  t.after(() => storage.close());
+  await storage.periods.advance();
+  const own = { entity: 'Item', scope: 'own' };
+  const target = await storage.insert({ count: 1 }, own);
+  const rate = { entity: 'Item', scope: 'other' };
+  const source = await storage.insert({ count: 5 }, rate);
+  const copy = async (reader, input) => reader.get(input);
+  const definition = { name: 'copy', version: 1 };
+  const contract = await SmartContract.save(storage, copy, definition);
+  const program = await SmartContract.load(storage, contract);
+  const done = await program.execute(storage, { target, input: source });
+  clock.time = T0 + 2 * STEP;
+  await storage.periods.advance();
+  const { invocation } = done.evidence;
+  const request = { contract, target, invocation, revision: done.revision };
+  const immediate = {
+    readRecord: (id) => storage.readRecord(id),
+    metadata: (id) => storage.metadata(id),
+  };
+  const ask = (rules) => {
+    const access = Permissions.local(rules);
+    const { signal } = access;
+    const options = { immediate, signal };
+    const method = 'contractEvidence';
+    const allow = () => true;
+    return remoteContract(storage, method, request, allow, {}, access, options);
+  };
+  const narrow = [{ scope: 'own', read: true }];
+  await assert.rejects(ask(narrow), { code: 'EACCESS' });
+  const wide = [...narrow, { scope: 'other', read: true }];
+  const { entry } = await ask(wide);
+  assert.ok(entry.content.observed.some(([id]) => id === source));
 });

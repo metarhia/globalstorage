@@ -5633,6 +5633,21 @@ const checkMeta = (meta, id) => {
   if (!isDigest(checksum)) throw corrupted(id, 'checksum');
 };
 
+const storedHeader = (slot, text) => {
+  try {
+    const meta = parseHeader(text);
+    const id = meta?.id;
+    if (!isRecordId(id) || recordSlot(id) !== slot) {
+      throw corrupted(slot, 'identity');
+    }
+    checkMeta(meta, id);
+    return { slot, meta, text };
+  } catch (cause) {
+    if (cause.code === 'ECORRUPT') throw cause;
+    throw corrupted(slot, 'header', cause);
+  }
+};
+
 const parseRecord = async (text, id) => {
   try {
     const envelope = JSON.parse(text);
@@ -6367,6 +6382,16 @@ class RecordFiles {
     return { order, missing, cuts };
   }
 
+  // The header of one record as `scan` gives it with text, without keys and
+  // the state's checks; null when no record has the id
+  async header(id) {
+    const slot = recordSlot(id);
+    const cached = this.#cache.get(id);
+    if (cached) return { slot, meta: cached.envelope.meta, text: undefined };
+    const text = await this.#files.read(recordFolder(slot), `${slot}.json`);
+    return text === undefined ? null : storedHeader(slot, text);
+  }
+
   // Header-only scan in slot order, strictly after the slot `after`. Every
   // file must hold the record its name is the slot of
   async *scan(after = '', withText = false) {
@@ -6387,18 +6412,8 @@ class RecordFiles {
           const text = texts[k];
           if (text === undefined) continue;
           const slot = jsonStem(page[k]);
-          try {
-            const meta = parseHeader(text);
-            const id = meta?.id;
-            if (!isRecordId(id) || recordSlot(id) !== slot) {
-              throw corrupted(slot, 'identity');
-            }
-            checkMeta(meta, id);
-            yield withText ? { slot, meta, text } : { slot, meta };
-          } catch (cause) {
-            if (cause.code === 'ECORRUPT') throw cause;
-            throw corrupted(slot, 'header', cause);
-          }
+          const header = storedHeader(slot, text);
+          yield withText ? header : { slot, meta: header.meta };
         }
       }
     }
@@ -22316,6 +22331,16 @@ const remoteContract = async (
   if (!receipt) {
     throw codedError('EUNTRUSTED', 'Invocation evidence unavailable');
   }
+  // The entry names every record the call read. The target is checked here
+  // and the caller named the contract; the others need the caller's own read
+  if (receipt.entry) {
+    const named = [target, uuidFromDigest(contract)];
+    for (const [id] of receipt.entry.content.observed) {
+      if (named.includes(id)) continue;
+      const seen = await immediate.readRecord(id);
+      await checkContractRead(scoped, seen ?? { id }, seen?.data);
+    }
+  }
   const final = await readable();
   if (final.revision !== request.revision && !access.allowHistory(final)) {
     throw codedError('EACCESS', 'Historical evidence denied');
@@ -22356,6 +22381,8 @@ const checkRule = (rule) => {
   const keys = Object.keys(rule);
   for (let i = 0; i < keys.length; i++) {
     if (!RULE_KEYS.includes(keys[i])) return false;
+    // A value that is missing where the rule is built must not widen it
+    if (rule[keys[i]] === undefined) return false;
   }
   for (let i = 0; i < SELECTORS.length; i++) {
     const value = rule[SELECTORS[i]];
@@ -23744,6 +23771,7 @@ const CONFLICT_ANNOTATION_KEYS = [
 const REFUSED_FOLDER = 'refused';
 // Entries of a page looked up at once
 const REFUSED_LOOKUPS = 16;
+const REFUSED_TEXT = 1024;
 const REFUSED_KEYS = [
   'id',
   'entity',
@@ -24200,6 +24228,8 @@ const matchesConflictQuery = (meta, query) =>
 
 const isText = (value) => typeof value === 'string';
 
+const refusedText = (value) => value.slice(0, REFUSED_TEXT);
+
 const isRefusedEntry = (entry) =>
   hasExactKeys(entry, REFUSED_KEYS) &&
   isRecordId(entry.id) &&
@@ -24368,7 +24398,8 @@ class ConflictAnnotations {
 // push skipped, without its content. The exchange goes on, so its cursor
 // means "applied or listed here". The entry goes when the record passes
 // later, when a retry no longer finds it offered, or on a dismissal. A
-// damaged entry reads as none
+// damaged entry reads as none. The other side chose the texts of a record
+// that was refused, so each is kept up to REFUSED_TEXT characters
 class RefusedRecords {
   #files = null;
 
@@ -24389,11 +24420,11 @@ class RefusedRecords {
     const { peer, source, direction } = origin;
     const entry = {
       id,
-      entity,
-      scope,
+      entity: refusedText(entity),
+      scope: refusedText(scope),
       revision: isDigest(revision) ? revision : null,
       code: error.code,
-      message: isText(error.message) ? error.message : '',
+      message: isText(error.message) ? refusedText(error.message) : '',
       peer,
       source,
       direction,
@@ -25820,15 +25851,17 @@ const selectionMatcher = (selection) => {
   return (meta) => ids.has(meta.id) && matchesRecord(rest, meta);
 };
 
-// Records named by a selection, read directly in records.scan order (slot)
-// after a previous scan slot, instead of scanning every shard
+// Headers named by a selection, read directly in records.scan order (slot)
+// after a previous scan slot, instead of scanning every shard. An id without
+// a record gives an item too, so pages end by the ids that were asked for
+// and do not tell which of them exist
 async function* selectedInventory(records, ids, after) {
   const slots = Array.from(new Set(ids), (id) => [recordSlot(id), id]);
   const pending = slots.filter(([slot]) => slot > after);
   pending.sort(([a], [b]) => Number(a > b) - Number(a < b));
   for (const [slot, id] of pending) {
-    const envelope = await records.read(id);
-    if (envelope) yield { slot, meta: envelope.meta, envelope };
+    const header = await records.header(id);
+    yield header ?? { slot, meta: null, text: undefined };
   }
 }
 
@@ -26041,26 +26074,15 @@ const snapshotPage = (storage, cursor, options, guard) => {
     };
     if (Object.hasOwn(position, 'scan')) {
       const { scan, horizon } = position;
-      if (
-        (scan !== '' && !isDigest(scan)) ||
-        !isUuid(horizon?.epoch) ||
-        !Number.isSafeInteger(horizon.seq)
-      ) {
-        throw codedError('EPROTOCOL', 'Invalid inventory cursor');
-      }
       const { records: files } = internals;
       const inventory = selection.ids
         ? selectedInventory(files, selection.ids, scan)
         : files.scan(scan, true);
-      // A scan yields headers with their text, a selection yields envelopes
       let visits = 0;
       for await (const item of inventory) {
         const { slot, meta, text } = item;
-        let envelope = null;
-        if (isSelected(meta)) {
-          envelope = item.envelope;
-          envelope ??= await files.read(meta.id, text);
-        }
+        const isRead = meta !== null && isSelected(meta);
+        const envelope = isRead ? await files.read(meta.id, text) : null;
         const accepted = await take(envelope, null, { scan: slot, horizon });
         if (!accepted || ++visits === PAGE_VISITS) {
           access.signal.throwIfAborted();
@@ -26097,9 +26119,11 @@ const snapshotPage = (storage, cursor, options, guard) => {
   });
 };
 
-// Inventory cursors can pass over records outside the grant,
-// so they leave this replica sealed. A sealed cursor survives reconnects
-// and is bound to its selection; after a restart the scan starts over.
+// Inventory cursors can pass over records outside the grant, so they leave
+// this replica sealed, and a caller cannot start a scan where it chooses: the
+// pages that follow would tell what lies there. A sealed cursor survives
+// reconnects and is bound to its selection; after a restart the scan starts
+// over.
 const cursorContext = (selection) => ['export-cursor', selection ?? {}];
 
 const sealCursor = async (storage, cursor, selection) => {
@@ -26109,6 +26133,9 @@ const sealCursor = async (storage, cursor, selection) => {
 };
 
 const openCursor = async (storage, cursor, selection) => {
+  if (cursor && Object.hasOwn(cursor, 'scan')) {
+    throw codedError('EPROTOCOL', 'Invalid inventory cursor');
+  }
   if (!cursor || !Object.hasOwn(cursor, 'continuation')) return cursor;
   if (typeof cursor.continuation !== 'string') {
     throw codedError('EPROTOCOL', 'Invalid continuation');
@@ -26398,7 +26425,7 @@ const recordKind = (entity) => {
   return hasVersions(entity) ? 'versions' : 'revisions';
 };
 
-const checkIncoming = (storage, message, before) => {
+const checkIncoming = (storage, message, before, access) => {
   if (!isPlainObject(message)) {
     throw codedError('EPROTOCOL', 'Invalid record message');
   }
@@ -26439,8 +26466,12 @@ const checkIncoming = (storage, message, before) => {
   const { meta } = before;
   if (meta.sync === 'local') throw accessDenied();
   const isSame = meta.entity === message.entity && meta.scope === message.scope;
-  if (!isSame) throw codedError('EPROTOCOL', 'Record identity conflicts');
-  return entity;
+  if (isSame) return entity;
+  // Only who has a right on the stored record learns that the id is taken
+  const isKnown =
+    access.mayPermit('read', meta) || access.mayPermit('write', meta);
+  if (!isKnown) throw accessDenied();
+  throw codedError('EPROTOCOL', 'Record identity conflicts');
 };
 
 const STATE_KINDS = ['state', 'immutable', 'delta'];
@@ -26989,7 +27020,7 @@ class RevisionImport {
       this.signal.throwIfAborted();
       const { id } = message;
       const before = await records.read(id);
-      const entity = checkIncoming(this.storage, message, before);
+      const entity = checkIncoming(this.storage, message, before, this.access);
       assertAuthority(entity, message, before);
       const cuts = new Set(await records.boundaries(id));
       const removals = records.removals(id);
@@ -27502,7 +27533,7 @@ const beginRevisionImport = async (
     signal.throwIfAborted();
     const { id } = message;
     const before = await internal.records.read(id);
-    const entity = checkIncoming(storage, message, before);
+    const entity = checkIncoming(storage, message, before, access);
     assertAuthority(entity, message, before);
     const oldCuts = new Set(await internal.records.boundaries(id));
     // Staged bodies and the stored ones the request names are reachable
@@ -27598,7 +27629,7 @@ const receiveWith = async (
 ) => {
   signal?.throwIfAborted();
   const before = await internals.records.read(message.id);
-  const entity = checkIncoming(storage, message, before);
+  const entity = checkIncoming(storage, message, before, access);
   assertAuthority(entity, message, before);
   const revision =
     message.kind === 'delta'
@@ -27752,8 +27783,11 @@ const importPage = async (storage, records, options) => {
   }
   for (const record of records) {
     signal.throwIfAborted();
+    // Nobody asked for it: the side that sends it breaks the exchange
+    if (!selects(record)) {
+      throw codedError('EPROTOCOL', 'Record is outside the selection');
+    }
     try {
-      if (!selects(record)) throw accessDenied();
       await receiveRecord(storage, record, access, signal, options);
     } catch (error) {
       // A revoked grant or a closing store denies every record: it stops
@@ -28660,6 +28694,8 @@ const DRAIN_FAILURES = 8;
 const RETRY_IDS = 256;
 // Kept refusals a session reads to ask again, from where the last stopped
 const RETRY_STEP = 1024;
+// Refusals a session lists for records this replica does not hold
+const MAX_UNKNOWN_REFUSALS = 10000;
 // Remote calls with an effect: a replaced owner dispatches none of them
 const MUTATING_CALLS = new Set([
   'importPage',
@@ -28715,6 +28751,7 @@ class SyncSession {
   #isDirty = false;
   #stale = null;
   #refused = null;
+  #unknownRefusals = 0;
   // The session that refused a record: a name to show, a key to match
   #origin = null;
   // A new session asks again for what it refused, and offers again what
@@ -29143,6 +29180,21 @@ class SyncSession {
     return entry;
   }
 
+  // The list has no limit for records this replica holds. For others the
+  // remote alone decides how many there are, so one session adds
+  // MAX_UNKNOWN_REFUSALS of them at most and then its pull stops
+  async #admitRefusal(record) {
+    const id = record?.id;
+    if (!isRecordId(id)) return;
+    const { observe, records } = this.#internals;
+    const meta = await observe(() => records.meta(id));
+    if (meta !== null) return;
+    if (this.#unknownRefusals === MAX_UNKNOWN_REFUSALS) {
+      throw codedError('ELIMIT', 'Too many refused records');
+    }
+    this.#unknownRefusals++;
+  }
+
   // A refused record is listed and the page goes on; a listed one that
   // passes leaves the list. A delta joins only onto the state it follows,
   // so a listed record that comes as one is asked for again whole. A stale
@@ -29153,6 +29205,7 @@ class SyncSession {
     const isPartial = (record) =>
       record?.kind === 'delta' && listed.has(record.id);
     const refuse = async (record, error) => {
+      if (!listed.has(record?.id)) await this.#admitRefusal(record);
       const entry = await this.#refuse(record, error, 'pull');
       refused.add(entry.id);
     };

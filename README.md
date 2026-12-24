@@ -1199,7 +1199,8 @@ code that loads the library's internal files is trusted like a contract.
 A conflict or a failure of the procedure is an entry with
 `status: 'conflict'` or `'failed'` and no result. `execute` returns `{ result,
 revision, entry, evidence }`, where `entry` is `{ seq, hash }`. Once a record
-covers the entry, the `contractEvidence` route answers `{ entry, proof }` and
+covers the entry, the `contractEvidence` route answers `{ entry, proof }`, to
+a caller who may read every record the call read (`EACCESS` otherwise), and
 before that `{ pending: true }`. `SmartContract.verifyEvidence(packet,
 reference, trust, output)` checks the proof against the node's period records,
 then that the entry is the call of `reference` with the digest of `output`.
@@ -1539,7 +1540,15 @@ one that is overtaken by more may be refused the same way.
 A collection's `sync` option names what leaves the installation. Grants
 decide who may exchange it: each rule names its `read`, `write` and `delete`
 rights, and a network operation needs only its own right. A rule with any
-other key, such as a `sync` right, is refused with `TypeError`.
+other key, such as a `sync` right, or with a key whose value is `undefined`
+is refused with `TypeError`.
+
+Record ids are one namespace for the whole storage: `scope` and `entity` in a
+rule do not divide it. A grant with `write` on one scope can create a record
+under any id that is still free, also one that another scope would derive
+later, and the id then belongs to the first scope for good. Where ids can be
+derived or guessed, name them in the rule by `prefix` or `ids`, or bind the
+id to the scope in the grant's `validate`.
 
 `permissions.grant(rules, { client })` revokes the grant when the client
 closes. A client that closed before the call emits nothing any more, and its
@@ -1664,8 +1673,9 @@ cursor per peer, `selection` and `policyId`. Change `policyId` whenever the
 grant's read rules change: a delta already sent under the old rules is not
 sent again.
 
-An export page reads at most 256 record headers past its cursor. A header
-that no read rule of the grant could match is skipped before its record is
+An export page reads at most 256 record headers past its cursor. An id of
+`selection.ids` counts whether or not it has a record, so a page does not
+tell. A header that no read rule of the grant could match is skipped before its record is
 read, so a page never decrypts a record outside the grant. A page can thus
 come back empty with `more: true`: ask again with its cursor. Under a read
 filter, a write during the page makes the exporter read the page again, up
@@ -1735,8 +1745,12 @@ saves where it stopped; the next goes on there and starts again after the
 last, so every entry is asked for again in turn. Fixing the cause,
 such as a grant, the schema or a device clock, therefore needs no other
 step. `sync.dismiss(id, direction)` drops an entry, keeping the record as
-this replica has it. A store keeps every entry until it goes: there is no
-limit on their number; entries of an earlier session with another
+this replica has it. A store keeps every entry until it goes. There is no
+limit on their number for records this replica holds; of others a session
+adds 10,000 at most and then its pull stops with `ELIMIT`, since the uplink
+alone decides how many it sends. An entry keeps 1,024 characters of `entity`,
+`scope` and `message` each. A record outside the selection of the session is
+not listed: it stops the pull with `EPROTOCOL`. Entries of an earlier session with another
 selection or `policyId` stay until dismissed.
 
 The uplink's acknowledged position passes a record it refused, so

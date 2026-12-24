@@ -223,3 +223,37 @@ test('inventory positions keep denied UUIDs private', async (t) => {
     [ids[2]],
   );
 });
+
+test('a refusal does not tell where an id is taken', async (t) => {
+  const entities = { Note: {}, Card: {} };
+  const options = { memory: true, schema: { entities } };
+  const node = await open(options);
+  const peer = await open(options);
+  t.after(() => Promise.all([node.close(), peer.close()]));
+  const all = Permissions.local([{ read: true, write: true }]);
+  await node.insert({ n: 1 }, { id: 'note', entity: 'Note', scope: 'alice' });
+  await node.insert({ n: 1 }, { id: 'card', entity: 'Card', scope: 'alice' });
+  const probe = { entity: 'Note', scope: 'bob' };
+  for (const id of ['note', 'card', 'free']) {
+    await peer.insert({ n: 2 }, { id, ...probe });
+  }
+  const { records } = await peer.sync.exportPage(null, { access: all });
+  const refusals = async (rules) => {
+    const access = Permissions.local(rules);
+    const codes = {};
+    const refuse = ({ id }, { code }) => {
+      codes[id] = code;
+    };
+    await node.sync.importPage(records, { access, refuse });
+    return codes;
+  };
+  const code = 'EACCESS';
+  const reader = [{ ...probe, read: true }];
+  const denied = { note: code, card: code, free: code };
+  assert.deepEqual(await refusals(reader), denied);
+  // Whoever may read the stored record learns of the conflict
+  const known = [...reader, { entity: 'Note', scope: 'alice', read: true }];
+  const conflict = { ...denied, note: 'EPROTOCOL' };
+  assert.deepEqual(await refusals(known), conflict);
+  assert.deepEqual(await node.get('note'), { n: 1 });
+});

@@ -229,3 +229,13 @@ test('direct validators receive public record metadata', async (t) => {
   const expected = header.concat('scope', 'strategy');
   assert.deepEqual(seen, [expected, expected]);
 });
+
+test('a rule with a missing value is refused', () => {
+  const invalid = { name: 'TypeError', message: /Unsupported or invalid/ };
+  const keys = ['scope', 'entity', 'namespace', 'prefix', 'ids', 'fields'];
+  for (const key of keys) {
+    const rules = [{ [key]: undefined, read: true }];
+    assert.throws(() => Permissions.local(rules), invalid, key);
+  }
+  assert.throws(() => Permissions.local([{ read: undefined }]), invalid);
+});

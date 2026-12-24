@@ -728,11 +728,23 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   fit in one page (`ELIMIT`)
 - Read at most 256 local revisions for one page of a revision import, in the
   read lock: the write lock is held only to stage received bodies
+- Stop a pull that brings a record outside its selection (`EPROTOCOL`) or
+  more than 10,000 refused records this replica does not hold (`ELIMIT`), and
+  keep at most 1,024 characters of each text of a refusal
 - Serve a request sealed by a grant `cipher` once: it names its order, and a
   repeated one or one without a nonce is refused with `EPROTOCOL`
 - Compute the revisions of an encrypted entity as HMACs under a key derived
   from the first version of its data key: replicas that synchronize it need
   the same key. Seal `confirmed` under a grant `cipher`
+- Refuse a record whose id is taken in another entity or scope with
+  `EACCESS` unless the grant has a right on the stored record
+- End a page of `selection.ids` by the ids asked for, stored or not, read
+  only the headers of records outside the grant, and refuse an inventory
+  cursor that this replica did not seal (`EPROTOCOL`)
+- Refuse a permission rule that has a key with the value `undefined`; it was
+  taken as absent and widened the rule
+- Give contract evidence only to a caller who may read every record the call
+  read: its entry names them
 - Refuse a record proof that has members its signature does not cover
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there

@@ -440,6 +440,74 @@ test('a received scope over its limit leaves the journal', async (t) => {
   assert.deepEqual(after.cursor, before.cursor);
 });
 
+// A session whose uplink answers each pull with the next of its pages
+const pullFrom = async (t, pages, selection) => {
+  const files = createMemoryFiles();
+  const local = await open({ files, schema });
+  t.after(() => local.close());
+  const replica = createUuid();
+  const position = { epoch: createUuid(), seq: 1 };
+  const socket = new Connection({
+    globalstorage: {
+      boundary: async () => ({ replica, ...position }),
+      async exportPage() {
+        const records = pages.shift() ?? [];
+        return { records, cursor: position, more: pages.length > 0 };
+      },
+      async importPage() {
+        return { ack: position, progress: null, refused: [] };
+      },
+    },
+  });
+  socket.open();
+  const access = Permissions.local(rules);
+  const options = { token: 'token', peer: 'node', mode: 'manual', access };
+  await local.sync.attach(socket, { ...options, selection });
+  return { local, files };
+};
+
+const unknownRecord = (scope, entity = 'record') => ({
+  id: createUuid(),
+  entity,
+  scope,
+  strategy: 'mutable',
+  revision: 'a'.repeat(64),
+});
+
+test('a pull stops at a record outside its selection', async (t) => {
+  const page = [unknownRecord('elsewhere')];
+  const { local, files } = await pullFrom(t, [page], room);
+  await assert.rejects(local.sync.sync(), {
+    code: 'EPROTOCOL',
+    message: 'Record is outside the selection',
+  });
+  assert.deepEqual(await files.list('refused'), []);
+});
+
+test('a session lists a bounded number of unknown records', async (t) => {
+  const pages = [];
+  for (let i = 0; i < 80; i++) {
+    pages.push(Array.from({ length: 128 }, () => unknownRecord('elsewhere')));
+  }
+  pages[0][0] = unknownRecord('s'.repeat(5000), 'e'.repeat(5000));
+  const { id } = pages[0][0];
+  const { local, files } = await pullFrom(t, pages);
+  await assert.rejects(local.sync.sync(), {
+    code: 'ELIMIT',
+    message: 'Too many refused records',
+  });
+  assert.equal((await files.list('refused')).length, 10000);
+  let entry = null;
+  let cursor = null;
+  do {
+    const page = await local.sync.refused({ cursor, limit: 1024 });
+    entry ??= page.items.find((item) => item.id === id) ?? null;
+    cursor = page.cursor;
+  } while (entry === null && cursor !== null);
+  assert.equal(entry.entity.length, 1024);
+  assert.equal(entry.scope.length, 1024);
+});
+
 test('a received state fits its budget, also once joined', async (t) => {
   const entities = {
     Note: { strategy: 'mutable' },

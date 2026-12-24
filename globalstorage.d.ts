@@ -740,6 +740,10 @@ export class Storage {
   close(): Promise<void>;
 }
 
+/**
+ * `scope` and `entity` do not reserve ids: a `write` right can create a
+ * record under any free id unless `ids`, `prefix` or `validate` names it
+ */
 export interface GrantRule {
   scope?: string;
   entity?: string;

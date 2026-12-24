@@ -3,6 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeys, open, Permissions } = require('..');
+const { createMemoryFiles } = require('..');
+const { recordSlot } = require('../lib/records.js');
+const { createUnlockKey } = require('./utils/keys.js');
 
 const all = [{ read: true, write: true, delete: true }];
 const plain = Permissions.local(all);
@@ -120,4 +123,60 @@ test('a locked record outside the grant is passed over', async (t) => {
     [note],
   );
   await assert.rejects(pages(storage, plain), { code: 'ELOCKED' });
+});
+
+test('a page of ids does not tell which of them exist', async (t) => {
+  const storage = await open({ memory: true, schema });
+  t.after(() => storage.close());
+  const other = { entity: 'Note', scope: 'other' };
+  const ids = [];
+  for (let n = 0; n < 256; n++) ids.push(`note:${n}`);
+  for (const id of ids) await storage.insert({ n: 0 }, { id, ...other });
+  const access = Permissions.local([{ scope: 'mine', read: true }]);
+  const shapeOf = async (list) => {
+    const options = { access, selection: { ids: list } };
+    const page = await storage.sync.exportPage(null, options);
+    return [page.records.length, page.more, Object.keys(page.cursor)];
+  };
+  const stored = await shapeOf(ids);
+  assert.deepEqual(stored, [0, true, ['continuation']]);
+  const absent = [...ids.slice(1), 'note:none'];
+  assert.deepEqual(await shapeOf(absent), stored);
+  // Nor can a caller start its own scan at the slot of an id
+  const horizon = { epoch: crypto.randomUUID(), seq: 0 };
+  const cursor = { scan: recordSlot('note:0'), horizon };
+  await assert.rejects(storage.sync.exportPage(cursor, { access }), {
+    code: 'EPROTOCOL',
+  });
+});
+
+test('a selection reads no record outside its grant', async (t) => {
+  const unlockKey = await createUnlockKey();
+  const files = createMemoryFiles();
+  let reads = 0;
+  const read = (folder, ...args) => {
+    if (folder.startsWith('records')) reads++;
+    return files.read(folder, ...args);
+  };
+  const options = { files: { ...files, read }, schema, unlockKey };
+  const storage = await open(options);
+  t.after(() => storage.close());
+  await storage.keys.loadOrCreate('data', 'data');
+  const hidden = { id: 'hidden', entity: 'Secret', scope: 'other' };
+  await storage.insert({ n: 0 }, hidden);
+  await storage.insert({ n: 1 }, { id: 'mine', entity: 'Note', scope: 'mine' });
+  await storage.keys.lock();
+  const access = Permissions.local([{ scope: 'mine', read: true }]);
+  const selection = { ids: ['hidden', 'mine', 'none'] };
+  const page = await storage.sync.exportPage(null, { access, selection });
+  assert.deepEqual(
+    page.records.map(({ id }) => id),
+    ['mine'],
+  );
+  reads = 0;
+  const many = Array.from({ length: 4096 }, (_, n) => `absent:${n}`);
+  const asked = { access, selection: { ids: many } };
+  const first = await storage.sync.exportPage(null, asked);
+  assert.equal(first.more, true);
+  assert.ok(reads <= 256, `${reads} reads`);
 });
