@@ -6002,19 +6002,18 @@ class RecordFiles {
     return { meta, state: value, stored };
   }
 
-  async write({ envelope, text }, signal) {
+  async write({ envelope, text }) {
     const { id } = envelope.meta;
     const slot = recordSlot(id);
     const folder = recordFolder(slot);
-    await this.#files.write(folder, `${slot}.json`, text, { signal });
+    await this.#files.write(folder, `${slot}.json`, text);
     this.#remember(envelope, text.length * 2);
   }
 
   // An evicted record leaves no header to compare, so its watchers count
   // the eviction as a removal: an absent record created and evicted
   // meanwhile is not the absent record they saw
-  async evict(id, signal) {
-    signal?.throwIfAborted();
+  async evict(id) {
     const slot = recordSlot(id);
     const watched = this.#watched.get(slot);
     if (watched) watched.removals++;
@@ -7573,6 +7572,8 @@ const TAG_END = '6';
 const TERMINATOR = '\u0000\u0000';
 const KEY_MAX = '￿';
 const MAX_KEYS_PER_RECORD = 1000;
+const MAX_KEY_LENGTH = 1024;
+const MAX_KEYS_LENGTH = 256 * 1024;
 const MAX_FIELDS = 8;
 const MAX_TOKEN_LENGTH = 64;
 const MAX_TOKENS = 1000;
@@ -7715,6 +7716,30 @@ const tokenize = (text, limits = {}) => {
   return tokens;
 };
 
+const longest = (keys) => keys.reduce((n, key) => Math.max(n, key.length), 0);
+
+const lengthOf = (keys) => keys.reduce((sum, key) => sum + key.length, 0);
+
+// The keys of `heads` followed by each of `tails`, checked before they are
+// built: a compound index repeats a long value for each value beside it
+const joinKeys = (heads, tails) => {
+  if (heads.length * tails.length > MAX_KEYS_PER_RECORD) {
+    throw codedError('ELIMIT', 'Too many index keys for one record');
+  }
+  if (longest(heads) + longest(tails) > MAX_KEY_LENGTH) {
+    throw codedError('ELIMIT', 'Index key is too long');
+  }
+  const total = lengthOf(heads) * tails.length + lengthOf(tails) * heads.length;
+  if (total > MAX_KEYS_LENGTH) {
+    throw codedError('ELIMIT', 'Index keys of one record are too long');
+  }
+  const keys = [];
+  for (let i = 0; i < heads.length; i++) {
+    for (let j = 0; j < tails.length; j++) keys.push(heads[i] + tails[j]);
+  }
+  return keys;
+};
+
 const elementKeys = (value, isUnique) => {
   const items = Array.isArray(value) ? value : [value];
   const keys = new Set();
@@ -7738,15 +7763,7 @@ const expandKeys = (definition, data, isUnique) => {
   let keys = [''];
   for (let i = 0; i < definition.fields.length; i++) {
     const value = readField(data, definition.fields[i]);
-    const parts = elementKeys(value, isUnique);
-    if (keys.length * parts.length > MAX_KEYS_PER_RECORD) {
-      throw codedError('ELIMIT', 'Too many index keys for one record');
-    }
-    const next = [];
-    for (let j = 0; j < keys.length; j++) {
-      for (let k = 0; k < parts.length; k++) next.push(keys[j] + parts[k]);
-    }
-    keys = next;
+    keys = joinKeys(keys, elementKeys(value, isUnique));
   }
   return keys;
 };
@@ -7763,7 +7780,10 @@ const referenceKeys = (definition, data) => {
       throw codedError('ELIMIT', 'Too many reference keys for one record');
     }
   }
-  return [...ids].map((id) => encodeKey([id]));
+  return joinKeys(
+    [''],
+    [...ids].map((id) => encodeKey([id])),
+  );
 };
 
 const textOf = (value, parts) => {
@@ -8035,12 +8055,12 @@ const matchedSets = (table, query) => {
   );
 };
 
-// Distinct ids whose slot is after `after`, in set order, up to limit + 1
-const collectIds = (sets, after, limit, slots) => {
+// Distinct ids `isWanted` takes, in set order, up to limit + 1
+const collectIds = (sets, limit, isWanted) => {
   const found = new Set();
   for (const ids of sets) {
     for (const id of ids) {
-      if (after !== undefined && slots.get(id) <= after) continue;
+      if (!isWanted(id)) continue;
       found.add(id);
       if (found.size > limit) return [...found];
     }
@@ -8116,9 +8136,12 @@ class MemoryIndex {
   lookup(name, query) {
     const table = this.tables.get(name) ?? new MemoryTable();
     if (query.bounds) return table.page(query, this.owned);
-    const { limit = Infinity, after } = query;
-    const { slots } = this;
-    const ids = collectIds(matchedSets(table, query), after, limit, slots);
+    const { limit = Infinity, after, scope = null } = query;
+    const { slots, owned } = this;
+    const isWanted = (id) =>
+      (after === undefined || slots.get(id) > after) &&
+      (scope === null || owned.get(id).scope === scope);
+    const ids = collectIds(matchedSets(table, query), limit, isWanted);
     const truncated = ids.length > limit;
     return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
   }
@@ -8126,6 +8149,7 @@ class MemoryIndex {
   // One candidate per record even when several of its keys match.
   async *scanIds(name, query) {
     const matches = indexKeyFilter(query);
+    const { scope = null } = query;
     const { slots } = this;
     this.sortedIds ??= [...this.owned.keys()].sort(
       (a, b) =>
@@ -8138,13 +8162,17 @@ class MemoryIndex {
       : 0;
     for (let i = start; i < ids.length; i++) {
       const id = ids[i];
-      if (this.owned.get(id)?.keys.get(name)?.some(matches)) yield id;
+      const row = this.owned.get(id);
+      if (scope !== null && row?.scope !== scope) continue;
+      if (row?.keys.get(name)?.some(matches)) yield id;
     }
   }
 
-  conflicts(name, key, id) {
+  conflicts(name, key, id, scope) {
     const ids = this.tables.get(name)?.entries.get(key) ?? [];
-    return [...ids].filter((item) => item !== id);
+    const isOther = (item) =>
+      item !== id && this.owned.get(item).scope === scope;
+    return [...ids].filter(isOther);
   }
 
   // Keys live in memory only: no disk, and the logical size is the text
@@ -8332,11 +8360,11 @@ class IndexSet {
     }
   }
 
-  // Other records holding a unique key of data, as [index, id] pairs. The
-  // index is current, so the caller only has to compare scopes. A record
+  // The unique indexes in which another record of the scope holds a key of
+  // data: the index is current and answers alone. A record
   // with more keys than an index takes is refused here, before its commit:
   // after it, the failure would disable the index for every collection
-  async conflicts(entity, data, id) {
+  async conflicts(entity, data, id, scope) {
     const definitions = this.definitionsOf(entity);
     for (const definition of definitions) {
       if (definition.kind !== 'text') indexEntries(definition, data);
@@ -8348,8 +8376,8 @@ class IndexSet {
       for (const definition of unique) {
         const { name } = definition;
         for (const key of uniqueEntries(definition, data)) {
-          const ids = await this.backend.conflicts(name, key, id);
-          for (const other of ids) found.push([name, other]);
+          const ids = await this.backend.conflicts(name, key, id, scope);
+          if (ids.length > 0 && !found.includes(name)) found.push(name);
         }
       }
       return found;
@@ -8369,8 +8397,8 @@ class IndexSet {
 
 // A new domain when the entry layout or the rows change: old databases
 // rebuild
-const IDB_DOMAIN = 'gs:index:6';
-const IDB_VERSION = 3;
+const IDB_DOMAIN = 'gs:index:7';
+const IDB_VERSION = 4;
 const IDB_BATCH = 200;
 // Rows of all indexes one scan page reads in one transaction
 const IDB_ROWS = 4096;
@@ -8391,7 +8419,9 @@ const idbSchema = (database) => {
   }
   const options = { keyPath: ['index', 'key', 'slot', 'id'] };
   const entries = database.createObjectStore('entries', options);
-  entries.createIndex('slot', 'slot');
+  entries.createIndex('slot', ['slot', 'space']);
+  // Every row has its scope as `space`: lookups within one scope
+  entries.createIndex('space', ['index', 'space', 'key', 'slot', 'id']);
   // Only scalar rows have a scope, so text and multivalued keys do not
   // populate either order. Each order breaks ties by public id.
   entries.createIndex('ordered', ['index', 'key', 'id', 'scope']);
@@ -8479,11 +8509,18 @@ const idbRange = (prefix, bounds) => {
   );
 };
 
+// The rows a lookup reads and the start of their keys: over every scope, or
+// over one, so rows of other scopes do not count against the limit
+const idbLookup = (store, name, { scope = null }) =>
+  scope === null
+    ? { source: store, head: [name] }
+    : { source: store.index('space'), head: [name, scope] };
+
 // Rows of one key whose slot is after `after`, or all of them
-const idbExact = (name, key, after) =>
+const idbExact = (head, key, after) =>
   IDBKeyRange.bound(
-    after === undefined ? [name, key] : [name, key, after, IDB_ABOVE],
-    [name, key, IDB_ABOVE],
+    after === undefined ? [...head, key] : [...head, key, after, IDB_ABOVE],
+    [...head, key, IDB_ABOVE],
     after !== undefined,
   );
 
@@ -8504,19 +8541,19 @@ const idbWalk = (request, visit) =>
 const distinctIdbIds = async (request, limit, after) => {
   const slots = new Map();
   await idbWalk(request, (cursor) => {
-    const [, , slot, id] = cursor.key;
+    const [, , slot, id] = cursor.primaryKey;
     if (after === undefined || slot > after) slots.set(id, slot);
     return slots.size <= limit;
   });
   return slots;
 };
 
-const rowsOf = (id, keys, scope, ordered) => {
+const rowsOf = (id, keys, ordered, scope = '') => {
   const rows = [];
   const slot = recordSlot(id);
   for (const [index, list] of keys) {
     for (const key of list) {
-      const row = { index, key, slot, id };
+      const row = { index, key, slot, id, space: scope };
       if (ordered.has(index)) row.scope = scope;
       rows.push(row);
     }
@@ -8527,9 +8564,11 @@ const rowsOf = (id, keys, scope, ordered) => {
 // Up to IDB_BATCH distinct ids in slot order after `after`, from about
 // IDB_ROWS rows of any index at most: a page ends between slots, at
 // `last`, and `more` tells whether rows follow
-const idbSlotPage = async (store, name, matches, after) => {
+const idbSlotPage = async (store, name, scope, matches, after) => {
   const hasAfter = after !== undefined;
-  const range = hasAfter ? IDBKeyRange.lowerBound(after, true) : undefined;
+  const range = hasAfter
+    ? IDBKeyRange.lowerBound([after, IDB_ABOVE], true)
+    : undefined;
   const ids = [];
   let last = after;
   let rows = 0;
@@ -8541,20 +8580,23 @@ const idbSlotPage = async (store, name, matches, after) => {
     if (more) return false;
     rows++;
     last = slot;
-    if (index === name && matches(key) && id !== ids.at(-1)) ids.push(id);
+    const isScope = scope === null || cursor.key[1] === scope;
+    const isMatch = isScope && index === name && matches(key);
+    if (isMatch && id !== ids.at(-1)) ids.push(id);
     return true;
   });
   return { ids, last, more };
 };
 
 const idbTextLookup = async (store, name, query, limit) => {
+  const { source, head } = idbLookup(store, name, query);
   const ranges = query.tokens.map((token) =>
-    idbExact(name, encodeKey([token]), query.after),
+    idbExact(head, encodeKey([token]), query.after),
   );
   if (query.mode === 'or') {
     const found = new Map();
     for (let i = 0; i < ranges.length && found.size <= limit; i++) {
-      const cursor = store.openKeyCursor(ranges[i]);
+      const cursor = source.openKeyCursor(ranges[i]);
       const slots = await distinctIdbIds(cursor, limit);
       for (const id of slots.keys()) found.set(id, slots.get(id));
     }
@@ -8563,11 +8605,11 @@ const idbTextLookup = async (store, name, query, limit) => {
   }
   if (ranges.length === 0) return { ids: [], truncated: false, slots: null };
   const counts = await Promise.all(
-    ranges.map((range) => idbRequest(store.count(range))),
+    ranges.map((range) => idbRequest(source.count(range))),
   );
   const smallest = counts.indexOf(Math.min(...counts));
   const slots = await distinctIdbIds(
-    store.openKeyCursor(ranges[smallest]),
+    source.openKeyCursor(ranges[smallest]),
     limit,
   );
   const sample = [...slots.keys()];
@@ -8584,11 +8626,11 @@ const idbTextLookup = async (store, name, query, limit) => {
   return { ids, truncated: sample.length > limit, slots };
 };
 
-const idbRangeFor = (name, query) => {
-  if (query.eq) return idbExact(name, encodeKey(query.eq), query.after);
+const idbRangeFor = (head, query) => {
+  if (query.eq) return idbExact(head, encodeKey(query.eq), query.after);
   const { prefix = [], range, startsWith } = query;
   const bounds = keyBounds(prefix, range, startsWith);
-  return idbRange([name], bounds);
+  return idbRange(head, bounds);
 };
 
 const idbOrderedPage = async (
@@ -8698,7 +8740,7 @@ class IdbIndex {
     await this.write(reset);
     let batch = [];
     for await (const [id, keys, scope] of records) {
-      for (const row of rowsOf(id, keys, scope, this.ordered)) batch.push(row);
+      for (const row of rowsOf(id, keys, this.ordered, scope)) batch.push(row);
       if (batch.length < IDB_BATCH) continue;
       await this.put(batch);
       batch = [];
@@ -8708,14 +8750,15 @@ class IdbIndex {
   }
 
   async apply(id, keys, generation, scope) {
+    const slot = recordSlot(id);
     const wanted = new Map();
-    for (const row of rowsOf(id, keys, scope, this.ordered)) {
+    for (const row of rowsOf(id, keys, this.ordered, scope)) {
       wanted.set(idbEntryKey(row.index, row.key), row);
     }
     const write = async (transaction) => {
       const store = transaction.objectStore('entries');
       const old = await idbRequest(
-        store.index('slot').getAllKeys(IDBKeyRange.only(recordSlot(id))),
+        store.index('slot').getAllKeys(IDBKeyRange.bound([slot], [slot, []])),
       );
       for (const key of old) {
         // Another id can share a slot only through a hash collision
@@ -8731,10 +8774,11 @@ class IdbIndex {
 
   async *scanIds(name, query, observe = (read) => read()) {
     const matches = indexKeyFilter(query);
+    const { scope = null } = query;
     let after = query.after;
     for (;;) {
       const from = after;
-      const scan = (store) => idbSlotPage(store, name, matches, from);
+      const scan = (store) => idbSlotPage(store, name, scope, matches, from);
       const page = await observe(() => this.read(scan));
       yield* page.ids;
       if (!page.more) return;
@@ -8749,9 +8793,10 @@ class IdbIndex {
     const limit = query.limit ?? Infinity;
     const result = await this.read(async (store) => {
       if (query.tokens) return idbTextLookup(store, name, query, limit);
-      const range = idbRangeFor(name, query);
+      const { source, head } = idbLookup(store, name, query);
+      const range = idbRangeFor(head, query);
       if (!range) return { ids: [], truncated: false, slots: null };
-      const cursor = store.openKeyCursor(range);
+      const cursor = source.openKeyCursor(range);
       const slots = await distinctIdbIds(cursor, limit, query.after);
       const ids = [...slots.keys()];
       return { ids, truncated: ids.length > limit, slots };
@@ -8760,9 +8805,12 @@ class IdbIndex {
     return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
   }
 
-  async conflicts(name, key, id) {
-    const read = (store) =>
-      distinctIdbIds(store.openKeyCursor(idbExact(name, key)), Infinity);
+  async conflicts(name, key, id, scope) {
+    const read = (store) => {
+      const { source, head } = idbLookup(store, name, { scope });
+      const range = idbExact(head, key);
+      return distinctIdbIds(source.openKeyCursor(range), Infinity);
+    };
     const slots = await this.read(read);
     return [...slots.keys()].filter((item) => item !== id);
   }
@@ -8793,10 +8841,12 @@ const DISK_INDEX_STATE = 'state.json';
 const DISK_INDEX_RUNS = 'indexes/runs';
 // A new domain when the page layout or the rows change: an older index is
 // rebuilt
-const DISK_INDEX_DOMAIN = 'gs:index:disk:2';
+const DISK_INDEX_DOMAIN = 'gs:index:disk:3';
 // Memory holds at most the changed and the cached pages, whatever the
 // number of records: about 64 rows a page
 const PAGE_ENTRIES = 64;
+// More levels than a tree of any size can need
+const MAX_TREE_LEVELS = 64;
 const PAGE_FOLDERS = 256;
 // Page folders listed at once when an open looks for pages no state names
 const PAGE_LISTS = 32;
@@ -8937,18 +8987,32 @@ const insertChild = (parent, index, split) => {
 
 // Tuples of one index row of a record, with the value each one keeps:
 //   k: index, key, slot, id - lookups by key and slot
+//   x: index, scope, key, slot, id - the same within one scope, so rows of
+//      other scopes neither cost it time nor count against its limit
 //   r: slot, id, index, key - the rows of a record, in slot order
 //   o: index, key, id and s: index, scope, key, id - ordered pages
 const indexRows = (row, isOrdered) => {
   const { name, key, slot, id, scope } = row;
   const rows = [
     { tuple: ['k', name, key, slot, id], value: null },
+    { tuple: ['x', name, scope, key, slot, id], value: null },
     { tuple: ['r', slot, id, name, key], value: scope },
   ];
   if (!isOrdered) return rows;
   rows.push({ tuple: ['o', name, key, id], value: null });
   rows.push({ tuple: ['s', name, scope, key, id], value: null });
   return rows;
+};
+
+// The part of a lookup tuple before the key: over every scope, or over one
+const lookupHead = (name, { scope = null }) =>
+  scope === null ? ['k', name] : ['x', name, scope];
+
+const isUnder = (tuple, head) => {
+  for (let i = 0; i < head.length; i++) {
+    if (tuple[i] !== head[i]) return false;
+  }
+  return true;
 };
 
 const rowKey = (name, key) => `${name}\u0000${key}`;
@@ -9200,13 +9264,20 @@ class PageTree {
     this.pages--;
   }
 
+  // A page `level` steps below the root. The tree is far lower, so a page
+  // deeper than that is one that leads back to itself
+  async #below(level, id) {
+    if (level > MAX_TREE_LEVELS) throw damagedIndex(`page ${id}`);
+    return this.page(id);
+  }
+
   async #descend(key) {
     const path = [];
     let page = await this.page(this.root);
     while (!page.leaf) {
       const index = childIndex(page, key);
       path.push({ page, index });
-      page = await this.page(page.children[index]);
+      page = await this.#below(path.length, page.children[index]);
     }
     return { path, leaf: page };
   }
@@ -9308,11 +9379,12 @@ class PageTree {
   async rank(key) {
     if (this.root === 0) return 0;
     let rank = 0;
+    let level = 0;
     let page = await this.page(this.root);
     while (!page.leaf) {
       const index = childIndex(page, key);
       for (let i = 0; i < index; i++) rank += page.counts[i];
-      page = await this.page(page.children[index]);
+      page = await this.#below(++level, page.children[index]);
     }
     return rank + firstAtOrAfter(page.keys, key);
   }
@@ -9331,7 +9403,7 @@ class PageTree {
     while (!page.leaf) {
       const index = childIndex(page, key);
       stack.push({ page, index });
-      page = await this.page(page.children[index]);
+      page = await this.#below(stack.length, page.children[index]);
     }
     yield* this.#follow(stack, page, firstAtOrAfter(page.keys, key));
   }
@@ -9350,7 +9422,7 @@ class PageTree {
         index++;
       }
       stack.push({ page, index });
-      page = await this.page(page.children[index]);
+      page = await this.#below(stack.length, page.children[index]);
     }
     yield* this.#follow(stack, page, rest);
   }
@@ -9368,7 +9440,7 @@ class PageTree {
       let page = await this.page(top.page.children[top.index]);
       while (!page.leaf) {
         stack.push({ page, index: 0 });
-        page = await this.page(page.children[0]);
+        page = await this.#below(stack.length, page.children[0]);
       }
       yield { page, start: 0 };
     }
@@ -9428,6 +9500,7 @@ class PageTree {
     const pending = [this.root];
     while (pending.length > 0) {
       const id = pending.pop();
+      if (ids.has(id)) throw damagedIndex(`page ${id}`);
       ids.add(id);
       const page = await this.page(id);
       for (let i = 0; i < page.children.length; i++) {
@@ -9785,49 +9858,47 @@ class DiskIndex {
     if (this.#isDue()) await this.#checkpoint(generation);
   }
 
-  // Distinct ids of `k` rows from `from` while `isInside` holds, with a
+  // Distinct ids of lookup rows from `from` while `isInside` holds, with a
   // slot after `after`, until more than `limit` are found: id to slot, so
-  // no reader hashes an id again
+  // no reader hashes an id again. A lookup tuple ends with slot and id
   async #collect(from, isInside, after, limit, found = new Map()) {
     for await (const { page, start } of this.#tree.leaves(from)) {
       const { keys } = page;
       for (let i = start; i < keys.length; i++) {
         const tuple = keys[i];
         if (!isInside(tuple)) return found;
-        if (after === undefined || tuple[3] > after) {
-          found.set(tuple[4], tuple[3]);
-        }
+        const slot = tuple.at(-2);
+        if (after === undefined || slot > after) found.set(tuple.at(-1), slot);
         if (found.size > limit) return found;
       }
     }
     return found;
   }
 
-  #exact(name, key, after, limit, found) {
-    const from = ['k', name, key];
-    if (after !== undefined) from.push(after, TUPLE_TOP);
-    const isInside = (tuple) =>
-      tuple[0] === 'k' && tuple[1] === name && tuple[2] === key;
+  #exact(head, key, after, limit, found) {
+    const row = [...head, key];
+    const from = after === undefined ? row : [...row, after, TUPLE_TOP];
+    const isInside = (tuple) => isUnder(tuple, row);
     return this.#collect(from, isInside, after, limit, found);
   }
 
   // Rows of one key with a slot after `after`
-  async #width(name, key, after) {
+  async #width(head, key, after) {
     const tree = this.#tree;
-    const from = ['k', name, key];
+    const from = [...head, key];
     if (after !== undefined) from.push(after, TUPLE_TOP);
-    const end = await tree.rank(['k', name, key, TUPLE_TOP]);
+    const end = await tree.rank([...head, key, TUPLE_TOP]);
     const start = await tree.rank(from);
     return end - start;
   }
 
-  async #textLookup(name, query, limit) {
+  async #textLookup(head, query, limit) {
     const { after } = query;
     const keys = query.tokens.map((token) => encodeKey([token]));
     if (query.mode === 'or') {
       const found = new Map();
       for (let i = 0; i < keys.length && found.size <= limit; i++) {
-        await this.#exact(name, keys[i], after, limit, found);
+        await this.#exact(head, keys[i], after, limit, found);
       }
       const ids = [...found.keys()];
       return { ids, truncated: found.size > limit, slots: found };
@@ -9835,10 +9906,10 @@ class DiskIndex {
     if (keys.length === 0) return { ids: [], truncated: false, slots: null };
     const widths = [];
     for (let i = 0; i < keys.length; i++) {
-      widths.push(await this.#width(name, keys[i], after));
+      widths.push(await this.#width(head, keys[i], after));
     }
     const smallest = keys[widths.indexOf(Math.min(...widths))];
-    const slots = await this.#exact(name, smallest, after, limit);
+    const slots = await this.#exact(head, smallest, after, limit);
     const sample = [...slots.keys()];
     const ids = [];
     for (let i = 0; i < sample.length && i < limit; i++) {
@@ -9846,20 +9917,20 @@ class DiskIndex {
       const slot = slots.get(id);
       let isMatch = true;
       for (let j = 0; j < keys.length && isMatch; j++) {
-        isMatch = await this.#tree.has(['k', name, keys[j], slot, id]);
+        isMatch = await this.#tree.has([...head, keys[j], slot, id]);
       }
       if (isMatch) ids.push(id);
     }
     return { ids, truncated: sample.length > limit, slots };
   }
 
-  #rangeLookup(name, query, limit) {
+  #rangeLookup(head, query, limit) {
     const { prefix = [], range, startsWith } = query;
     const bounds = keyBounds(prefix, range, startsWith);
-    const from = ['k', name, bounds.lower];
+    const from = [...head, bounds.lower];
     if (bounds.isLowerOpen) from.push(TUPLE_TOP);
     const isInside = (tuple) =>
-      tuple[0] === 'k' && tuple[1] === name && inBounds(tuple[2], bounds);
+      isUnder(tuple, head) && inBounds(tuple[head.length], bounds);
     return this.#collect(from, isInside, query.after, limit);
   }
 
@@ -9890,14 +9961,15 @@ class DiskIndex {
   async lookup(name, query) {
     if (query.bounds) return this.#orderedPage(name, query);
     const limit = query.limit ?? Infinity;
+    const head = lookupHead(name, query);
     if (query.tokens) {
-      const result = await this.#textLookup(name, query, limit);
+      const result = await this.#textLookup(head, query, limit);
       const { ids, truncated, slots } = result;
       return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
     }
     const slots = query.eq
-      ? await this.#exact(name, encodeKey(query.eq), query.after, limit)
-      : await this.#rangeLookup(name, query, limit);
+      ? await this.#exact(head, encodeKey(query.eq), query.after, limit)
+      : await this.#rangeLookup(head, query, limit);
     const ids = [...slots.keys()];
     const truncated = ids.length > limit;
     return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
@@ -9906,12 +9978,12 @@ class DiskIndex {
   // Up to SCAN_BATCH distinct ids in slot order after the `r` tuple `from`,
   // from about SCAN_ROWS rows of any index at most: a page ends between
   // slots, at `last`, and `more` tells whether rows follow
-  async #slotPage(from, name, matches) {
+  async #slotPage(from, name, scope, matches) {
     const ids = [];
     let last = '';
     let rows = 0;
     for await (const { page, start } of this.#tree.leaves(from)) {
-      const { keys } = page;
+      const { keys, values } = page;
       for (let i = start; i < keys.length; i++) {
         const tuple = keys[i];
         if (tuple[0] !== 'r') return { ids, last, more: false };
@@ -9920,7 +9992,8 @@ class DiskIndex {
         if (isFull && slot !== last) return { ids, last, more: true };
         rows++;
         last = slot;
-        const isMatch = tuple[3] === name && matches(tuple[4]);
+        const isScope = scope === null || values[i] === scope;
+        const isMatch = isScope && tuple[3] === name && matches(tuple[4]);
         if (isMatch && tuple[2] !== ids.at(-1)) ids.push(tuple[2]);
       }
     }
@@ -9929,19 +10002,22 @@ class DiskIndex {
 
   async *scanIds(name, query, observe = (read) => read()) {
     const matches = indexKeyFilter(query);
+    const { scope = null } = query;
     let after = query.after;
     for (;;) {
       const from = after === undefined ? ['r'] : ['r', after, TUPLE_TOP];
-      const page = await observe(() => this.#slotPage(from, name, matches));
+      const read = () => this.#slotPage(from, name, scope, matches);
+      const page = await observe(read);
       yield* page.ids;
       if (!page.more) return;
       after = page.last;
     }
   }
 
-  // Ids of other records with the key: `#exact` maps ids to slots
-  async conflicts(name, key, id) {
-    const found = await this.#exact(name, key, undefined, Infinity);
+  // Ids of other records of the scope with the key
+  async conflicts(name, key, id, scope) {
+    const head = lookupHead(name, { scope });
+    const found = await this.#exact(head, key, undefined, Infinity);
     return [...found.keys()].filter((item) => item !== id);
   }
 
@@ -10602,13 +10678,13 @@ class QueryRun {
 
   lookupPlan() {
     const { indexSet, query } = this;
-    const { cursor } = query;
+    const { cursor, scope } = query;
     const limit = QUERY_MAX_CANDIDATES;
     if (query.text) {
       const { tokens, mode } = query.text;
       return {
         name: this.textDefinition.name,
-        lookup: { tokens, mode, limit, after: cursor },
+        lookup: { tokens, mode, limit, scope, after: cursor },
       };
     }
     // A permit must see each candidate before offset, limit or count.
@@ -10618,7 +10694,7 @@ class QueryRun {
     if (!plan) return null;
     return {
       name: plan.definition.name,
-      lookup: { ...planLookup(plan, limit), after: cursor },
+      lookup: { ...planLookup(plan, limit), scope, after: cursor },
     };
   }
 
@@ -25248,7 +25324,6 @@ class Publication {
     // entry of a call whose write committed, and none of one it undid
     if (plan.evidence) frontier.evidence = plan.evidence;
     const record = isEvict ? null : prepareRecord(envelope);
-    plan.signal?.throwIfAborted();
     const files = this.#files;
     if (moved.length > 0) {
       this.#lists.add(staged.stage);
@@ -25271,9 +25346,9 @@ class Publication {
       await this.#records.saveBoundaries(id, plan.boundaries);
     }
     if (isEvict) {
-      await this.#records.evict(id, plan.signal);
+      await this.#records.evict(id);
     } else {
-      await this.#records.write(record, plan.signal);
+      await this.#records.write(record);
     }
   }
 
@@ -25304,6 +25379,8 @@ class Publication {
 
   // The owner holds one boundary from the frontier through the derived
   // indexes. A locked signer can fail before any of the write reached disk.
+  // The caller's signal ends with the first of the commit's own writes: a
+  // commit stopped between them would fail every write queued behind it
   async commit(write, index) {
     const { plan, envelope, entry } = write;
     const { meta } = envelope;
@@ -25314,6 +25391,7 @@ class Publication {
       throw cause;
     };
     const step = async () => {
+      plan.signal?.throwIfAborted();
       try {
         await this.#publish(write);
         await this.#changed(meta);
@@ -31977,14 +32055,9 @@ class Storage {
   // Unique keys hold per scope, which index keys leave out.
   async #checkUnique(entity, id, data, scope) {
     const indexes = this.#indexesOf(entity.name);
-    const conflicts = await indexes.conflicts(entity.name, data, id);
-    const names = new Set();
-    for (const [index, other] of conflicts) {
-      const row = await this.#records.read(other);
-      if (row?.meta.scope === scope) names.add(index);
-    }
-    if (names.size > 0) {
-      const list = [...names].join(', ');
+    const names = await indexes.conflicts(entity.name, data, id, scope);
+    if (names.length > 0) {
+      const list = names.join(', ');
       throw codedError('EUNIQUE', `Unique key conflict: ${list}`);
     }
   }

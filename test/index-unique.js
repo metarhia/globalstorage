@@ -6,6 +6,9 @@ const assert = require('node:assert/strict');
 const { open, createMemoryFiles } = require('..');
 const { createFakeIndexedDb } = require('./utils/fake-idb.js');
 const { useTemp } = require('./utils/temp.js');
+const { MemoryIndex } = require('../lib/indexes.js');
+const { DiskIndex } = require('../lib/index-disk.js');
+const { IdbIndex } = require('../lib/index-idb.js');
 
 const schema = {
   entities: {
@@ -90,5 +93,76 @@ for (const [kind, prepare] of Object.entries(STORES)) {
     const { items } = await storage.query({ entity, where: { slug: 'a' } });
     const ids = items.map((item) => item.id).sort();
     assert.deepEqual(ids, [second, other].sort());
+  });
+}
+
+test('a unique check reads no record of another scope', async (t) => {
+  const { options } = await STORES['files with a disk index'](t);
+  const { files } = options;
+  let storage = await open(options);
+  for (let i = 0; i < 8; i++) {
+    await storage.insert({ slug: 'a' }, { entity, scope: `scope ${i}` });
+  }
+  await storage.close();
+  let reads = 0;
+  const read = (folder, ...args) => {
+    if (folder.startsWith('records')) reads++;
+    return files.read(folder, ...args);
+  };
+  storage = await open({ ...options, files: { ...files, read } });
+  t.after(() => storage.close());
+  reads = 0;
+  await storage.insert({ slug: 'a' }, { entity, scope: 'new' });
+  assert.ok(reads <= 2, `${reads} reads`);
+});
+
+// Lookups cut after 5 candidates, as real ones are after 10,000
+const cutLookups = (t) => {
+  for (const { prototype } of [MemoryIndex, DiskIndex, IdbIndex]) {
+    const { lookup } = prototype;
+    prototype.lookup = function (name, query) {
+      const limit = query.bounds ? query.limit : 5;
+      return lookup.call(this, name, { ...query, limit });
+    };
+    t.after(() => {
+      prototype.lookup = lookup;
+    });
+  }
+};
+
+for (const kind of ['memory', 'files with a disk index', 'indexeddb']) {
+  test(`other scopes do not cut a scoped query (${kind})`, async (t) => {
+    const { options } = await STORES[kind](t);
+    const Item = {
+      fields: { kind: 'string', n: 'number', title: 'string' },
+      indexes: ['kind', { fields: ['title'], text: true }],
+    };
+    const entities = { Item };
+    const storage = await open({ ...options, schema: { entities } });
+    t.after(() => storage.close());
+    cutLookups(t);
+    const add = (scope, n) => {
+      const data = { kind: 'message', n, title: 'hello' };
+      return storage.insert(data, { entity: 'Item', scope });
+    };
+    for (let n = 0; n < 20; n++) await add('other', n);
+    for (let n = 0; n < 4; n++) await add('own', n);
+    const own = { entity: 'Item', scope: 'own' };
+    for (const query of [
+      { where: { kind: 'message' } },
+      { where: { kind: { prefix: 'mes' } } },
+      { text: 'hello' },
+    ]) {
+      for (const sort of [undefined, 'n']) {
+        const page = await storage.query({ ...own, ...query, sort });
+        assert.equal(page.items.length, 4);
+        assert.equal(page.truncated, false);
+      }
+    }
+    // Past the cut the default order streams the rows of the scope alone
+    for (let n = 4; n < 9; n++) await add('own', n);
+    const page = await storage.query({ ...own, text: 'hello' });
+    assert.equal(page.items.length, 9);
+    assert.ok(page.items.every(({ scope }) => scope === 'own'));
   });
 }

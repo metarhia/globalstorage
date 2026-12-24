@@ -278,9 +278,11 @@ references and tokenized text fields. Inspect the returned `truncated` flag
 when a selection must be complete. Encrypted collections keep record values
 out of persistent derived indexes. A record that would give one index more
 than 1,000 keys, such as an indexed array or a `many` reference with more
-elements, is refused with `ELIMIT` before anything is stored, also when it
-arrives by synchronization; a text field keeps its first 1,000 tokens
-instead.
+elements, a key of more than 1,024 characters, or keys of more than 256 K
+characters together, is refused with `ELIMIT` before anything is stored, also
+when it arrives by synchronization. A string takes three characters more than
+its length, and a compound index repeats it for each value beside it. A text
+field keeps its first 1,000 tokens instead.
 
 A file index is a B+ tree of JSON pages, `indexes/<xx>/<id>.json`, named by
 `indexes/state.json`. A changed page gets a new id, so a saved page never
@@ -422,7 +424,10 @@ can be combined with a range on the same field. Once the index is
 built, only the page's records are loaded, and `total` counts all matches.
 This requires a declared scalar field and no other predicates or `permit`
 callback. Other sorted queries can examine up to 10,000 candidates. Check
-`truncated` before treating such a page as complete.
+`truncated` before treating such a page as complete. With `scope` the index
+gives candidates of that scope alone. A `permit` is asked about candidates of
+every scope, so name the scope beside it where records of others could fill
+the 10,000.
 
 Readers release the shared lock between batches. If a writer commits during
 the read, an ordinary query retries once under a single shared lock.

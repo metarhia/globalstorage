@@ -53,3 +53,30 @@ test('an import over the key limit is refused, the page goes on', async (t) => {
     code: 'EUNIQUE',
   });
 });
+
+test('long index keys refuse the record before commit', async (t) => {
+  const indexes = ['title', { fields: ['tags', 'text'] }];
+  const entities = { Note: { indexes } };
+  const storage = await open({ memory: true, schema: { entities } });
+  t.after(() => storage.close());
+  const Note = { entity: 'Note' };
+  const tags = (count) => Array.from({ length: count }, (_, i) => `${i}`);
+  // One long key, a long value for each tag, and few of them
+  const long = [
+    { title: 'x'.repeat(1022) },
+    { tags: ['a'], text: 'x'.repeat(1022) },
+    { tags: tags(1000), text: 'x'.repeat(300) },
+  ];
+  for (const data of long) {
+    await assert.rejects(storage.insert(data, Note), { code: 'ELIMIT' });
+  }
+  assert.deepEqual((await storage.query(Note)).items, []);
+  const fitting = [
+    { title: 'x'.repeat(1021) },
+    { tags: ['a'], text: 'x'.repeat(1017) },
+    { tags: tags(200), text: 'x'.repeat(1000) },
+  ];
+  for (const data of fitting) await storage.insert(data, Note);
+  const where = { title: fitting[0].title };
+  assert.equal((await storage.query({ ...Note, where })).items.length, 1);
+});

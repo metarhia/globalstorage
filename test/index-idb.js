@@ -61,8 +61,10 @@ const keysOf = (n) => {
   ]);
 };
 
+const scopeOf = (n) => (n % 3 === 0 ? 'left' : 'right');
+
 async function* recordsOf(ids) {
-  for (let n = 0; n < ids.length; n++) yield [ids[n], keysOf(n)];
+  for (let n = 0; n < ids.length; n++) yield [ids[n], keysOf(n), scopeOf(n)];
 }
 
 const bySlot = (a, b) =>
@@ -105,6 +107,27 @@ const same = async (idb, memory, name, query) => {
   assert.deepEqual(streamed, reference, `scan ${JSON.stringify(query)}`);
   assert.deepEqual(streamed, streamed.toSorted(bySlot));
 };
+
+test('IndexedDB answers for one scope like memory', async (t) => {
+  const { idb, memory } = await prepare(t);
+  const queries = [
+    [KIND, { eq: ['a'] }],
+    [KIND, { prefix: [], range: { gte: 'a' } }],
+    [KIND, { prefix: [], startsWith: 'a' }],
+    [TEXT, { tokens: ['alpha', 'beta'], mode: 'or' }],
+    [TEXT, { tokens: ['alpha', 'beta'], mode: 'and' }],
+  ];
+  for (const scope of ['left', 'right', 'none']) {
+    for (const after of [undefined, recordSlot(IDS[20])]) {
+      for (const [name, query] of queries) {
+        await same(idb, memory, name, { ...query, scope, after });
+      }
+    }
+    const { ids } = await idb.lookup(KIND, { eq: ['a'], scope });
+    assert.ok(ids.every((id) => scopeOf(IDS.indexOf(id)) === scope));
+    assert.equal(ids.length > 0, scope !== 'none');
+  }
+});
 
 test('IndexedDB rows are keyed by slot and answer like memory', async (t) => {
   const { idb, memory } = await prepare(t);
@@ -414,7 +437,7 @@ test('a version 2 index is rebuilt for ordered pages', async (t) => {
   t.after(() => idb.close());
   assert.equal(idb.generation, -1);
   const current = fake.indexedDB.databases.get(name);
-  assert.equal(current.version, 3);
+  assert.equal(current.version, 4);
   const entries = current.stores.get('entries');
   assert.deepEqual(entries.keyPath, ['index', 'key', 'slot', 'id']);
   assert.equal(entries.rows.length, 0);
@@ -425,7 +448,8 @@ test('a version 2 index is rebuilt for ordered pages', async (t) => {
   await idb.build(recordsOf(IDS.slice(0, 3)), 1);
   const rows = entries.rows.map((row) => row.value);
   assert.ok(rows.every((row) => row.slot === recordSlot(row.id)));
-  assert.deepEqual(Object.keys(rows[0]).sort(), ['id', 'index', 'key', 'slot']);
+  const names = ['id', 'index', 'key', 'slot', 'space'];
+  assert.deepEqual(Object.keys(rows[0]).sort(), names);
 });
 
 test('IndexedDB apply keeps rows of another id in the slot', async (t) => {
@@ -444,6 +468,7 @@ test('IndexedDB apply keeps rows of another id in the slot', async (t) => {
     key: encodeKey(['foreign']),
     slot: recordSlot(IDS[0]),
     id: 'foreign id',
+    space: 'left',
   };
   const key = [foreign.index, foreign.key, foreign.slot, foreign.id];
   entries.rows.push({ key, value: foreign });

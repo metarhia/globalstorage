@@ -215,3 +215,43 @@ test('usage knows the files of encrypted binaries', async (t) => {
   assert.deepEqual(areas.unrecognized.paths, []);
   assert.ok(areas.binaries.logical >= 1000);
 });
+
+test('an abort during a commit fails no other write', quick, async (t) => {
+  const memory = createMemoryFiles();
+  let onFrontier = null;
+  const write = async (folder, name, ...args) => {
+    await memory.write(folder, name, ...args);
+    if (folder !== 'state' || name !== 'frontier.json') return;
+    const hook = onFrontier;
+    onFrontier = null;
+    hook?.();
+  };
+  const schema = { entities: { Doc: { strategy: 'versioned' } } };
+  const storage = await open({ files: { ...memory, write }, schema });
+  t.after(() => storage.close());
+  const record = await storage.insert({ n: 0 });
+  const doc = await storage.insert({ n: 0 }, { entity: 'Doc' });
+  const remoteAvailable = () => true;
+  const change = (signal) => [
+    () => storage.set(record, { n: 1 }, { signal }),
+    () => storage.update(doc, { n: 1 }, { signal }),
+    () => storage.evict(record, { signal, remoteAvailable }),
+  ];
+  for (let i = 0; i < 3; i++) {
+    const controller = new AbortController();
+    let other = null;
+    onFrontier = () => {
+      controller.abort(stop);
+      other = storage.insert({ other: i });
+    };
+    await change(controller.signal)[i]();
+    assert.equal(controller.signal.aborted, true);
+    assert.deepEqual(await storage.get(await other), { other: i });
+  }
+  // The commits that had begun are whole, one aborted before is not made
+  assert.deepEqual(await storage.get(doc), { n: 1 });
+  assert.equal(await storage.metadata(record), null);
+  const signal = AbortSignal.abort(stop);
+  await assert.rejects(storage.set(doc, { n: 2 }, { signal }), stop);
+  assert.deepEqual(await storage.get(doc), { n: 1 });
+});

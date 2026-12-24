@@ -713,6 +713,8 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   the id of the client's storage as its `replica`. Such a client cannot
   relay what another replica wrote, or its own edits on top of it, before that
   replica did
+- Finish a commit whose caller aborts after its first write to the disk,
+  instead of leaving it to a recovery that fails the writes queued behind it
 - Keep a transfer draft per manifest, so a wrong SHA-256 manifest no longer
   blocks a binary, and remove a draft whose seal proves its manifest wrong;
   `writeRanges` and `finish` carry the digest of the manifest in `prepared`
@@ -731,6 +733,11 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Stop a pull that brings a record outside its selection (`EPROTOCOL`) or
   more than 10,000 refused records this replica does not hold (`ELIMIT`), and
   keep at most 1,024 characters of each text of a refusal
+- Refuse a record that gives an index a key above 1,024 characters or keys
+  above 256 K characters together (`ELIMIT`, before the commit)
+- Look up the records of one scope in the index: records of other scopes no
+  longer count against the 10,000 candidates of a query, and a unique check
+  reads no record. Persisted indexes are rebuilt once
 - Serve a request sealed by a grant `cipher` once: it names its order, and a
   repeated one or one without a nonce is refused with `EPROTOCOL`
 - Compute the revisions of an encrypted entity as HMACs under a key derived
@@ -748,6 +755,8 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Refuse a record proof that has members its signature does not cover
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
+- Rebuild a file index with a page that leads back to itself, instead of
+  following it for ever
 - Join the history below a received cut when its parent arrives later: a cut
   names only a revision this replica does not hold
 - Count the revisions that `bounded` keeps back from the heads that lead to

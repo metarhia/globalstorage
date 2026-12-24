@@ -53,6 +53,9 @@ const QUERIES = [
   { sort: 'n', limit: 5 },
   { text: 'gamma' },
   { text: 'alpha beta', scope: null },
+  { where: { kind: 'a' }, scope: 'other' },
+  { where: { kind: { prefix: 'a' } }, scope: 'main', sort: ['n', 'kind'] },
+  { text: 'alpha beta', scope: 'other' },
 ];
 
 // Every page of every query, as ids, totals and flags
@@ -254,6 +257,29 @@ test('damaged index pages are rebuilt from the records', async (t) => {
   const disk = await openDisk((await crashable(missing)).files);
   t.after(() => disk.close());
   assert.deepEqual(await answers(disk), expected);
+});
+
+test('an index page that leads back to itself is rebuilt', async (t) => {
+  const { seed, memory } = await seededDisk(200);
+  t.after(() => memory.close());
+  const expected = await answers(memory);
+  const { root } = JSON.parse(seed.get('indexes/state.json'));
+  const isRoot = (name) => name.endsWith(`/${root}.json`);
+  const name = [...seed.keys()].find(isRoot);
+  const page = JSON.parse(seed.get(name));
+  assert.equal(page.leaf, false);
+  const all = page.children.map(() => root);
+  const last = page.children.with(-1, root);
+  for (const children of [all, last]) {
+    const damaged = new Map(seed);
+    damaged.set(name, JSON.stringify({ ...page, children }));
+    const disk = await openDisk((await crashable(damaged)).files);
+    try {
+      assert.deepEqual(await answers(disk), expected);
+    } finally {
+      await disk.close();
+    }
+  }
 });
 
 // Small limits: a few rows in memory, runs of a few chunks merged three at
