@@ -7,6 +7,12 @@ const ENDORSEMENT = 'gs:key-endorsement:1';
 
 const createUnlockKey = async () => (await generateKeys('data')).secretKey;
 
+// Storages that synchronize an encrypted entity hold one data key
+const shared = generateKeys('data');
+
+const shareDataKey = async (storage) =>
+  storage.keys.import('data', 'data', await shared);
+
 const readKeyRecord = async (files, id) =>
   JSON.parse(await files.read('keys', `${id}.json`));
 
@@ -48,6 +54,7 @@ const plantVersion = async (files, id, planted, fields = {}) => {
 module.exports = {
   ENDORSEMENT,
   createUnlockKey,
+  shareDataKey,
   readKeyRecord,
   writeKeyRecord,
   spkiOf,

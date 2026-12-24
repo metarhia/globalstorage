@@ -1525,6 +1525,15 @@ fails with `ENOTFOUND`, and with a draft missing bytes with `ECONFLICT`, in
 both cases. The drafts live with the grant: a new grant uploads again, and
 `collectBinary(namespace, { draftsBefore })` removes those left behind.
 
+`permissions.grant(rules, { cipher })` with the same key as `key` in
+`sync.attach` seals an exchange end to end over a peer that forwards it:
+records, revisions, edit registrations, contract calls and the bytes of
+binaries. The forwarding peer still sees the token, the arguments of pulls
+and binary calls, and manifests. A sealed reply belongs to one request, and a
+sealed request is served once: a repeated one is refused with `EPROTOCOL`, as
+is one without a `nonce`. A request may arrive after up to 1,024 later ones;
+one that is overtaken by more may be refused the same way.
+
 ### Synchronization policies
 
 A collection's `sync` option names what leaves the installation. Grants
@@ -1584,6 +1593,18 @@ change would be lost without a word, and a sealed state it stored before
 could be served again as the newest. Do not give a node an encrypted
 collection whose records several devices change without its key; an entry
 list, which never merges, can be stored by such a node.
+
+The revisions of an encrypted entity are HMACs under a key derived from the
+first version of its data key. So a reader of the files cannot check a guess
+of a record against its revision, and every replica with the key names the
+same content alike, also after a rotation. A record whose revision was made
+with another key, or by a replica that keeps the entity unencrypted, is
+refused with `EPROTOCOL`. Give a replica the key before its first record,
+every version from the first in order: `keys.export(id, 'raw', { private:
+true, version })` on one side, `importKey(bytes, 'data', 'secret', {
+extractable: true })` and `keys.import(id, 'data', { secretKey })` on the
+other.
+
 A clock lists, by replica, the edit counters it has seen as closed intervals
 `[[start, end], ...]`: ascending, neither overlapping nor adjacent, so a gap
 costs one interval. It holds at most 256 replicas and 64 intervals per

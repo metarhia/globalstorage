@@ -772,6 +772,7 @@ export interface GrantOptions {
    * `await`, pass a `signal` too
    */
   client?: object;
+  /** Seals what `SyncOptions.key` names, with the same key on both sides */
   cipher?: CryptoKey;
   validate?(
     meta: RecordResource,
@@ -874,9 +875,11 @@ export interface SyncOptions {
   policyId?: string;
   unit?: string;
   /**
-   * Seals each request and reply, the grant's `cipher` on the other side.
-   * A reply is sealed with the fresh `nonce` of its request, so a relay
-   * cannot answer a call with an older reply.
+   * Seals records, revisions, edit registrations, contract calls and binary
+   * bytes, the grant's `cipher` on the other side. Manifests and the
+   * arguments of pulls and binary calls stay readable to a relay. A reply is
+   * sealed with the fresh `nonce` of its request, so a relay cannot answer a
+   * call with an older reply, and a sealed request is served once.
    */
   key?: CryptoKey;
   direction?: 'push' | 'pull' | 'both';

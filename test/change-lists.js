@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, generateKeys, verifyEntryProof, Permissions } = require('..');
-const { recordSlot, recordRevision } = require('../lib/records.js');
+const { recordSlot, logicalRevision } = require('../lib/records.js');
 const { crashable } = require('./utils/crash.js');
 
 const FIVE = 300000;
@@ -390,9 +390,9 @@ test('replicas that join the same writes hold one revision', async (t) => {
   // included: replicas on two versions of a schema differ
   const meta = await fresh[0].metadata(ID);
   const fields = { ...meta, schema: 1 };
-  assert.equal((await recordRevision(fields, state)).revision, meta.revision);
-  const upgraded = await recordRevision({ ...fields, schema: 2 }, state);
-  assert.notEqual(upgraded.revision, meta.revision);
+  assert.equal(await logicalRevision(fields, state), meta.revision);
+  const upgraded = await logicalRevision({ ...fields, schema: 2 }, state);
+  assert.notEqual(upgraded, meta.revision);
 });
 
 test('a list a cut first append left empty passes a check', async () => {

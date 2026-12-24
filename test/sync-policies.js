@@ -9,6 +9,7 @@ const { versionDigest, versionId } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
+const { shareDataKey } = require('./utils/keys.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
 const { exportAll } = require('./utils/pages.js');
 
@@ -817,6 +818,10 @@ test('an uplink exchanges sealed versions both ways', async (t) => {
   );
   assert.ok(sent.length > 0);
   assert.equal(JSON.stringify(sent).includes('"versions"'), false);
+  const isAsked = ({ method }) => method.endsWith('/confirmed');
+  const asked = socket.calls.filter(isAsked);
+  assert.ok(asked.length > 0);
+  assert.equal(JSON.stringify(asked).includes(id), false);
   await local.sync.detach();
 });
 
@@ -859,8 +864,8 @@ test('encrypted snapshot collections store sealed versions', async (t) => {
   const a = await open({ memory: true, schema: sealed });
   const b = await open({ files, schema: sealed });
   t.after(() => Promise.all([a.close(), b.close()]));
-  await a.keys.loadOrCreate('data', 'data');
-  await b.keys.loadOrCreate('data', 'data');
+  await shareDataKey(a);
+  await shareDataKey(b);
   const id = await a.insert({ text: 'classified' }, { entity: 'secret' });
   await a.update(id, { text: 'classified again' });
   await move(a, b);
@@ -1065,4 +1070,26 @@ test('competing heads fit in one page together', async (t) => {
   await move(c, b);
   await b.sync.importPage([offers[3]], { access });
   assert.equal((await b.metadata(id)).heads.length, 2);
+});
+
+test('a proof carries nothing its signature does not cover', async (t) => {
+  const claim = { strategy: 'immutable', authority: 'operator' };
+  const signed = { entities: { claim } };
+  const keys = await generateKeys('sign');
+  const signer = { keyId: 'operator', ...keys };
+  const a = await open({ memory: true, schema: signed, signer });
+  const resolveSigner = () => keys.publicKey;
+  const b = await open({ memory: true, schema: signed, resolveSigner });
+  t.after(() => Promise.all([a.close(), b.close()]));
+  const id = await a.insert({ n: 1 }, { entity: 'claim' });
+  const { records } = await a.sync.exportPage(null, { access });
+  const [message] = records;
+  const proof = { ...message.proof, note: 'unsigned' };
+  const padded = [{ ...message, proof }];
+  await assert.rejects(b.sync.importPage(padded, { access }), {
+    code: 'EACCESS',
+  });
+  assert.equal(await b.has(id), false);
+  await b.sync.importPage(records, { access });
+  assert.deepEqual((await b.metadata(id)).proof, message.proof);
 });

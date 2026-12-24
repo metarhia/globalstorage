@@ -728,6 +728,12 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   fit in one page (`ELIMIT`)
 - Read at most 256 local revisions for one page of a revision import, in the
   read lock: the write lock is held only to stage received bodies
+- Serve a request sealed by a grant `cipher` once: it names its order, and a
+  repeated one or one without a nonce is refused with `EPROTOCOL`
+- Compute the revisions of an encrypted entity as HMACs under a key derived
+  from the first version of its data key: replicas that synchronize it need
+  the same key. Seal `confirmed` under a grant `cipher`
+- Refuse a record proof that has members its signature does not cover
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
 - Join the history below a received cut when its parent arrives later: a cut

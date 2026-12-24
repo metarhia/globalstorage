@@ -182,7 +182,7 @@ const contractPeer = async (t, unlockKey) => {
   const access = Permissions.local(rules);
   const options = { token, key, peer: 'remote', mode: 'manual', access };
   await local.sync.attach(connection, options);
-  return { remote, local };
+  return { remote, local, connection, token };
 };
 
 const forgedLock = () =>
@@ -276,4 +276,63 @@ test('a lock before an encrypted contract read is not audited', async (t) => {
   resume.resolve();
   await assert.rejects(invoking, { code: 423 });
   assert.equal(await callCount(remote, contract), before);
+});
+
+test('a sealed contract call runs once', async (t) => {
+  const unlockKey = await createUnlockKey();
+  const { remote, local, connection } = await contractPeer(t, unlockKey);
+  const target = await remote.insert({ count: 1 }, { entity: 'Item' });
+  const definition = { name: 'increment', version: 1 };
+  const contract = await SmartContract.save(remote, increment, definition);
+  const api = connection.api.globalstorage;
+  const forward = api.invokeContract;
+  const sent = [];
+  api.invokeContract = (args, options) => {
+    sent.push(args);
+    return forward(args, options);
+  };
+  const invoke = () =>
+    local.sync.invokeContract({ contract, target, input: 1 });
+  await invoke();
+  await invoke();
+  for (const args of sent) {
+    await assert.rejects(forward(args), { code: 400 });
+  }
+  const { nonce, ...unnamed } = sent[0];
+  assert.equal(typeof nonce, 'string');
+  await assert.rejects(forward(unnamed), { code: 400 });
+  assert.deepEqual(await remote.get(target), { count: 3 });
+  await invoke();
+  assert.deepEqual(await remote.get(target), { count: 4 });
+});
+
+test('a pull over a sealed grant needs a nonce', async (t) => {
+  const unlockKey = await createUnlockKey();
+  const { connection, token } = await contractPeer(t, unlockKey);
+  const { exportPage } = connection.api.globalstorage;
+  const pull = { token, cursor: null, selection: {} };
+  await assert.rejects(exportPage(pull), { code: 400 });
+  const page = await exportPage({ ...pull, nonce: 'a' });
+  assert.equal(typeof page, 'string');
+});
+
+test('a grant admits late requests and none twice', () => {
+  const permissions = new Permissions();
+  const client = {};
+  const token = permissions.grant(rules);
+  const admit = (order) =>
+    permissions.use(token, { client }).admit(order, `nonce ${order}`);
+  assert.equal(admit(5000), true);
+  assert.equal(admit(4000), true);
+  assert.equal(admit(5000), false);
+  assert.equal(admit(undefined), false);
+  // Far more than a grant remembers one by one
+  for (let order = 5001; order < 9000; order++) {
+    assert.equal(admit(order), true);
+  }
+  for (const order of [4000, 4001, 5000, 5001, 8000, 8999]) {
+    assert.equal(admit(order), false, `${order}`);
+  }
+  assert.equal(admit(9001), true);
+  assert.equal(admit(9000), true);
 });

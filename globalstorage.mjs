@@ -3894,9 +3894,10 @@ const revisionLimits = (config) => {
   return limits;
 };
 
+// An identity brings the `hash` of its collection, keyed when it is encrypted
 const revisionId = (identity, node) => {
-  const { id, entity, scope } = identity;
-  return digest(REVISION_DOMAIN, [id, entity, scope, node]);
+  const { id, entity, scope, hash = digestText } = identity;
+  return hash(REVISION_DOMAIN, canonical([id, entity, scope, node]));
 };
 
 const isRevisionState = (state) => {
@@ -4149,8 +4150,9 @@ const nextClock = (parents, heads, replica, issued = 0) => {
 const versionDigest = (state) => digest(VERSION_STATE_DOMAIN, state);
 
 const versionId = (identity, schema, clock, state) => {
-  const { id, entity, scope } = identity;
-  return digest(VERSION_DOMAIN, [id, entity, scope, schema, clock, state]);
+  const { id, entity, scope, hash = digestText } = identity;
+  const value = [id, entity, scope, schema, clock, state];
+  return hash(VERSION_DOMAIN, canonical(value));
 };
 
 const isVersionNode = (node) =>
@@ -5553,28 +5555,22 @@ const recordHeader = (meta) => {
 
 // Record digests end with the state; its canonical text, when the caller
 // already has it, is joined in instead of serializing the state again
-const recordDigest = (fields, state, text = canonicalItem(state)) => {
+const recordText = (fields, state, text = canonicalItem(state)) => {
   const items = fields.map((field) => canonicalItem(field));
-  return digestText(RECORD_DOMAIN, `[${items.join(',')},${text}]`);
+  return `[${items.join(',')},${text}]`;
 };
 
-const logicalRevision = (meta, state, text) => {
+// `hash` is that of the collection, keyed when it is encrypted. Heads are
+// digests of it already, so the revision over them needs no key
+const logicalRevision = (meta, state, text, hash = digestText) => {
   const { id, entity, scope, strategy, schema, deleted, heads } = meta;
   if (strategy === 'versioned') return digest(RECORD_DOMAIN, [id, heads]);
   const identity = [id, entity, scope, strategy, schema, deleted];
-  return recordDigest(identity, state, text);
+  return hash(RECORD_DOMAIN, recordText(identity, state, text));
 };
 
 const recordChecksum = (meta, state, text) =>
-  recordDigest([recordHeader(meta)], state, text);
-
-// A write knows its revision before sealing, so an unchanged one stops
-// early; the state's canonical text then goes on into the envelope
-const recordRevision = async (fields, state) => {
-  const text = canonicalItem(state);
-  const revision = await logicalRevision(fields, state, text);
-  return { revision, text };
-};
+  digestText(RECORD_DOMAIN, recordText([recordHeader(meta)], state, text));
 
 const serializeRecord = (meta, state) =>
   `${
@@ -5707,7 +5703,14 @@ const openRecordValue = (access, key, frame, context) =>
     }
   });
 
-const checkRecordState = async (meta, state, text) => {
+// Always with the first version of the key: a rotation renames no revision,
+// and replicas that hold the key name the same content alike
+const keyedHash = (access, id) => async (domain, text) => {
+  const key = await loadRecordKey(access, id, 1);
+  return access.use(key, (named) => keyedDigest(named.secretKey, domain, text));
+};
+
+const checkRecordState = async (meta, state, text, hash) => {
   const { id, strategy, revision } = meta;
   if (strategy === 'versioned' && state !== null) {
     throw corrupted(id, 'versioned state');
@@ -5715,7 +5718,7 @@ const checkRecordState = async (meta, state, text) => {
   if (strategy === 'mutable' && !isPlainObject(state)) {
     throw corrupted(id, 'mutable state');
   }
-  const expected = await logicalRevision(meta, state, text);
+  const expected = await logicalRevision(meta, state, text, hash);
   if (expected !== revision) throw corrupted(id, 'revision digest');
 };
 
@@ -5863,6 +5866,30 @@ class RecordFiles {
     return this.#entities?.get(entity)?.encrypt || null;
   }
 
+  // What names the revisions of a collection. A plain digest beside a sealed
+  // state would confirm a guess of it to a reader of the files
+  #hashOf(entity) {
+    const policy = this.#policy(entity);
+    return policy ? keyedHash(this.#access, policy) : digestText;
+  }
+
+  // The identity of a record with the hash that names its revisions
+  identityOf({ id, entity, scope }) {
+    return { id, entity, scope, hash: this.#hashOf(entity) };
+  }
+
+  revisionOf(meta, state, text) {
+    return logicalRevision(meta, state, text, this.#hashOf(meta.entity));
+  }
+
+  // A write knows its revision before sealing, so an unchanged one stops
+  // early; the state's canonical text then goes on into the envelope
+  async prepareRevision(fields, state) {
+    const text = canonicalItem(state);
+    const revision = await this.revisionOf(fields, state, text);
+    return { revision, text };
+  }
+
   // The collection's policy selects the node rules, never the node's shape
   #validateNode(hash, node, identity) {
     const entity = this.#entities?.get(identity.entity);
@@ -5934,7 +5961,7 @@ class RecordFiles {
       value = await openRecordValue(access, key, frame, context);
       stateText = undefined;
     }
-    await checkRecordState(meta, value, stateText);
+    await checkRecordState(meta, value, stateText, this.#hashOf(meta.entity));
     const envelope = freezeRecord({ meta, state: value });
     await this.#verifyRecord?.(envelope);
     return envelope;
@@ -5943,7 +5970,7 @@ class RecordFiles {
   async createEnvelope(fields, state, text = canonicalItem(state)) {
     const meta = recordMetaOf(fields);
     const value = JSON.parse(text);
-    meta.revision ||= await logicalRevision(meta, value, text);
+    meta.revision ||= await this.revisionOf(meta, value, text);
     meta.encrypted = this.#policy(meta.entity);
     let stored = value;
     let storedText = text;
@@ -6050,7 +6077,8 @@ class RecordFiles {
   async #openNode(id, hash, text, record) {
     const meta = record ?? (await this.read(id))?.meta;
     if (!meta) return null;
-    const identity = { id, entity: meta.entity, scope: meta.scope };
+    const { entity, scope } = meta;
+    const identity = this.identityOf({ id, entity, scope });
     const policy = this.#policy(identity.entity);
     try {
       const stored = JSON.parse(text);
@@ -6093,7 +6121,8 @@ class RecordFiles {
   async sealNode(id, hash, node, record) {
     const meta = record ?? (await this.read(id))?.meta;
     if (!meta) throw corrupted(id, 'missing revision owner');
-    const identity = { id, entity: meta.entity, scope: meta.scope };
+    const { entity, scope } = meta;
+    const identity = this.identityOf({ id, entity, scope });
     await this.#validateNode(hash, node, identity);
     const policy = this.#policy(identity.entity);
     const time = Date.now();
@@ -10691,6 +10720,9 @@ const CRYPTO_SIGNATURE_LENGTH = 86;
 const CRYPTO_SECRET_BITS = 256;
 const CRYPTO_PROBE_BYTES = 32;
 const CRYPTO_SESSION_DOMAIN = 'gs:session:1';
+const DIGEST_KEY_DOMAIN = 'gs:digest:key:1';
+const DIGEST_KEY_BYTES = 32;
+const DIGEST_HMAC = { name: 'HMAC', hash: 'SHA-256' };
 const CRYPTO_BASE64_CHUNK = 0x8000;
 const CRYPTO_BASE64URL = /^[A-Za-z0-9_-]*$/;
 const CRYPTO_BASE64URL_DIGITS =
@@ -11058,6 +11090,35 @@ const deriveSessionKeys = async (privateKey, peer, transcript, isInitiator) => {
 };
 
 // JSON sealed into a base64url frame for text formats
+// The key of keyed digests, derived from a data key: its own output for a
+// fixed input. The nonce is longer than the 12 bytes of every sealed frame,
+// so GCM never meets it there, and no caller sees the output
+const deriveDigestKey = async (key) => {
+  assertKey(key, 'data', 'secret');
+  const iv = cryptoEncoder.encode(DIGEST_KEY_DOMAIN);
+  const zeros = new Uint8Array(DIGEST_KEY_BYTES);
+  const params = { name: 'AES-GCM', iv, tagLength: 128 };
+  const sealed = await crypto.subtle.encrypt(params, key, zeros);
+  const secret = new Uint8Array(sealed, 0, DIGEST_KEY_BYTES);
+  return crypto.subtle.importKey('raw', secret, DIGEST_HMAC, false, ['sign']);
+};
+
+const digestKeys = new WeakMap();
+
+// HMAC-SHA-256 in hex: unlike a plain digest it tells nothing about a text
+// that can be guessed to a reader without the data key
+const keyedDigest = async (key, domain, text) => {
+  let deriving = digestKeys.get(key);
+  if (!deriving) {
+    deriving = deriveDigestKey(key);
+    digestKeys.set(key, deriving);
+  }
+  const bytes = cryptoEncoder.encode(`${domain}\n${text}`);
+  const digestKey = await deriving;
+  const mac = await crypto.subtle.sign('HMAC', digestKey, bytes);
+  return toHex(new Uint8Array(mac));
+};
+
 const sealText = async (key, value, context) =>
   cryptoBase64Url(await sealJson(key, value, context));
 
@@ -22395,6 +22456,30 @@ const uploadsOf = (options) => {
   throw new TypeError('Invalid upload option');
 };
 
+// Which sealed requests a grant has served. Requests may overtake each other,
+// so the last ones are remembered one by one; below them, the order alone
+// refuses a request, and the memory of a grant stays bounded
+const REQUEST_WINDOW = 1024;
+
+class RequestWindow {
+  #floor = 0;
+  #seen = new Map();
+
+  admit(order, nonce) {
+    if (!Number.isSafeInteger(order) || order <= this.#floor) return false;
+    if (this.#seen.has(nonce)) return false;
+    this.#seen.set(nonce, order);
+    if (this.#seen.size === REQUEST_WINDOW * 2) this.#trim();
+    return true;
+  }
+
+  #trim() {
+    const rows = [...this.#seen].sort((a, b) => a[1] - b[1]);
+    this.#floor = rows[REQUEST_WINDOW - 1][1];
+    this.#seen = new Map(rows.slice(REQUEST_WINDOW));
+  }
+}
+
 class GrantSession {
   token = '';
   replica = null;
@@ -22402,6 +22487,7 @@ class GrantSession {
   cipher = null;
   rules = [];
   uploads = null;
+  requests = new RequestWindow();
   controller = new AbortController();
   release = null;
 
@@ -22494,6 +22580,7 @@ const createAccess = (session) => {
     verifyBinary: session.verifyBinary,
     publishedBinary: session.publishedBinary,
     uploads: session.uploads,
+    admit: (order, nonce) => session.requests.admit(order, nonce),
   };
 };
 
@@ -24385,6 +24472,15 @@ class RefusedRecords {
 
 const RECORD_SIGNATURE = 'gs:record-signature:1';
 
+const PROOF_KEYS = [
+  'keyId',
+  'version',
+  'epoch',
+  'serial',
+  'parent',
+  'signature',
+];
+
 const authorityOf = (entity) => {
   if (typeof entity.authority === 'string') {
     return { keyId: entity.authority, epoch: 1 };
@@ -24417,7 +24513,9 @@ const verifyRecordProof = async (meta, entity, options, keys) => {
     if (authority || entity.sign === 'required') throw accessDenied();
     return;
   }
+  // Another member would look signed: the signature covers only these
   if (
+    !hasExactKeys(proof, PROOF_KEYS) ||
     !isSegment(proof.keyId) ||
     !Number.isSafeInteger(proof.version) ||
     proof.version < 1 ||
@@ -25431,20 +25529,50 @@ const decodeMessage = async (key, context, payload) => {
 };
 
 // A sealed reply carries the fresh value of its request in its context,
-// so a relay cannot answer one request with the reply to another
-const requestNonce = (args) => {
+// so a relay cannot answer one request with the reply to another. A cipher
+// promises that, so with one the value is required
+const requestNonce = (args, key) => {
   const { nonce } = args ?? {};
   const isNonce = typeof nonce === 'string' && nonce.length <= 64;
+  if (key && !isNonce) throw codedError('EPROTOCOL', 'Expected nonce');
   return isNonce ? nonce : null;
 };
 
+// Rises with every request of this process, also over a restart, so each
+// session of a grant goes on after the one before it
+let lastOrder = 0;
+
+const nextOrder = () => {
+  lastOrder = Math.max(lastOrder + 1, Date.now() * 1000);
+  return lastOrder;
+};
+
+// A sealed request names its order, so the peer serves it once: a relay that
+// kept it cannot run it again. `tag` holds the nonce of the request
+const encodeRequest = async (key, tag, value) => {
+  if (!key) return value;
+  return encodeMessage(key, tag, { order: nextOrder(), value });
+};
+
+const decodeRequest = async (access, tag, args) => {
+  const { cipher } = access;
+  const { envelope } = args;
+  if (!cipher) return envelope;
+  const nonce = requestNonce(args, cipher);
+  const request = await decodeMessage(cipher, tag, envelope);
+  if (!access.admit(request?.order, nonce)) {
+    throw codedError('EPROTOCOL', 'Request served before');
+  }
+  return request.value;
+};
+
 // A pull asks in the clear: its reply names all of the request
-const pullRequest = (args) => ({
+const pullRequest = (args, key) => ({
   cursor: args.cursor ?? null,
   selection: args.selection ?? null,
   limit: args.limit ?? null,
   snapshots: args.snapshots ?? null,
-  nonce: requestNonce(args),
+  nonce: requestNonce(args, key),
 });
 
 const stopStream = async (stream) => {
@@ -26456,7 +26584,8 @@ const sameHeads = (a, b) => canonical(a) === canonical(b);
 const sameDot = (a, b) =>
   a !== null && b !== null && a[0] === b[0] && a[1] === b[1];
 
-const checkVersionEntry = async (entity, message, version, index) => {
+const checkVersionEntry = async (entity, message, version, options) => {
+  const { index, identity } = options;
   const isEntry = hasExactKeys(version, VERSION_KEYS);
   if (!isEntry || version.id !== message.heads[index]) {
     throw invalidVersions();
@@ -26468,14 +26597,14 @@ const checkVersionEntry = async (entity, message, version, index) => {
   if (!isVersionClock(clock)) throw versionError('Invalid version clock');
   if (!isRevisionState(state)) throw invalidVersions();
   const digest = await versionDigest(state);
-  const expected = await versionId(message, schema, clock, digest);
+  const expected = await versionId(identity, schema, clock, digest);
   if (expected !== id) throw versionError('Version digest mismatch');
   return { hash: id, seen: clock.seen, clock, state, schema };
 };
 
 // The offered head versions (N4 3.6 step 1): one per head, sorted, each
 // id recomputed from its clock and state, pairwise concurrent
-const checkVersions = async (entity, message) => {
+const checkVersions = async (entity, message, identity) => {
   if (jsonCost(message) > PAGE_BUDGET) {
     throw codedError('ELIMIT', 'Version message exceeds page budget');
   }
@@ -26487,7 +26616,14 @@ const checkVersions = async (entity, message) => {
   }
   const offered = [];
   for (let i = 0; i < count; i++) {
-    offered.push(await checkVersionEntry(entity, message, versions[i], i));
+    const options = { index: i, identity };
+    const version = await checkVersionEntry(
+      entity,
+      message,
+      versions[i],
+      options,
+    );
+    offered.push(version);
   }
   const isDeleted = count === 1 && !offered[0].state.present;
   if (isDeleted !== message.deleted) {
@@ -26671,7 +26807,7 @@ const reconcileHeads = async (internals, entity, message, heads, options) => {
   const decision = await internals.reconcile(entity, record, options.load);
   if (!decision) return null;
   const merged = await internals.reconciledNode(
-    message,
+    internals.records.identityOf(message),
     entity,
     decision,
     options,
@@ -26704,7 +26840,8 @@ const receiveVersions = async (
   access,
   options,
 ) => {
-  const offered = await checkVersions(entity, message);
+  const identity = internals.records.identityOf(message);
+  const offered = await checkVersions(entity, message, identity);
   const meta = publicMeta(message);
   if (!access.allowHistory(meta)) throw accessDenied();
   access.assert('write', meta);
@@ -26742,7 +26879,7 @@ const receiveVersions = async (
     const parents = await localParents(version, previous, stored, search);
     const { state, schema, clock } = version;
     const created = await createRevision(
-      message,
+      identity,
       state,
       parents,
       schema,
@@ -27466,7 +27603,7 @@ const receiveWith = async (
   const revision =
     message.kind === 'delta'
       ? message.revision
-      : await logicalRevision(message, message.state);
+      : await internals.records.revisionOf(message, message.state);
   if (revision !== message.revision) {
     throw codedError('EPROTOCOL', 'Record revision mismatch');
   }
@@ -27544,6 +27681,8 @@ const prepareImport = async (storage, message, access, signal, options) => {
         guard(internals.observe, () => files.readNode(...args)),
       counter: (...args) =>
         guard(internals.observe, () => files.counter(...args)),
+      identityOf: (meta) => files.identityOf(meta),
+      revisionOf: (meta, state) => files.revisionOf(meta, state),
     };
     const prepared = {
       ...internals,
@@ -28212,14 +28351,10 @@ const registerStorage = (host, storage, options = {}) => {
   if (typeof options.authorizeContract === 'function') {
     for (const name of CONTRACT_ROUTES) {
       contractRoutes[name] = route(async (args, context, access, signal) => {
-        const { envelope } = args;
         const tag = [unit, name, access.token, requestNonce(args)];
         try {
-          const request = await decodeMessage(
-            access.cipher,
-            [...tag, 'request'],
-            envelope,
-          );
+          const sent = [...tag, 'request'];
+          const request = await decodeRequest(access, sent, args);
           const result = await remoteContract(
             storage,
             name,
@@ -28374,11 +28509,18 @@ const registerStorage = (host, storage, options = {}) => {
       const cursor = await internals.journal.cursor();
       return { replica: storage.replica, ...cursor };
     }),
-    confirmed: route(({ id, revision }, context, access, signal) =>
-      currentRead(storage, id, revision, { ...access, signal }),
-    ),
+    confirmed: route(async (args, context, access, signal) => {
+      const tag = [unit, 'confirmed', access.token, requestNonce(args)];
+      const sent = [...tag, 'request'];
+      const request = await decodeRequest(access, sent, args);
+      const { id, revision } = request ?? {};
+      const grant = { ...access, signal };
+      const isCurrent = await currentRead(storage, id, revision, grant);
+      return encodeMessage(access.cipher, [...tag, 'reply'], isCurrent);
+    }),
     exportPage: route(async (args, context, access, signal) => {
       const { cursor, selection, limit, snapshots } = args;
+      const request = pullRequest(args, access.cipher);
       await acknowledgeCursor(storage, access, cursor, selection);
       const page = await exportPage(storage, cursor, {
         access: { ...access, signal },
@@ -28386,7 +28528,7 @@ const registerStorage = (host, storage, options = {}) => {
         limit,
         snapshots,
       });
-      const tag = [unit, 'pull', access.token, pullRequest(args)];
+      const tag = [unit, 'pull', access.token, request];
       const reply = await encodeMessage(access.cipher, tag, page);
       checkPage(page);
       return reply;
@@ -28394,11 +28536,8 @@ const registerStorage = (host, storage, options = {}) => {
     revisionNodes: route(async (args, context, access, signal) => {
       const { cipher, token } = access;
       const nonce = requestNonce(args);
-      const input = await decodeMessage(
-        cipher,
-        [unit, 'revision-request', token, nonce],
-        args.envelope,
-      );
+      const sent = [unit, 'revision-request', token, nonce];
+      const input = await decodeRequest(access, sent, args);
       const { offer, cursor, known, floor } = input;
       const page = await readRevisionNodes(storage, offer, cursor, {
         access: { ...access, signal },
@@ -28412,11 +28551,8 @@ const registerStorage = (host, storage, options = {}) => {
     }),
     importPage: route(async (args, context, access, signal) => {
       const nonce = requestNonce(args);
-      const message = await decodeMessage(
-        access.cipher,
-        [unit, 'push', access.token, nonce],
-        args.envelope,
-      );
+      const sent = [unit, 'push', access.token, nonce];
+      const message = await decodeRequest(access, sent, args);
       const internal = storage[SYNC_STORAGE];
       // The rest of a page is applied, and the pusher lists what is named
       const refused = [];
@@ -28444,11 +28580,8 @@ const registerStorage = (host, storage, options = {}) => {
     // Advisory registrations (D11.5, D11.6): never a lock on any write
     editing: route(async (args, context, access, signal) => {
       const tag = [unit, 'editing', access.token, requestNonce(args)];
-      const request = await decodeMessage(
-        access.cipher,
-        [...tag, 'request'],
-        args.envelope,
-      );
+      const sent = [...tag, 'request'];
+      const request = await decodeRequest(access, sent, args);
       signal.throwIfAborted();
       const registry = storage[SYNC_STORAGE].edits();
       const peer = editingPeer(storage, access);
@@ -28747,7 +28880,7 @@ class SyncSession {
     const { key, token } = this.#options;
     const nonce = createUuid();
     const tag = [this.#unit, 'editing', token, nonce];
-    const envelope = await encodeMessage(key, [...tag, 'request'], request);
+    const envelope = await encodeRequest(key, [...tag, 'request'], request);
     const call = this.#call('editing', { envelope, nonce }, combined);
     const reply = await call.catch((error) => {
       if (error?.code !== REMOTE_STATUS.ENOTFOUND) throw error;
@@ -28984,7 +29117,7 @@ class SyncSession {
     const { key, token } = this.#options;
     const unit = this.#unit;
     const nonce = createUuid();
-    const envelope = await encodeMessage(
+    const envelope = await encodeRequest(
       key,
       [unit, 'revision-request', token, nonce],
       { offer, cursor, ...request },
@@ -29136,7 +29269,7 @@ class SyncSession {
     const unit = this.#unit;
     const nonce = createUuid();
     const tag = [unit, 'push', token, nonce];
-    const envelope = await encodeMessage(key, tag, message);
+    const envelope = await encodeRequest(key, tag, message);
     check();
     const response = await this.#call('importPage', { envelope, nonce });
     const { ack, progress, refused } = await decodeMessage(
@@ -29272,7 +29405,13 @@ class SyncSession {
     if (!isRecordId(id) || !isDigest(revision) || !this.#selects(meta)) {
       return false;
     }
-    const confirmed = await this.#call('confirmed', { id, revision });
+    const { key, token } = this.#options;
+    const nonce = createUuid();
+    const tag = [this.#unit, 'confirmed', token, nonce];
+    const sent = [...tag, 'request'];
+    const envelope = await encodeRequest(key, sent, { id, revision });
+    const reply = await this.#call('confirmed', { envelope, nonce });
+    const confirmed = await decodeMessage(key, [...tag, 'reply'], reply);
     return confirmed === true;
   }
 
@@ -29296,7 +29435,7 @@ class SyncSession {
     access.signal.throwIfAborted();
     const nonce = createUuid();
     const tag = [unit, method, token, nonce];
-    const envelope = await encodeMessage(key, [...tag, 'request'], request);
+    const envelope = await encodeRequest(key, [...tag, 'request'], request);
     const result = await this.#call(method, { envelope, nonce });
     access.signal.throwIfAborted();
     return decodeMessage(key, [...tag, 'reply'], result);
@@ -31232,11 +31371,11 @@ class Storage {
         if (isUnchanged(command, before, parents, current, data)) {
           return before.meta.revision;
         }
-        const identity = {
+        const identity = this.#records.identityOf({
           id,
           entity: entity.name,
           scope: scopeOf(command, entity, before),
-        };
+        });
         const created = await this.#createVersion(identity, entity, before, {
           parents,
           state,
@@ -31310,11 +31449,11 @@ class Storage {
       await this.#advanceEdit(command, before.meta.heads);
       return before.meta.revision;
     }
-    const identity = {
+    const identity = this.#records.identityOf({
       id: command.id,
       entity: entity.name,
       scope: scopeOf(command, entity, before),
-    };
+    });
     const created = await this.#createVersion(
       identity,
       entity,
@@ -31525,7 +31664,9 @@ class Storage {
     };
     const localPolicy = plan.mode !== 'write';
     if (localPolicy && before?.meta.proof) fields.proof = before.meta.proof;
-    const prepared = isEvict ? null : await recordRevision(fields, plan.state);
+    const prepared = isEvict
+      ? null
+      : await this.#records.prepareRevision(fields, plan.state);
     if (prepared) fields.revision = prepared.revision;
     // One that is over the limit by local writes may still shrink
     const size = textCost(prepared?.text ?? '');
@@ -31948,7 +32089,7 @@ class Storage {
           return { hash: null, reason: 'stale' };
         }
         await this.#checkParents(meta, [left, right]);
-        const identity = { id, entity: meta.entity, scope: meta.scope };
+        const identity = this.#records.identityOf(meta);
         const load = this.#records.loader(id, meta);
         const result = hasVersions(entity)
           ? await this.#mergeVersions(identity, meta.heads, left, right, load)
@@ -32132,7 +32273,7 @@ class Storage {
       return null;
     }
     const entity = this.entity(meta.entity);
-    const identity = { id, entity: meta.entity, scope: meta.scope };
+    const identity = this.#records.identityOf(meta);
     const load = this.#records.loader(id, meta);
     const version = { load, schema: entity.version };
     const node = await this.#reconciledNode(

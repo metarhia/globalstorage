@@ -6,8 +6,10 @@ const assert = require('node:assert/strict');
 const { open, Permissions, registerStorage, generateKeys } = require('..');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { binaryIdentity } = require('../lib/binary.js');
+const { logicalRevision } = require('../lib/records.js');
+const { revisionId, versionId } = require('../lib/revisions.js');
 const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
-const { createUnlockKey } = require('./utils/keys.js');
+const { createUnlockKey, shareDataKey } = require('./utils/keys.js');
 const { isPending, isSettled } = require('./utils/owner.js');
 
 const rules = [{ read: true, write: true, delete: true }];
@@ -60,7 +62,7 @@ const sealed = async (storage, namespace, bytes) => {
 
 const openProtected = async (unlockKey) => {
   const storage = await open({ memory: true, schema, binary, unlockKey });
-  await storage.keys.loadOrCreate('data', 'data');
+  await shareDataKey(storage);
   await storage.keys.loadOrCreate('media', 'data');
   return storage;
 };
@@ -97,7 +99,7 @@ test('a pull pauses on a locked import and resumes once', async (t) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
   const remote = await open({ memory: true, schema });
-  await remote.keys.loadOrCreate('data', 'data');
+  await shareDataKey(remote);
   const server = serve(remote);
   t.after(async () => {
     await local.close();
@@ -133,7 +135,7 @@ test('a push pauses on a locked export and resumes', async (t) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
   const remote = await open({ memory: true, schema });
-  await remote.keys.loadOrCreate('data', 'data');
+  await shareDataKey(remote);
   const server = serve(remote);
   t.after(async () => {
     await local.close();
@@ -226,7 +228,7 @@ test('a push does not send a page decrypted before a lock', async (t) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
   const remote = await open({ memory: true, schema });
-  await remote.keys.loadOrCreate('data', 'data');
+  await shareDataKey(remote);
   const server = serve(remote);
   t.after(async () => {
     await local.close();
@@ -255,7 +257,7 @@ test('revision nodes decrypted before a lock are not sent', async (t) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
   const remote = await open({ memory: true, schema });
-  await remote.keys.loadOrCreate('data', 'data');
+  await shareDataKey(remote);
   const server = serve(remote);
   t.after(async () => {
     await local.close();
@@ -365,7 +367,7 @@ const sealedPush = async (t, entity) => {
   const unlockKey = await createUnlockKey();
   const local = await openProtected(unlockKey);
   const remote = await open({ memory: true, schema });
-  await remote.keys.loadOrCreate('data', 'data');
+  await shareDataKey(remote);
   const server = serve(remote);
   t.after(async () => {
     await local.close();
@@ -447,4 +449,57 @@ test('a relay cannot answer a sealed call with an older reply', async (t) => {
   await local.sync.sync();
   assert.equal(await local.has(later), true);
   await local.sync.detach();
+});
+
+// What a reader of the files computes from a guessed state
+const plainRevision = async (storage, id) => {
+  const { records } = storage[SYNC_STORAGE];
+  const { meta, state } = await records.read(id);
+  const [head] = meta.heads;
+  if (!head) return [meta.revision, await logicalRevision(meta, state)];
+  const node = await records.readNode(id, head, meta);
+  const { schema: version, clock, digest } = node;
+  const plain = clock
+    ? await versionId(meta, version, clock, digest)
+    : await revisionId(meta, node);
+  return [head, plain];
+};
+
+test('a guess of an encrypted record cannot be checked', async (t) => {
+  const encrypt = 'data';
+  const entities = {
+    Mutable: { encrypt },
+    Immutable: { strategy: 'immutable', encrypt },
+    History: { strategy: 'versioned', encrypt },
+    Snapshot: { strategy: 'versioned', sync: 'snapshot', encrypt },
+    Open: { strategy: 'versioned' },
+  };
+  const storage = await open({ memory: true, schema: { entities } });
+  t.after(() => storage.close());
+  await shareDataKey(storage);
+  for (const entity of Object.keys(entities)) {
+    const id = await storage.insert({ pin: 4821 }, { entity });
+    const [stored, plain] = await plainRevision(storage, id);
+    assert.equal(stored === plain, entity === 'Open', entity);
+  }
+});
+
+test('one data key gives one revision, also after a rotation', async (t) => {
+  const entities = { Vote: { strategy: 'immutable', encrypt: 'data' } };
+  const options = { memory: true, schema: { entities } };
+  const storages = await Promise.all([1, 2, 3].map(() => open(options)));
+  t.after(() => Promise.all(storages.map((storage) => storage.close())));
+  const [first, rotated, foreign] = storages;
+  await shareDataKey(first);
+  await shareDataKey(rotated);
+  await rotated.keys.rotate('data');
+  await foreign.keys.loadOrCreate('data', 'data');
+  const revisions = [];
+  for (const storage of storages) {
+    await storage.insert({ choice: 'no' }, { id: 'vote', entity: 'Vote' });
+    revisions.push((await storage.metadata('vote')).revision);
+    assert.deepEqual(await storage.get('vote'), { choice: 'no' });
+  }
+  assert.equal(revisions[0], revisions[1]);
+  assert.notEqual(revisions[0], revisions[2]);
 });
