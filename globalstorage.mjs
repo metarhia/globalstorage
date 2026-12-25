@@ -1,3 +1,5 @@
+import { bytesToHex, isPlainObject, isIntegerInRange, untilAborted, chunksOf, remember, hasExactKeys, partitionPoint, deepFreeze, bytesToBase64url, base64urlToBytes, concatBytes, toBytes, anySignal, parseRange, resolveRange, hexToBytes, KeyedSemaphore, trimOldest } from './metautil.js';
+
 // format.js
 
 const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'];
@@ -41,27 +43,11 @@ const isSegment = (value) => {
   return isName && value !== '.' && value !== '..';
 };
 
-const isPlainObject = (value) => {
-  if (typeof value !== 'object' || value === null) return false;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype === null || prototype === Object.prototype) return true;
-  if (Object.getPrototypeOf(prototype) !== null) return false;
-  const constructor = Object.getOwnPropertyDescriptor(
-    prototype,
-    'constructor',
-  )?.value;
-  return (
-    typeof constructor === 'function' &&
-    Function.prototype.toString.call(constructor) ===
-      Function.prototype.toString.call(Object)
-  );
-};
-
 // A string without lone surrogates
 const isString = (value) => typeof value === 'string' && value.isWellFormed();
 
 // A counter, size or time: a safe integer from zero
-const isNatural = (value) => Number.isSafeInteger(value) && value >= 0;
+const isNatural = (value) => isIntegerInRange(value);
 
 // A well-formed string of 1 to `max` UTF-8 bytes
 const isBoundedText = (value, max) =>
@@ -80,15 +66,6 @@ const isRecordScope = (value) =>
 
 // The label an application attests for a replica that holds a grant
 const isReplicaLabel = (value) => isBoundedText(value, MAX_REPLICA_BYTES);
-
-const hasExactKeys = (object, names) => {
-  if (!isPlainObject(object)) return false;
-  if (Object.keys(object).length !== names.length) return false;
-  for (let i = 0; i < names.length; i++) {
-    if (!Object.hasOwn(object, names[i])) return false;
-  }
-  return true;
-};
 
 const isJson = (value, depth = 0) => {
   if (value === null || typeof value === 'boolean') return true;
@@ -179,18 +156,6 @@ const copyJson = (value) => JSON.parse(canonical(value));
 const sameJson = (a, b, absent = undefined) =>
   a === b || (a !== absent && b !== absent && canonical(a) === canonical(b));
 
-// First index whose item is not before the target in a partitioned list
-const partitionPoint = (list, isBefore) => {
-  let low = 0;
-  let high = list.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (isBefore(list[middle])) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-};
-
 const canonicalBytes = (value) => formatEncoder.encode(canonical(value));
 
 // Page budgets count UTF-16 code units of the JSON text, as held in memory
@@ -198,23 +163,9 @@ const textCost = (json) => json.length * 2;
 
 const jsonCost = (value) => textCost(JSON.stringify(value));
 
-const toHex = (bytes) => {
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) hex += HEX[bytes[i]];
-  return hex;
-};
-
-const fromHex = (hex) => {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return bytes;
-};
-
 const sha256 = async (bytes) => {
   const hash = await crypto.subtle.digest('SHA-256', bytes);
-  return toHex(new Uint8Array(hash));
+  return bytesToHex(new Uint8Array(hash));
 };
 
 const domainBytes = (domain, value) =>
@@ -224,14 +175,6 @@ const digestText = (domain, text) =>
   sha256(formatEncoder.encode(`${domain}\n${text}`));
 
 const digest = (domain, value) => digestText(domain, canonical(value));
-
-// Self-contained: the browser I/O worker receives its source text. Evicts
-// from the front of a Map or Set, which iterates in insertion order
-const trimOldest = (collection, capacity) => {
-  while (collection.size > capacity) {
-    collection.delete(collection.keys().next().value);
-  }
-};
 
 // The set a map holds under the key, created when there is none
 const nestedSet = (map, key) => {
@@ -271,20 +214,6 @@ const fieldPath = (field) => (Array.isArray(field) ? field : field.split('.'));
 
 const createUuid = () => crypto.randomUUID();
 
-// Settles with the task, or rejects with the abort reason when the signal
-// aborts first; a task that ignores the signal is left to settle on its own
-const untilAborted = (task, signal) => {
-  if (!signal) return Promise.resolve(task);
-  return new Promise((resolve, reject) => {
-    const stop = () => reject(signal.reason);
-    if (signal.aborted) stop();
-    else signal.addEventListener('abort', stop, { once: true });
-    Promise.resolve(task)
-      .then(resolve, reject)
-      .finally(() => signal.removeEventListener('abort', stop));
-  });
-};
-
 // A turn of the event loop: memory files answer without one, so a long
 // run of tasks gives way to the work beside it
 const nextTurn = () =>
@@ -318,12 +247,6 @@ const runAll = async (tasks, limit = 64) => {
   await Promise.all(workers);
   if (failure !== null) throw failure.error;
   return values;
-};
-
-// Either signal may be absent; the first wins when both are aborted
-const combinedSignal = (first, second) => {
-  if (!second || first === second) return first;
-  return first ? AbortSignal.any([first, second]) : second;
 };
 
 // RFC 9562 version 8: a stable record id for content-addressed definitions
@@ -1191,7 +1114,7 @@ class Executor {
 }
 
 const capacityOf = (value) => {
-  if (!Number.isSafeInteger(value) || value < 1) return EXECUTOR_CAPACITY;
+  if (!isIntegerInRange(value, 1)) return EXECUTOR_CAPACITY;
   return Math.min(value, EXECUTOR_CAPACITY_MAX);
 };
 
@@ -1788,8 +1711,8 @@ const writeOwnParts = async (directory, parts, bytes, signal) => {
     const at = size === PART_SIZE ? undefined : position;
     return whenUnlocked(() => publish(handle, data, at, signal), signal);
   };
-  for (let i = 0; i < parts.length; i += PART_GROUP) {
-    await settleAll(parts.slice(i, i + PART_GROUP).map(write));
+  for (const group of chunksOf(parts, PART_GROUP)) {
+    await settleAll(group.map(write));
   }
 };
 
@@ -1803,11 +1726,6 @@ const openRoot = async (name, ownership, platform) => {
 
   // Only body folders are ever removed, so every other handle stays valid
   const folders = new Map();
-
-  const remember = (location, directory) => {
-    trimOldest(folders, FOLDER_CACHE - 1);
-    folders.set(location, directory);
-  };
 
   const resolveFolder = async (folder, isCreate) => {
     const known = folders.get(checkFolder(folder));
@@ -1824,7 +1742,7 @@ const openRoot = async (name, ownership, platform) => {
       }
       const options = { create: isCreate };
       directory = await directory.getDirectoryHandle(parts[i], options);
-      remember(location, directory);
+      remember(folders, location, directory, FOLDER_CACHE);
     }
     return directory;
   };
@@ -1962,10 +1880,7 @@ const openRoot = async (name, ownership, platform) => {
       if (known) return known;
       directory ??= await findBody(folder, body);
       const file = await partFile(directory, index);
-      if (file && files) {
-        trimOldest(files, capacity - 1);
-        files.set(index, file);
-      }
+      if (file && files) remember(files, index, file, capacity);
       return file;
     };
   };
@@ -1992,8 +1907,8 @@ const openRoot = async (name, ownership, platform) => {
       const slice = await partSlice(fileOf, index, position, end - start);
       bytes.set(new Uint8Array(await slice.arrayBuffer()), start);
     };
-    for (let i = 0; i < parts.length; i += PART_GROUP) {
-      await settleAll(parts.slice(i, i + PART_GROUP).map(read));
+    for (const group of chunksOf(parts, PART_GROUP)) {
+      await settleAll(group.map(read));
     }
     return bytes;
   };
@@ -2161,8 +2076,8 @@ const openRoot = async (name, ownership, platform) => {
         }
         await source.removeEntry(from);
       };
-      for (let i = 0; i < names.length; i += MOVE_GROUP) {
-        await settleAll(names.slice(i, i + MOVE_GROUP).map(moveOne));
+      for (const group of chunksOf(names, MOVE_GROUP)) {
+        await settleAll(group.map(moveOne));
       }
     },
     readFolder,
@@ -2318,7 +2233,7 @@ const createHash = (algorithm) => {
       finished = true;
       state.set(context);
       wasm.sha256_finish();
-      return toHex(input.subarray(0, 32));
+      return bytesToHex(input.subarray(0, 32));
     },
   };
 };
@@ -2823,8 +2738,7 @@ const isCounterSide = (counts) => {
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     const count = counts[key];
-    const isCount = Number.isSafeInteger(count) && count > 0;
-    if (!isReplica(key) || !isCount) return false;
+    if (!isReplica(key) || !isIntegerInRange(count, 1)) return false;
   }
   return true;
 };
@@ -3691,7 +3605,7 @@ const rgaInsert = (state, path, index, values, stamp) => {
   const { nextDot } = createCrdtContext('rga', stamp);
   const body = crdtBodyAt(state, path, '$rga');
   const sequence = body === null ? [] : rgaSequence(body);
-  if (!Number.isSafeInteger(index) || index < 0 || index > sequence.length) {
+  if (!isIntegerInRange(index, 0, sequence.length)) {
     throw new RangeError('RGA index out of range');
   }
   if (values.length === 0) return {};
@@ -3887,7 +3801,7 @@ const revisionLimits = (config) => {
   const { maxDepth, maxDeltaBytes, snapshotFactor, maxSearch } = limits;
   const isSizes = isNatural(maxDepth) && isNatural(maxDeltaBytes);
   const isFactor = Number.isFinite(snapshotFactor) && snapshotFactor > 0;
-  const isSearch = Number.isSafeInteger(maxSearch) && maxSearch >= 2;
+  const isSearch = isIntegerInRange(maxSearch, 2);
   if (!isSizes || !isFactor || !isSearch) {
     throw new RangeError('Invalid revision limits');
   }
@@ -3959,10 +3873,8 @@ const dotsOf = (seen, replica) =>
 const isInterval = (interval) =>
   Array.isArray(interval) &&
   interval.length === 2 &&
-  Number.isSafeInteger(interval[0]) &&
-  Number.isSafeInteger(interval[1]) &&
-  interval[0] >= 1 &&
-  interval[0] <= interval[1];
+  isIntegerInRange(interval[0], 1) &&
+  isIntegerInRange(interval[1], interval[0]);
 
 // Normalized: ascending intervals, neither overlapping nor adjacent
 const isDotEntry = (entry) => {
@@ -4005,8 +3917,7 @@ const isVersionDot = (dot) =>
   Array.isArray(dot) &&
   dot.length === 2 &&
   isUuid(dot[0]) &&
-  Number.isSafeInteger(dot[1]) &&
-  dot[1] >= 1;
+  isIntegerInRange(dot[1], 1);
 
 const isVersionClock = (clock) => {
   if (!hasExactKeys(clock, CLOCK_KEYS) || !isClockSeen(clock.seen)) {
@@ -4274,14 +4185,9 @@ const applyDelta = (base, ops) => {
 // through a small cache, and `remember` adds the nodes it writes
 const memoLoad = (load) => {
   const loaded = new Map();
-  const remember = (hash, node) => {
-    loaded.delete(hash);
-    trimOldest(loaded, REVISION_CACHE - 1);
-    loaded.set(hash, node);
-    return node;
-  };
-  const read = (hash) => remember(hash, loaded.get(hash) ?? load(hash));
-  read.remember = remember;
+  const keep = (hash, node) => remember(loaded, hash, node, REVISION_CACHE);
+  const read = (hash) => keep(hash, loaded.get(hash) ?? load(hash));
+  read.remember = keep;
   return read;
 };
 
@@ -4661,11 +4567,8 @@ const replayStates = (read) => {
   return async (hash) => {
     const rebuilt = await rebuildRevision(hash, read, states);
     if (!rebuilt) throw historyChanged();
-    if (!states.has(hash)) {
-      trimOldest(states, REVISION_DEFAULTS.maxDepth - 1);
-      states.set(hash, rebuilt);
-    }
-    return rebuilt;
+    if (states.has(hash)) return rebuilt;
+    return remember(states, hash, rebuilt, REVISION_DEFAULTS.maxDepth);
   };
 };
 
@@ -5032,8 +4935,7 @@ const compactPlan = ({ order, missing, cuts }, heads, retain = []) => {
 const RETENTION_POLICIES = ['full', 'compact', 'bounded', 'state'];
 const BOUNDS_KEYS = ['count', 'age'];
 
-const isBound = (value) =>
-  value === undefined || (Number.isSafeInteger(value) && value > 0);
+const isBound = (value) => value === undefined || isIntegerInRange(value, 1);
 
 // `count` revision levels and `age` in ms: positive, at least one present
 const isRetentionBounds = (bounds) => {
@@ -5142,20 +5044,16 @@ const segmentFile = (epoch, texts, checksum) => {
 
 const checkJournalOptions = (options) => {
   const { journalEntries, journalAgeMs, journalBytes } = options;
-  const isCount = Number.isSafeInteger(journalEntries) && journalEntries > 0;
   const isValid =
-    isCount &&
-    Number.isSafeInteger(journalAgeMs) &&
-    journalAgeMs > 0 &&
-    Number.isSafeInteger(journalBytes) &&
-    journalBytes > 0;
+    isIntegerInRange(journalEntries, 1) &&
+    isIntegerInRange(journalAgeMs, 1) &&
+    isIntegerInRange(journalBytes, 1);
   if (!isValid) throw new RangeError('Invalid journal configuration');
 };
 
 const isJournalEntry = (entry) =>
   isPlainObject(entry) &&
-  Number.isSafeInteger(entry.seq) &&
-  entry.seq > 0 &&
+  isIntegerInRange(entry.seq, 1) &&
   isNatural(entry.time) &&
   isRecordId(entry.id) &&
   typeof entry.entity === 'string' &&
@@ -5285,8 +5183,7 @@ class Journal {
     this.sequence = start;
     const oldest = segmentOf(Math.max(1, expected - this.#limit + 1));
     const retained = segments.filter((segment) => segment >= oldest);
-    for (let i = 0; i < retained.length; i += JOURNAL_READ_BATCH) {
-      const batch = retained.slice(i, i + JOURNAL_READ_BATCH);
+    for (const batch of chunksOf(retained, JOURNAL_READ_BATCH)) {
       const loaded = await Promise.all(
         batch.map((segment) => this.#readSegment(segment, expected)),
       );
@@ -5603,11 +5500,11 @@ const checkMeta = (meta, id) => {
     throw corrupted(id, 'scope');
   }
   if (!STRATEGIES.includes(meta.strategy)) throw corrupted(id, 'strategy');
-  if (!Number.isSafeInteger(meta.seq) || meta.seq < 1) {
+  if (!isIntegerInRange(meta.seq, 1)) {
     throw corrupted(id, 'generation');
   }
   const schema = meta.schema;
-  if (schema !== null && (!Number.isSafeInteger(schema) || schema < 1)) {
+  if (schema !== null && !isIntegerInRange(schema, 1)) {
     throw corrupted(id, 'schema');
   }
   if (typeof meta.deleted !== 'boolean' || !isDigest(meta.revision)) {
@@ -5737,21 +5634,12 @@ const checkRecordState = async (meta, state, text, hash) => {
   if (expected !== revision) throw corrupted(id, 'revision digest');
 };
 
-const freezeRecord = (value) => {
-  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) {
-    return value;
-  }
-  const values = Object.values(value);
-  for (let i = 0; i < values.length; i++) freezeRecord(values[i]);
-  return Object.freeze(value);
-};
-
 // A created envelope, checked and ready for RecordFiles.write
 const prepareRecord = (envelope) => {
   const { meta, state, stored } = envelope;
   checkMeta(meta, meta.id);
   return {
-    envelope: freezeRecord({ meta, state }),
+    envelope: deepFreeze({ meta, state }),
     text: serializeRecord(meta, stored),
   };
 };
@@ -5776,12 +5664,7 @@ class RecordFiles {
     this.#access = options.keys ? keyAccess(options.keys) : null;
     this.#entities = options.entities ?? null;
     this.#verifyRecord = options.verifyRecord ?? null;
-    if (
-      !Number.isSafeInteger(this.#cacheLimit) ||
-      this.#cacheLimit < 0 ||
-      !Number.isSafeInteger(this.#byteLimit) ||
-      this.#byteLimit < 0
-    ) {
+    if (!isNatural(this.#cacheLimit) || !isNatural(this.#byteLimit)) {
       throw new RangeError('Invalid record cache configuration');
     }
   }
@@ -5826,7 +5709,7 @@ class RecordFiles {
     const entry = this.#cache.get(envelope.meta.id);
     if (entry?.envelope !== envelope) return rebuild();
     if (entry.head) return entry.head.value;
-    const value = freezeRecord(await rebuild());
+    const value = deepFreeze(await rebuild());
     const bytes = jsonCost(value);
     if (this.#cache.get(envelope.meta.id) !== entry || entry.head) return value;
     if (bytes > this.#byteLimit) return value;
@@ -5856,7 +5739,7 @@ class RecordFiles {
       this.#dropNode(id, oldestKey(entry.nodes));
     }
     this.#dropNode(id, hash);
-    entry.nodes.set(hash, { node: freezeRecord(node), bytes });
+    entry.nodes.set(hash, { node: deepFreeze(node), bytes });
     entry.bytes += bytes;
     this.#cacheBytes += bytes;
     this.#trim();
@@ -5957,15 +5840,14 @@ class RecordFiles {
     let { stateText } = parsed;
     if (policy) {
       if (
-        !Number.isSafeInteger(state?.version) ||
-        state.version < 1 ||
+        !isIntegerInRange(state?.version, 1) ||
         typeof state.frame !== 'string' ||
         Object.keys(state).length !== 2
       ) {
         throw corrupted(id, 'encrypted body');
       }
       if (isInspection) {
-        const sealed = freezeRecord({ meta });
+        const sealed = deepFreeze({ meta });
         await this.#verifyRecord?.(sealed);
         return sealed;
       }
@@ -5977,7 +5859,7 @@ class RecordFiles {
       stateText = undefined;
     }
     await checkRecordState(meta, value, stateText, this.#hashOf(meta.entity));
-    const envelope = freezeRecord({ meta, state: value });
+    const envelope = deepFreeze({ meta, state: value });
     await this.#verifyRecord?.(envelope);
     return envelope;
   }
@@ -6050,7 +5932,7 @@ class RecordFiles {
     const stored = await readJsonState(this.#files, folder, COUNTER_FILE);
     if (stored === undefined || stored.replica !== replica) return 0;
     const { counter, checksum } = stored;
-    if (!Number.isSafeInteger(counter) || counter < 1) {
+    if (!isIntegerInRange(counter, 1)) {
       throw corrupted(id, 'invalid version counter');
     }
     const expected = await digest(COUNTER_DOMAIN, [id, replica, counter]);
@@ -6108,8 +5990,7 @@ class RecordFiles {
         const { version, schema, frame } = stored;
         if (
           typeof frame !== 'string' ||
-          !Number.isSafeInteger(version) ||
-          version < 1 ||
+          !isIntegerInRange(version, 1) ||
           size !== 3
         ) {
           throw corrupted(id, 'encrypted revision');
@@ -6192,8 +6073,7 @@ class RecordFiles {
   // chunk at a time; each chunk settles before the next one starts
   async publishStaged(stage, id, hashes) {
     const folder = nodeFolder(recordSlot(id));
-    for (let i = 0; i < hashes.length; i += MOVE_CHUNK) {
-      const chunk = hashes.slice(i, i + MOVE_CHUNK);
+    for (const chunk of chunksOf(hashes, MOVE_CHUNK)) {
       const names = chunk.map((hash) => [
         stagedName(stage, hash),
         `${hash}.json`,
@@ -6401,8 +6281,8 @@ class RecordFiles {
       const folder = `${RECORDS_FOLDER}/${shard}`;
       const { names, read } = await this.#files.readFolder(folder);
       names.sort();
-      for (let j = 0; j < names.length; j += RECORD_SCAN_BATCH) {
-        const page = names.slice(j, j + RECORD_SCAN_BATCH).filter((name) => {
+      for (const batch of chunksOf(names, RECORD_SCAN_BATCH)) {
+        const page = batch.filter((name) => {
           const slot = jsonStem(name);
           return isDigest(slot) && slot.startsWith(shard) && slot > after;
         });
@@ -6643,8 +6523,7 @@ const validAuthority = (policy) => {
     isPlainObject(policy) &&
     Object.keys(policy).length === 2 &&
     isSegment(policy.keyId) &&
-    Number.isSafeInteger(policy.epoch) &&
-    policy.epoch > 0
+    isIntegerInRange(policy.epoch, 1)
   );
 };
 
@@ -6703,8 +6582,9 @@ const checkEntity = (entity, names) => {
   if (entity.isLedger && entity.strategy !== 'log') {
     throw schemaError(`A ledger is a log: ${entity.name}`);
   }
-  const isVersion = Number.isSafeInteger(entity.version) && entity.version > 0;
-  if (!isVersion) throw schemaError(`Invalid version of ${entity.name}`);
+  if (!isIntegerInRange(entity.version, 1)) {
+    throw schemaError(`Invalid version of ${entity.name}`);
+  }
   if (!SIGN_POLICIES.includes(entity.sign)) {
     throw schemaError(`Invalid signature policy of ${entity.name}`);
   }
@@ -8283,8 +8163,7 @@ class IndexSet {
       latest.set(entry.id, entry);
     }
     const changes = [...latest.values()];
-    for (let i = 0; i < changes.length; i += CATCH_UP_BATCH) {
-      const batch = changes.slice(i, i + CATCH_UP_BATCH);
+    for (const batch of chunksOf(changes, CATCH_UP_BATCH)) {
       const items = await source.getMany(batch.map((entry) => entry.id));
       for (let j = 0; j < batch.length; j++) {
         const entry = batch[j];
@@ -8932,7 +8811,7 @@ const pageFolder = (id) => {
 
 const pageName = (id) => `${id}.json`;
 
-const isPageId = (value) => isNatural(value) && value > 0;
+const isPageId = (value) => isIntegerInRange(value, 1);
 
 const isTuple = (value) =>
   Array.isArray(value) && value.every((part) => typeof part === 'string');
@@ -9220,22 +9099,15 @@ class PageTree {
     const dirty = this.#dirty.get(id);
     if (dirty) return dirty;
     const cached = this.#cache.get(id);
-    if (cached) {
-      this.#cache.delete(id);
-      this.#cache.set(id, cached);
-      return cached;
-    }
+    if (cached) return this.#remember(cached);
     const files = this.#files;
     const page = await readJsonState(files, pageFolder(id), pageName(id));
     if (!isPage(page, id)) throw damagedIndex(`page ${id}`);
-    this.#remember(page);
-    return page;
+    return this.#remember(page);
   }
 
   #remember(page) {
-    this.#cache.set(page.id, page);
-    if (this.#cache.size <= CACHED_PAGES) return;
-    this.#cache.delete(this.#cache.keys().next().value);
+    return remember(this.#cache, page.id, page, CACHED_PAGES);
   }
 
   create(leaf) {
@@ -10271,9 +10143,8 @@ const normalizeSort = (sort) => {
 
 const normalizeInteger = (value, fallback, max, name) => {
   const result = value ?? fallback;
-  const isValid = Number.isInteger(result) && result >= 0 && result <= max;
-  if (!isValid) throw new RangeError(`Invalid ${name}`);
-  return result;
+  if (isIntegerInRange(result, 0, max)) return result;
+  throw new RangeError(`Invalid ${name}`);
 };
 
 const QUERY_KEYS = [
@@ -10802,6 +10673,7 @@ const runQuery = async (source, indexSet, query, options = {}) => {
 // crypto.js
 
 const CRYPTO_FRAME_VERSION = 1;
+const CRYPTO_FRAME_PREFIX = Uint8Array.of(CRYPTO_FRAME_VERSION);
 const CRYPTO_NONCE_BYTES = 12;
 const CRYPTO_TAG_BITS = 128;
 const CRYPTO_FRAME_HEADER = 1 + CRYPTO_NONCE_BYTES;
@@ -10815,11 +10687,6 @@ const DIGEST_KEY_DOMAIN = 'gs:digest:key:1';
 const DIGEST_KEY_BYTES = 32;
 const DIGEST_HMAC = { name: 'HMAC', hash: 'SHA-256' };
 const CRYPTO_BASE64_CHUNK = 0x8000;
-const CRYPTO_BASE64URL = /^[A-Za-z0-9_-]*$/;
-const CRYPTO_BASE64URL_DIGITS =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-// Unused low bits of the last digit, by unpadded text length % 4
-const CRYPTO_SPARE_BITS = [0, 0, 0b1111, 0b11];
 const CRYPTO_DOMAIN = /^[\x21-\x7e]{1,128}$/;
 const CRYPTO_PEM = /^-----BEGIN ([A-Z ]+)-----([^-]+)-----END \1-----$/;
 const CRYPTO_PEM_LINE = /.{1,64}/g;
@@ -10890,9 +10757,6 @@ const KEY_POLICIES = {
   data: (algorithm) => algorithm.length === CRYPTO_SECRET_BITS,
 };
 
-const cryptoBytes = (data) =>
-  data instanceof Uint8Array ? data : new Uint8Array(data);
-
 const cryptoEqual = (a, b) => {
   if (a.length !== b.length) return false;
   let difference = 0;
@@ -10921,25 +10785,10 @@ const cryptoFromBase64 = (base64) => {
   return bytes;
 };
 
-const cryptoBase64Url = (data) => {
-  const base64 = cryptoBase64(cryptoBytes(data));
-  const url = base64.replaceAll('+', '-').replaceAll('/', '_');
-  return url.replaceAll('=', '');
-};
-
-// Nonzero unused bits in the last digit would alias the same bytes
-const isCanonicalBase64Url = (text) => {
-  const spare = CRYPTO_SPARE_BITS[text.length % 4];
-  return (CRYPTO_BASE64URL_DIGITS.indexOf(text.at(-1)) & spare) === 0;
-};
-
 const cryptoFromBase64Url = (text) => {
-  const isText = typeof text === 'string' && CRYPTO_BASE64URL.test(text);
-  if (!isText) throw new TypeError('Invalid base64url text');
-  if (!isCanonicalBase64Url(text)) {
-    throw new TypeError('Noncanonical base64url');
-  }
-  return cryptoFromBase64(text.replaceAll('-', '+').replaceAll('_', '/'));
+  const bytes = base64urlToBytes(text);
+  if (bytes === null) throw new TypeError('Invalid base64url text');
+  return bytes;
 };
 
 const cryptoToPem = (label, bytes) => {
@@ -10987,7 +10836,7 @@ const readMaterial = (material, kind, purpose) => {
   }
   const isBinary = material instanceof Uint8Array;
   if (isBinary || material instanceof ArrayBuffer) {
-    const data = cryptoBytes(material);
+    const data = toBytes(material);
     const isPoint =
       kind === 'public' &&
       (purpose === 'ed25519' || purpose === 'x25519'
@@ -11054,11 +10903,7 @@ const sealBytes = async (key, bytes, context) => {
   const iv = cryptoRandom(CRYPTO_NONCE_BYTES);
   const params = gcmParams(iv, context);
   const sealed = await crypto.subtle.encrypt(params, key, bytes);
-  const frame = new Uint8Array(CRYPTO_FRAME_HEADER + sealed.byteLength);
-  frame[0] = CRYPTO_FRAME_VERSION;
-  frame.set(iv, 1);
-  frame.set(new Uint8Array(sealed), CRYPTO_FRAME_HEADER);
-  return frame;
+  return concatBytes(CRYPTO_FRAME_PREFIX, iv, new Uint8Array(sealed));
 };
 
 const openBytes = async (key, frame, context) => {
@@ -11118,7 +10963,7 @@ const signAs = async (privateKey, domain, value) => {
   const data = signedBytes(domain, value);
   const params = SIGNING_PARAMS[purpose];
   const signature = await crypto.subtle.sign(params, privateKey, data);
-  return cryptoBase64Url(signature);
+  return bytesToBase64url(new Uint8Array(signature));
 };
 
 const verifyAs = async (publicKey, domain, value, signature) => {
@@ -11126,12 +10971,8 @@ const verifyAs = async (publicKey, domain, value, signature) => {
   const data = signedBytes(domain, value);
   const isText = typeof signature === 'string';
   if (!isText || signature.length !== CRYPTO_SIGNATURE_LENGTH) return false;
-  let bytes;
-  try {
-    bytes = cryptoFromBase64Url(signature);
-  } catch {
-    return false;
-  }
+  const bytes = base64urlToBytes(signature);
+  if (bytes === null) return false;
   const params = SIGNING_PARAMS[purpose];
   return crypto.subtle.verify(params, publicKey, bytes, data);
 };
@@ -11207,11 +11048,11 @@ const keyedDigest = async (key, domain, text) => {
   const bytes = cryptoEncoder.encode(`${domain}\n${text}`);
   const digestKey = await deriving;
   const mac = await crypto.subtle.sign('HMAC', digestKey, bytes);
-  return toHex(new Uint8Array(mac));
+  return bytesToHex(new Uint8Array(mac));
 };
 
 const sealText = async (key, value, context) =>
-  cryptoBase64Url(await sealJson(key, value, context));
+  bytesToBase64url(await sealJson(key, value, context));
 
 const openText = async (key, text, context) =>
   openJson(key, cryptoFromBase64Url(text), context);
@@ -11226,7 +11067,7 @@ const sealEnvelope = async (publicKey, json, context) => {
     OAEP_PARAMS,
   );
   const frame = await sealText(secretKey, json, context);
-  const key = cryptoBase64Url(wrapped);
+  const key = bytesToBase64url(new Uint8Array(wrapped));
   return { version: CRYPTO_ENVELOPE_VERSION, key, frame };
 };
 
@@ -11280,7 +11121,7 @@ const probeAgree = async (publicKey, privateKey) => {
     CRYPTO_SECRET_BITS,
   );
   const secrets = await Promise.all([left, right]);
-  return cryptoEqual(cryptoBytes(secrets[0]), cryptoBytes(secrets[1]));
+  return cryptoEqual(new Uint8Array(secrets[0]), new Uint8Array(secrets[1]));
 };
 
 const probeWrap = async (publicKey, privateKey) => {
@@ -11438,7 +11279,7 @@ const checkContext = (epoch) => ({
 const sealCheck = async (unlockKey, epoch) => {
   const bytes = crypto.getRandomValues(new Uint8Array(CHECK_BYTES));
   const frame = await sealBytes(unlockKey, bytes, checkContext(epoch));
-  return cryptoBase64Url(frame);
+  return bytesToBase64url(frame);
 };
 
 const openCheck = async (unlockKey, protection) => {
@@ -11462,7 +11303,7 @@ const isSecretMaterial = (entry) => {
   return isEmpty && isMaterial(entry.secret);
 };
 
-const isKeyVersion = (value) => Number.isSafeInteger(value) && value > 0;
+const isKeyVersion = (value) => isIntegerInRange(value, 1);
 
 // A signature over a link of versions, or null where nothing endorses
 const isEndorsement = (value) => value === null || isMaterial(value);
@@ -11668,9 +11509,9 @@ const isConfirmed = (check) => {
 // PKCS#8/raw: fs and OPFS storage is not hardware-bound and is readable
 // by any code with access to the same files or origin.
 const sealMaterial = async (unlockKey, bytes, context) => {
-  if (unlockKey === null) return cryptoBase64Url(bytes);
+  if (unlockKey === null) return bytesToBase64url(bytes);
   const frame = await sealBytes(unlockKey, bytes, context);
-  return cryptoBase64Url(frame);
+  return bytesToBase64url(frame);
 };
 
 const unsealMaterial = async (unlockKey, record, entry, kind) => {
@@ -11719,7 +11560,7 @@ const createEntry = async (id, purpose, version, keys, target) => {
   }
   const spki = await exportKey(keys.publicKey, 'spki');
   const pkcs8 = await exportKey(keys.privateKey, 'pkcs8');
-  const publicKey = cryptoBase64Url(spki);
+  const publicKey = bytesToBase64url(spki);
   const context = materialContext(record, version, 'private');
   const privateKey = await sealMaterial(key, pkcs8, context);
   const pair = { publicKey, privateKey, secret: null };
@@ -12649,7 +12490,7 @@ class KeyStore {
     // The record stays written; only a key of the current session is kept
     this.#checkSession(session);
     const named = bindKeys(loaded, session.view);
-    this.#remember(cacheKeyOf(record, entry), named);
+    remember(this.#cache, cacheKeyOf(record, entry), named, KEYS_CACHE_SIZE);
     return named;
   }
 
@@ -12687,9 +12528,7 @@ class KeyStore {
       }
     } finally {
       // Kept per key id, holding exactly what this file's links verified
-      this.#trusted.delete(id);
-      this.#trusted.set(id, seen.verified);
-      trimOldest(this.#trusted, KEYS_CACHE_SIZE);
+      remember(this.#trusted, id, seen.verified, KEYS_CACHE_SIZE);
     }
   }
 
@@ -12726,8 +12565,7 @@ class KeyStore {
     const loaded = await this.#track(loading);
     this.#checkSession(session);
     const named = bindKeys(loaded, session.view);
-    this.#remember(cacheKey, named);
-    return named;
+    return remember(this.#cache, cacheKey, named, KEYS_CACHE_SIZE);
   }
 
   async #publicKeyOf(record, entry) {
@@ -12736,9 +12574,7 @@ class KeyStore {
     if (cached !== undefined) return cached;
     const spki = cryptoFromBase64Url(entry.publicKey);
     const publicKey = await importKey(spki, record.purpose, 'public');
-    this.#publicCache.set(cacheKey, publicKey);
-    trimOldest(this.#publicCache, KEYS_CACHE_SIZE);
-    return publicKey;
+    return remember(this.#publicCache, cacheKey, publicKey, KEYS_CACHE_SIZE);
   }
 
   async #importEntry(record, entry, unlockKey) {
@@ -12765,11 +12601,6 @@ class KeyStore {
         cause: error,
       });
     }
-  }
-
-  #remember(cacheKey, named) {
-    this.#cache.set(cacheKey, named);
-    trimOldest(this.#cache, KEYS_CACHE_SIZE);
   }
 
   #forget(id) {
@@ -12832,7 +12663,7 @@ const signerUnavailable = (keyId) =>
 const isSamePublicKey = async (a, b) => {
   const left = await exportKey(a, 'spki');
   const right = await exportKey(b, 'spki');
-  return cryptoBase64Url(left) === cryptoBase64Url(right);
+  return bytesToBase64url(left) === bytesToBase64url(right);
 };
 
 // The version is resolved once, at first use or first public key lookup,
@@ -13334,7 +13165,7 @@ const blockOf = (seq) => Math.floor((seq - 1) / BLOCK_ENTRIES);
 const blockName = (block) => `${block}.json`;
 
 const createSalt = () =>
-  toHex(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
+  bytesToHex(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
 
 // The value of entry 0: the start of the list, bound to its identity, the
 // entity, the scope and the node that orders it
@@ -13719,13 +13550,11 @@ const caught = (task) => () =>
     (error) => error,
   );
 
-const isEntryPosition = (value) =>
-  value === undefined || (Number.isSafeInteger(value) && value >= 0);
+const isEntryPosition = (value) => value === undefined || isNatural(value);
 
 const pageRange = (options) => {
   const { before, after, limit = DEFAULT_PAGE } = options;
-  const isLimit = Number.isSafeInteger(limit) && limit > 0;
-  if (!isLimit || limit > MAX_PAGE) {
+  if (!isIntegerInRange(limit, 1, MAX_PAGE)) {
     throw new RangeError(`Read 1 to ${MAX_PAGE} entries`);
   }
   if (!isEntryPosition(before) || !isEntryPosition(after)) {
@@ -13768,7 +13597,7 @@ const pageBudget = () => {
 };
 
 const checkSeq = (seq) => {
-  if (!Number.isSafeInteger(seq) || seq < 1) {
+  if (!isIntegerInRange(seq, 1)) {
     throw new TypeError('Invalid entry position');
   }
 };
@@ -13866,7 +13695,7 @@ const listGrant = (right, list, options) => {
   const resource = { entity: list.entity, scope: list.scope, id: '' };
   const check = () => access.assert(right, resource);
   check();
-  return { signal: combinedSignal(signal, access.signal), check };
+  return { signal: anySignal(signal, access.signal), check };
 };
 
 // The position and hash that name an entry, null without one
@@ -13887,8 +13716,7 @@ const sealEntry = async (keys, list, seq, plain) => {
 
 const unsealEntry = async (keys, list, entry) => {
   const { version, frame } = entry.body;
-  const isSealed = Number.isSafeInteger(version) && version > 0;
-  if (!isSealed || typeof frame !== 'string') {
+  if (!isIntegerInRange(version, 1) || typeof frame !== 'string') {
     throw corruptedLog(list, `entry ${entry.seq} body`);
   }
   const key = await loadRecordKey(keys, list.encrypt, version);
@@ -15857,9 +15685,7 @@ const binaryCipherFiles = (files, options) => {
           'Binary encryption key does not match namespace',
         );
       }
-      trimOldest(policies, POLICY_CACHE - 1);
-      policies.set(namespace, keyId);
-      return keyId;
+      return remember(policies, namespace, keyId, POLICY_CACHE);
     };
     const lock = `binary-policy:${namespace}`;
     return files.lock(lock, 'exclusive', () => files.protect(decide));
@@ -15877,12 +15703,10 @@ const binaryCipherFiles = (files, options) => {
   // Metadata opened or written here is reused while its file keeps the
   // same text: every write seals a fresh nonce, so a change is never missed
   const opened = new Map();
-  const remember = (ctx, state, text) => {
+  const keepOpened = (ctx, state, text) => {
     const key = `${ctx.meta}/${ctx.name}`;
-    opened.delete(key);
-    if (state.redo) return;
-    trimOldest(opened, CIPHER_OPENED - 1);
-    opened.set(key, { ctx, state, text });
+    if (state.redo) opened.delete(key);
+    else remember(opened, key, { ctx, state, text }, CIPHER_OPENED);
   };
 
   // Every seal and open is a guarded key use: it fails with ELOCKED once
@@ -15894,7 +15718,7 @@ const binaryCipherFiles = (files, options) => {
     const frame = await withKey(ctx, (key) => sealText(key, state, ctx.aad));
     const text = JSON.stringify({ version: ctx.key.version, frame });
     await files.write(ctx.meta, ctx.name, text);
-    remember(ctx, state, text);
+    keepOpened(ctx, state, text);
   };
 
   const replay = async (ctx, state) => {
@@ -15938,10 +15762,7 @@ const binaryCipherFiles = (files, options) => {
     if (header === null && text !== undefined) {
       throw codedError('ECORRUPT', 'Invalid encrypted body metadata');
     }
-    if (
-      header &&
-      (!Number.isSafeInteger(header.version) || header.version < 1)
-    ) {
+    if (header && !isIntegerInRange(header.version, 1)) {
       throw codedError('ECORRUPT', 'Invalid encrypted body version');
     }
     const key = await readKey(keyId, header?.version);
@@ -15953,7 +15774,7 @@ const binaryCipherFiles = (files, options) => {
       state = await withKey(ctx, (secret) => openText(secret, frame, aad));
       // A read finishes an interrupted write in a boundary of its own
       if (state.redo) state = await files.protect(() => replay(ctx, state));
-      else remember(ctx, state, text);
+      else keepOpened(ctx, state, text);
     } else {
       await writeMeta(ctx, state);
     }
@@ -16011,7 +15832,7 @@ const binaryCipherFiles = (files, options) => {
     if (overwrite || trim !== undefined) {
       // A torn positional write can affect neighbors in the same sector.
       // Publish its authenticated ciphertext redo before touching that slot.
-      const redo = { offset: position, frames: cryptoBase64Url(frames) };
+      const redo = { offset: position, frames: bytesToBase64url(frames) };
       if (trim !== undefined) redo.trim = trim;
       const staged = { ...next, redo };
       await writeMeta(ctx, staged);
@@ -16376,7 +16197,7 @@ const binaryBlockOf = ({ blockSize = BINARY_BLOCK }) => {
 };
 
 const binaryIsChunkSize = (value) =>
-  Number.isSafeInteger(value) && value > 0 && value <= BINARY_MAX_CHUNK;
+  isIntegerInRange(value, 1, BINARY_MAX_CHUNK);
 
 const binaryIsTreeChunk = (value) =>
   binaryIsChunkSize(value) &&
@@ -18048,8 +17869,7 @@ class BinaryStore {
     if (!binaryIsChunkSize(chunkSize)) {
       throw new RangeError('Invalid binary chunk size');
     }
-    const isInflight = Number.isSafeInteger(maxInflightBytes);
-    if (!isInflight || maxInflightBytes < 1) {
+    if (!isIntegerInRange(maxInflightBytes, 1)) {
       throw new RangeError('Invalid binary limits');
     }
     const isReserve =
@@ -18150,7 +17970,7 @@ class BinaryStore {
       return value;
     }
     const isWaiting = options.wait !== false;
-    const wait = combinedSignal(options.signal, this.#closed.signal);
+    const wait = anySignal(options.signal, this.#closed.signal);
     for (;;) {
       const session = await this.#unlocked(wait, isWaiting);
       const isCurrent = () =>
@@ -18858,31 +18678,19 @@ const binaryServed = (store, reader, ref, isPreview) => {
 // media.js
 
 const MEDIA_BLOCK = 1024 * 1024;
-const MEDIA_RANGE = /^bytes=(\d*)-(\d*)$/;
 const MEDIA_METHODS = ['GET', 'HEAD'];
 const MEDIA_TYPE = 'application/octet-stream';
 
 // RFC 9110: an invalid or multi-range header is ignored (200), a valid range
-// beyond the representation is unsatisfiable (416)
+// beyond the representation is unsatisfiable (416). `end` is exclusive
 const mediaRange = (header, size) => {
-  const whole = { status: 200, start: 0, end: size };
-  if (header === null) return whole;
-  const match = MEDIA_RANGE.exec(header.trim());
-  if (match === null) return whole;
-  const first = match[1];
-  const last = match[2];
-  const unsatisfiable = { status: 416, start: 0, end: 0 };
-  if (first === '' && last === '') return whole;
-  if (first === '') {
-    const suffix = Number(last);
-    if (suffix === 0 || size === 0) return unsatisfiable;
-    return { status: 206, start: Math.max(0, size - suffix), end: size };
-  }
-  const start = Number(first);
-  const stop = last === '' ? Infinity : Number(last);
-  if (stop < start) return whole;
-  if (start >= size) return unsatisfiable;
-  return { status: 206, start, end: Math.min(stop + 1, size) };
+  const parsed = parseRange(header?.trim());
+  const { start, end, tail } = parsed;
+  const isRange = start !== undefined || tail !== undefined;
+  if (!isRange || end < start) return { status: 200, start: 0, end: size };
+  const range = resolveRange(parsed, size);
+  if (range === null) return { status: 416, start: 0, end: 0 };
+  return { status: 206, start: range.start, end: range.end + 1 };
 };
 
 const mediaOpen = async (binary, ref, pending, options) => {
@@ -18926,7 +18734,7 @@ const mediaRespond = (reader, request, contentType) => {
 const serveMedia = async (binary, request, ref, options = {}) => {
   const { contentType = MEDIA_TYPE, authorize, waitUntil } = options;
   const pending = options.pending === true;
-  const signal = combinedSignal(request.signal, options.signal);
+  const signal = anySignal(request.signal, options.signal);
   signal.throwIfAborted();
   if (!MEDIA_METHODS.includes(request.method)) {
     const headers = { Allow: 'GET, HEAD' };
@@ -18981,26 +18789,17 @@ const serveMedia = async (binary, request, ref, options = {}) => {
 
 // merkle.js
 
-const MERKLE_LEAF = 0x00;
-const MERKLE_NODE = 0x01;
+// Domain separation of RFC 9162: a leaf never hashes like a node
+const MERKLE_LEAF = Uint8Array.of(0x00);
+const MERKLE_NODE = Uint8Array.of(0x01);
 const MERKLE_EMPTY =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
-const leafHash = (kind, hash) => {
-  const text = canonicalBytes([kind, hash]);
-  const bytes = new Uint8Array(text.length + 1);
-  bytes[0] = MERKLE_LEAF;
-  bytes.set(text, 1);
-  return sha256(bytes);
-};
+const leafHash = (kind, hash) =>
+  sha256(concatBytes(MERKLE_LEAF, canonicalBytes([kind, hash])));
 
-const nodeHash = (left, right) => {
-  const bytes = new Uint8Array(65);
-  bytes[0] = MERKLE_NODE;
-  bytes.set(fromHex(left), 1);
-  bytes.set(fromHex(right), 33);
-  return sha256(bytes);
-};
+const nodeHash = (left, right) =>
+  sha256(concatBytes(MERKLE_NODE, hexToBytes(left), hexToBytes(right)));
 
 // RFC 9162 2.1.1: k is the largest power of two smaller than size
 const splitOf = (size) => {
@@ -19403,7 +19202,7 @@ const endorseNodeKey = (history, version, privateKey) =>
   signAs(privateKey, KEY_ADMIN_DOMAIN, nodeKeyLink(history, version));
 
 const exportedKey = async (key) =>
-  cryptoBase64Url(await exportKey(key, 'spki'));
+  bytesToBase64url(await exportKey(key, 'spki'));
 
 // The form of a public key in base64url by its purpose: SPKI of a P-256
 // key, the 32 raw bytes of an Ed25519 one
@@ -20048,9 +19847,7 @@ class ListLinks {
     if (!isBlock(stored, list, block)) {
       throw damagedPeriods(`block ${block} of ${list.folder}`);
     }
-    this.#blocks.set(block, stored.entries);
-    trimOldest(this.#blocks, LINK_BLOCKS);
-    return stored.entries;
+    return remember(this.#blocks, block, stored.entries, LINK_BLOCKS);
   }
 
   async at(seq) {
@@ -20116,12 +19913,6 @@ class ListTree {
     return { folder, name: `${number}.json` };
   }
 
-  #remember(key, page) {
-    this.#pages.delete(key);
-    this.#pages.set(key, page);
-    trimOldest(this.#pages, TREE_CACHE);
-  }
-
   // A cached page is shared: a change copies it first
   async #page(height, number) {
     const key = `${height}:${number}`;
@@ -20133,14 +19924,13 @@ class ListTree {
     if (!isTreePage(page, height)) {
       throw damagedPeriods(`tree page ${height}/${number}`);
     }
-    this.#remember(key, page);
-    return page;
+    return remember(this.#pages, key, page, TREE_CACHE);
   }
 
   async #save(height, number, page) {
     const { folder, name } = this.#location(height, number);
     await writeJsonState(this.#files, folder, name, page);
-    this.#remember(`${height}:${number}`, page);
+    remember(this.#pages, `${height}:${number}`, page, TREE_CACHE);
   }
 
   #indexLocation(slot) {
@@ -20373,7 +20163,7 @@ const CHECK_FIELDS = Object.keys(checkState(blankCheck('')));
 // The periods made again, the scan of list folders, then the records
 const CHECK_PHASES = ['replay', 'stray', 'records'];
 
-const isPeriodStart = (value) => Number.isSafeInteger(value) && value >= -1;
+const isPeriodStart = (value) => isIntegerInRange(value, -1);
 
 const isLeafUpdate = (item) =>
   hasExactKeys(item, ['index', 'slot', 'seq', 'hash']) &&
@@ -20818,9 +20608,7 @@ class PeriodChain {
       throw damagedPeriods(`record block ${block}`);
     }
     const records = stored ?? [];
-    blocks.set(block, records);
-    trimOldest(blocks, LINK_BLOCKS);
-    return records;
+    return remember(blocks, block, records, LINK_BLOCKS);
   }
 
   async #readRecord(seq, blocks) {
@@ -21026,8 +20814,7 @@ class PeriodChain {
       const { seq, hash } = entry;
       return { index: await tree.index(slot), slot, seq, hash };
     };
-    for (let i = 0; i < slots.length; i += CLOSE_BATCH) {
-      const batch = slots.slice(i, i + CLOSE_BATCH);
+    for (const batch of chunksOf(slots, CLOSE_BATCH)) {
       const found = await runAll(batch.map(read));
       const updates = found.filter((update) => update !== null);
       // New lists take the next leaves in the order of slots
@@ -21468,8 +21255,7 @@ class PeriodChain {
   // nothing
   verify(options = {}) {
     const { limit = Infinity, cursor = null, signal } = options;
-    const isCount = Number.isSafeInteger(limit) && limit > 0;
-    if (limit !== Infinity && !isCount) {
+    if (limit !== Infinity && !isIntegerInRange(limit, 1)) {
       throw new TypeError('Invalid check limit');
     }
     if (cursor !== null && typeof cursor !== 'string') {
@@ -22118,11 +21904,7 @@ class DataReader {
   constructor(storage, options = {}) {
     this.#storage = options[IMMEDIATE] ?? storage;
     this.#maxReads = options.maxReads ?? CONTRACT_MAX_READS;
-    if (
-      !Number.isSafeInteger(this.#maxReads) ||
-      this.#maxReads < 1 ||
-      this.#maxReads > CONTRACT_MAX_READS
-    ) {
+    if (!isIntegerInRange(this.#maxReads, 1, CONTRACT_MAX_READS)) {
       throw new RangeError('Invalid contract read limit');
     }
     this.#access = options.access ?? null;
@@ -22943,8 +22725,7 @@ const invalidEditing = () => codedError('EPROTOCOL', 'Invalid editing request');
 const editBaseUnavailable = () =>
   goneError(codedError('ECONFLICT', 'Edit base is no longer available'));
 
-const isEditDuration = (value) =>
-  Number.isSafeInteger(value) && value > 0 && value <= EDIT_MAX_DURATION;
+const isEditDuration = (value) => isIntegerInRange(value, 1, EDIT_MAX_DURATION);
 
 const isEditEntity = (value) =>
   typeof value === 'string' && EDIT_ENTITY_NAME.test(value);
@@ -23084,7 +22865,7 @@ const checkRequest = (request) => {
   const hasSession = op === 'list' || isUuid(request.session);
   const needsDuration = op === 'register' || op === 'renew';
   const { duration } = request;
-  const isDuration = Number.isSafeInteger(duration) && duration > 0;
+  const isDuration = isIntegerInRange(duration, 1);
   if (!hasSession || (needsDuration && !isDuration)) throw invalidEditing();
 };
 
@@ -23547,10 +23328,8 @@ class EditRegistry {
   remember(id, registrations) {
     const now = this.#now();
     const live = registrations.filter((item) => item.expires > now);
-    this.#known.delete(id);
-    if (live.length === 0) return;
-    trimOldest(this.#known, EDIT_KNOWN_LIMIT - 1);
-    this.#known.set(id, live);
+    if (live.length === 0) this.#known.delete(id);
+    else remember(this.#known, id, live, EDIT_KNOWN_LIMIT);
   }
 
   attach(send) {
@@ -24143,7 +23922,7 @@ const resolverInput = (analysis) => {
   const heads = analysis.heads.map((revision) =>
     stateView(revision, analysis.states.get(revision)),
   );
-  return freezeRecord({
+  return deepFreeze({
     id: record.id,
     entity: record.entity,
     scope: record.scope,
@@ -24378,8 +24157,7 @@ const checkPageCursor = (cursor) => {
 };
 
 const checkPageLimit = (limit = CONFLICT_PAGE) => {
-  const isLimit =
-    Number.isSafeInteger(limit) && limit > 0 && limit <= CONFLICT_MAX_PAGE;
+  const isLimit = isIntegerInRange(limit, 1, CONFLICT_MAX_PAGE);
   if (!isLimit) throw new RangeError('Invalid page limit');
   return limit;
 };
@@ -24733,12 +24511,9 @@ const verifyRecordProof = async (meta, entity, options, keys) => {
   if (
     !hasExactKeys(proof, PROOF_KEYS) ||
     !isSegment(proof.keyId) ||
-    !Number.isSafeInteger(proof.version) ||
-    proof.version < 1 ||
-    !Number.isSafeInteger(proof.epoch) ||
-    proof.epoch < 0 ||
-    !Number.isSafeInteger(proof.serial) ||
-    proof.serial < 1 ||
+    !isIntegerInRange(proof.version, 1) ||
+    !isIntegerInRange(proof.epoch) ||
+    !isIntegerInRange(proof.serial, 1) ||
     (proof.parent !== null && !isDigest(proof.parent))
   ) {
     throw accessDenied();
@@ -24836,7 +24611,7 @@ const MARK_INTERVAL = 3600000;
 const DEFAULT_ABSENCE = 30 * 86400000;
 
 const checkAbsence = (absence = DEFAULT_ABSENCE) => {
-  if (!Number.isSafeInteger(absence) || absence <= 0) {
+  if (!isIntegerInRange(absence, 1)) {
     throw new RangeError('Invalid absence interval');
   }
   return absence;
@@ -25659,7 +25434,7 @@ const withTransfer = async (
 // opened its handle
 const keyedSignal = (storage, namespace, signal) => {
   const session = storage[SYNC_STORAGE].binarySession(namespace);
-  return combinedSignal(signal, session);
+  return anySignal(signal, session);
 };
 
 const missingRanges = (progress) => {
@@ -25989,9 +25764,8 @@ const FILTER_ATTEMPTS = 8;
 
 const pageSize = (limit) => {
   if (limit === undefined) return PAGE_LIMIT;
-  const isValid = Number.isInteger(limit) && limit > 0 && limit <= PAGE_LIMIT;
-  if (!isValid) throw new RangeError('Invalid sync page');
-  return limit;
+  if (isIntegerInRange(limit, 1, PAGE_LIMIT)) return limit;
+  throw new RangeError('Invalid sync page');
 };
 
 // Ids can be 1 KiB each, so their count alone does not bound their text.
@@ -27826,7 +27600,7 @@ const receiveWith = async (
     throw codedError('EPROTOCOL', 'Record revision mismatch');
   }
   signal?.throwIfAborted();
-  const grant = { ...access, signal: combinedSignal(access.signal, signal) };
+  const grant = { ...access, signal: anySignal(access.signal, signal) };
   if (message.kind === 'state' || message.kind === 'delta') {
     return receiveMutable(internals, entity, message, before, grant);
   }
@@ -27964,7 +27738,7 @@ const importPage = async (storage, records, options) => {
   const { access } = options;
   if (!access) throw accessDenied();
   const selects = selectionMatcher(checkSelection(options.selection));
-  const signal = combinedSignal(access.signal, options.signal);
+  const signal = anySignal(access.signal, options.signal);
   if (!Array.isArray(records) || records.length > PAGE_LIMIT) {
     throw codedError('ELIMIT', 'Invalid record page');
   }
@@ -28214,27 +27988,18 @@ const uploadEntry = (signal, access, prepared) => ({
 
 const limitOption = (value, preset, maximum) => {
   if (value === undefined) return preset;
-  const isLimit = Number.isSafeInteger(value) && value > 0;
-  if (isLimit && value <= maximum) return value;
+  if (isIntegerInRange(value, 1, maximum)) return value;
   throw new RangeError('Invalid storage service limit');
 };
 
 // Each grant has a share of the binary handles of the storage
-const createShares = (limit) => {
-  const counts = new Map();
+const createShares = (concurrency) => {
+  const shares = new KeyedSemaphore({ concurrency });
   return async (token, operation) => {
-    const count = counts.get(token) ?? 0;
-    if (count >= limit) {
+    if (shares.get(token)?.counter === 0) {
       throw codedError('ELIMIT', 'Binary transfer limit of the grant reached');
     }
-    counts.set(token, count + 1);
-    try {
-      return await operation();
-    } finally {
-      const left = counts.get(token) - 1;
-      if (left > 0) counts.set(token, left);
-      else counts.delete(token);
-    }
+    return shares.run(token, operation);
   };
 };
 
@@ -28378,10 +28143,7 @@ const registerStorage = (host, storage, options = {}) => {
     idle: limitOption(importIdle, IMPORT_IDLE, MAX_TIMER),
   });
   const controller = new AbortController();
-  const lifetime = combinedSignal(
-    controller.signal,
-    storage[SYNC_STORAGE].signal,
-  );
+  const lifetime = anySignal(controller.signal, storage[SYNC_STORAGE].signal);
   const sessions = new WeakMap();
   const active = new Set();
   let closing = null;
@@ -28431,15 +28193,13 @@ const registerStorage = (host, storage, options = {}) => {
     const access = permissions.use(args?.token, context);
     let session = sessions.get(access.signal);
     if (!session) {
-      session = combinedSignal(lifetime, access.signal);
+      session = anySignal(lifetime, access.signal);
       sessions.set(access.signal, session);
     }
     session.throwIfAborted();
     // The session signal outlives a call. The call signal also follows the
     // caller's cancel; releasing a grant is never skipped by a cancel
-    const signal = releasing
-      ? session
-      : combinedSignal(session, context?.signal);
+    const signal = releasing ? session : anySignal(session, context?.signal);
     signal.throwIfAborted();
     const result = await method(
       args ?? {},
@@ -29147,7 +28907,7 @@ class SyncSession {
   // A route failure keeps its status; a lost session is ENOTFOUND, which
   // the registry answers with a new registration
   async #editingCall(request, signal) {
-    const combined = combinedSignal(this.signal, signal);
+    const combined = anySignal(this.signal, signal);
     const { key, token } = this.#options;
     const nonce = createUuid();
     const tag = [this.#unit, 'editing', token, nonce];
@@ -29498,9 +29258,7 @@ class SyncSession {
     const count = RETRY_STEP;
     const step = await this.#refused.step({ source, direction, after, count });
     const { ids, cursor } = step;
-    for (let i = 0; i < ids.length; i += RETRY_IDS) {
-      await again(ids.slice(i, i + RETRY_IDS));
-    }
+    for (const batch of chunksOf(ids, RETRY_IDS)) await again(batch);
     this.#state.retry = { ...cursors, [direction]: cursor };
     await this.#saveState(this.signal);
     this.#retries.delete(direction);
@@ -29737,7 +29495,7 @@ class SyncSession {
     const ref = binaryReference(reference);
     const local = localBinaryRef(ref, options.destination);
     await this.#options.access.binary('write', local);
-    const signal = combinedSignal(this.signal, options.signal);
+    const signal = anySignal(this.signal, options.signal);
     signal.throwIfAborted();
     const { files } = this.#internals;
     const key = `sync:download:${local.namespace}:${binaryIdentity(local)}`;
@@ -29813,7 +29571,7 @@ class SyncSession {
     this.signal.throwIfAborted();
     const ref = binaryReference(reference);
     const binary = this.#storage.binary;
-    const signal = combinedSignal(this.signal, options.signal);
+    const signal = anySignal(this.signal, options.signal);
     const local = localBinaryRef(ref, options.source);
     const authorize = binaryGrant(this.#options.access, 'read', local);
     await authorize();
@@ -29909,7 +29667,7 @@ class SyncSession {
       throw codedError('ETRUST', 'Recovery needs approval');
     }
     const lifetime = this.#internals.signal;
-    const signal = combinedSignal(this.#options.access.signal, lifetime);
+    const signal = anySignal(this.#options.access.signal, lifetime);
     signal.throwIfAborted();
     this.#state.remote = null;
     this.#state.pull = null;
@@ -30579,7 +30337,7 @@ class Storage {
     this.#schema = options.schema ?? null;
     this.#validate = options.validate ?? null;
     const { maxStateBytes = MAX_STATE_BYTES } = options;
-    if (!Number.isSafeInteger(maxStateBytes) || maxStateBytes < 1) {
+    if (!isIntegerInRange(maxStateBytes, 1)) {
       throw new RangeError('Invalid state limit');
     }
     this.#stateBytes = maxStateBytes;
@@ -31040,7 +30798,7 @@ class Storage {
   // Entries of protected data wait for unlock holding nothing, then start
   // again
   async #entry(signal, attempt) {
-    const wait = combinedSignal(signal, this.#lifetime.signal);
+    const wait = anySignal(signal, this.#lifetime.signal);
     return retryUnlocked(this.#keys, wait, attempt);
   }
 
@@ -32439,10 +32197,10 @@ class Storage {
     const { signal, cursor = null, limit = RETAIN_LIMIT } = options;
     const isCursor = cursor === null || isDigest(cursor);
     if (!isCursor) return Promise.reject(new TypeError('Invalid cursor'));
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RETAIN) {
+    if (!isIntegerInRange(limit, 1, MAX_RETAIN)) {
       return Promise.reject(new RangeError('Invalid retain limit'));
     }
-    const stop = combinedSignal(signal, this.#lifetime.signal);
+    const stop = anySignal(signal, this.#lifetime.signal);
     const sweep = async () => {
       await this.#purgeEdits();
       const isCompacted = (meta) => {
@@ -32908,8 +32666,7 @@ class Storage {
         if (block !== undefined) await markEntries(block, block.entries);
       }
     };
-    for (let i = 0; i < names.length; i += MARK_BATCH) {
-      const batch = names.slice(i, i + MARK_BATCH);
+    for (const batch of chunksOf(names, MARK_BATCH)) {
       await this.#observe(() => markBlocks(batch));
     }
   }
@@ -32944,12 +32701,7 @@ class Storage {
   // Explicit schema evolution through the ordinary mutation path
   async upgrade(entityName, { from, to, transform }) {
     const entity = this.entity(entityName);
-    if (
-      !Number.isSafeInteger(from) ||
-      from < 1 ||
-      to !== entity.version ||
-      from >= to
-    ) {
+    if (!isIntegerInRange(from, 1) || to !== entity.version || from >= to) {
       throw schemaError('Upgrade must target the current schema version');
     }
     let count = 0;
@@ -32997,7 +32749,7 @@ class Storage {
   // go on during the scan. Encrypted nodes need their key: a locked store
   // waits for unlock
   async #verifyNodes(signal) {
-    const stop = combinedSignal(signal, this.#lifetime.signal);
+    const stop = anySignal(signal, this.#lifetime.signal);
     let cursor = '';
     while (cursor !== null) {
       const after = cursor;
@@ -33127,7 +32879,7 @@ class Storage {
     let fence;
     let session = null;
     let isWatched = false;
-    const active = combinedSignal(signal, access?.signal);
+    const active = anySignal(signal, access?.signal);
     try {
       if (access) {
         session = this.#keys.session;
@@ -33428,7 +33180,7 @@ const checkExecutors = (executors, target) => {
   if (typeof worker !== 'function') {
     throw new TypeError('Storage executors need a worker factory');
   }
-  if (!Number.isSafeInteger(count) || count < 1) {
+  if (!isIntegerInRange(count, 1)) {
     throw new RangeError('Invalid storage executor count');
   }
 };
@@ -33878,9 +33630,8 @@ const connectStorageOwner = async (name, options = {}) => {
   }
 
   const exchange = (type, data, transfer, timeout, outer) => {
-    const signals = [lifetime.signal, AbortSignal.timeout(timeout)];
-    if (outer) signals.push(outer);
-    const signal = AbortSignal.any(signals);
+    const expiry = AbortSignal.timeout(timeout);
+    const signal = anySignal(lifetime.signal, expiry, outer);
     signal.throwIfAborted();
     if (isTab && transfer.length > 0) {
       throw new TypeError('Storage owner transfer requires a service worker');
@@ -34045,9 +33796,7 @@ const serveIo = (platform) => {
     for (let i = 0; i < names.length; i++) {
       directory = await directory.getDirectoryHandle(names[i]);
     }
-    trimOldest(folders, IO_FOLDER_CACHE - 1);
-    folders.set(key, directory);
-    return directory;
+    return remember(folders, key, directory, IO_FOLDER_CACHE);
   };
 
   // A hidden page has let its lock go, and the owner has taken the tasks of

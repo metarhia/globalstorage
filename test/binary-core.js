@@ -852,6 +852,46 @@ test('media ranges and cancellation keep reader protection', async (t) => {
   assert.equal(await binary.evict(ref, { remoteAvailable: available }), true);
 });
 
+test('media answers a range by its form and by the size', async (t) => {
+  const binary = new BinaryStore(createMemoryFiles());
+  t.after(() => binary.close());
+  const sealed = async (bytes) => {
+    const draft = await binary.open({ namespace: 'video' });
+    if (bytes.length > 0) await draft.write(bytes, 0);
+    const ref = await draft.seal();
+    await draft.close();
+    return ref;
+  };
+  const full = await sealed(Uint8Array.of(1, 2, 3, 4, 5, 6));
+  const empty = await sealed(new Uint8Array(0));
+  const huge = '9'.repeat(400);
+  const cases = [
+    [full, 'bytes=1-3', 206, 'bytes 1-3/6'],
+    [full, ' bytes=1-3 ', 206, 'bytes 1-3/6'],
+    [full, 'Bytes=1-3', 206, 'bytes 1-3/6'],
+    [full, `bytes=4-${huge}`, 206, 'bytes 4-5/6'],
+    [full, `bytes=-${huge}`, 206, 'bytes 0-5/6'],
+    [full, 'bytes=6-', 416, 'bytes */6'],
+    [full, `bytes=${huge}-`, 416, 'bytes */6'],
+    [full, 'bytes=-0', 416, 'bytes */6'],
+    [empty, 'bytes=0-', 416, 'bytes */0'],
+    [empty, 'bytes=-1', 416, 'bytes */0'],
+    [full, 'bytes=-', 200, null],
+    [full, 'bytes=3-1', 200, null],
+    [full, 'bytes=0-1,3-4', 200, null],
+    [full, 'items=0-1', 200, null],
+  ];
+  for (const [ref, range, status, content] of cases) {
+    const request = new Request('http://localhost/media', {
+      method: 'HEAD',
+      headers: { Range: range },
+    });
+    const response = await serveMedia(binary, request, ref);
+    assert.equal(response.status, status, range);
+    assert.equal(response.headers.get('Content-Range'), content, range);
+  }
+});
+
 test('media reuses a caller reader and readers make blobs', async (t) => {
   const files = createMemoryFiles();
   const binary = new BinaryStore(files);

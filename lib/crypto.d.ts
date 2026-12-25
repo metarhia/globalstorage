@@ -28,7 +28,6 @@ export interface EncryptedEnvelope {
   frame: string;
 }
 export const KEY_PROFILES: Readonly<Record<KeyPurpose, string>>;
-export function cryptoBase64Url(data: KeyBytes): string;
 export function cryptoFromBase64Url(text: string): Uint8Array;
 /** Generates extractable Web Crypto keys with usages for the selected purpose. */
 export function generateKeys<P extends KeyPurpose>(

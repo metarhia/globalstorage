@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { bytesToBase64url } = require('metautil');
 const {
   createMemoryFiles,
   KeyStore,
@@ -10,7 +11,7 @@ const {
   verify,
   verifyKeyHistory,
 } = require('..');
-const { exportKey, cryptoBase64Url } = require('../lib/crypto.js');
+const { exportKey } = require('../lib/crypto.js');
 const keyFiles = require('./utils/keys.js');
 const { ENDORSEMENT, spkiOf, linkOf, plantVersion } = keyFiles;
 const { readKeyRecord: readRecord, writeKeyRecord: writeRecord } = keyFiles;
@@ -287,7 +288,7 @@ test('an unprotected store refuses a planted plaintext pair', async () => {
   await store.loadOrCreate('vault', 'sign');
   const planted = await generateKeys('sign');
   const pkcs8 = await exportKey(planted.privateKey, 'pkcs8');
-  const privateKey = cryptoBase64Url(pkcs8);
+  const privateKey = bytesToBase64url(pkcs8);
   await plantVersion(files, 'vault', planted, { privateKey });
   const reader = new KeyStore(files);
   await assert.rejects(reader.load('vault'), UNTRUSTED);

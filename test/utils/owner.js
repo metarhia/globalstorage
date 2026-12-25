@@ -2,6 +2,8 @@
 
 const { setTimeout: sleep } = require('node:timers/promises');
 
+const metautil = require('metautil');
+
 const { serveIo } = require('../../lib/owner.js');
 const { openOwnerFiles } = require('../../lib/fsi-browser.js');
 const { IO_PROTOCOL, ownershipOf } = require('../../lib/ownership.js');
@@ -11,15 +13,7 @@ const { MockFileHandle, MockSyncFileHandle } = require('./mock-opfs.js');
 const { installMockOpfs } = require('./mock-opfs.js');
 const { createFakeIndexedDb } = require('./fake-idb.js');
 
-const until = async (predicate, timeoutMs = 3000) => {
-  const start = Date.now();
-  for (;;) {
-    const isDone = await predicate();
-    if (isDone) return;
-    if (Date.now() - start > timeoutMs) throw new Error('Condition timed out');
-    await sleep(2);
-  }
-};
+const until = (predicate) => metautil.until(predicate, 3000, { interval: 2 });
 
 const isPending = async (promise, ms = 20) => {
   const marker = Symbol('pending');

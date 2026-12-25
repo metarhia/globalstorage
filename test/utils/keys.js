@@ -1,7 +1,8 @@
 'use strict';
 
-const { exportKey, cryptoBase64Url, sign } = require('../../lib/crypto.js');
-const { generateKeys } = require('../../lib/crypto.js');
+const { bytesToBase64url } = require('metautil');
+
+const { exportKey, generateKeys, sign } = require('../../lib/crypto.js');
 
 const ENDORSEMENT = 'gs:key-endorsement:1';
 
@@ -20,7 +21,7 @@ const writeKeyRecord = (files, record) =>
   files.write('keys', `${record.id}.json`, JSON.stringify(record));
 
 const spkiOf = async (publicKey) =>
-  cryptoBase64Url(await exportKey(publicKey, 'spki'));
+  bytesToBase64url(await exportKey(publicKey, 'spki'));
 
 const sideOf = (entry) => {
   const { version, created, publicKey } = entry;

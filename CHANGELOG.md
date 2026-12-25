@@ -238,7 +238,15 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   `open` is kept only while the store is unlocked. A repeated call of the
   function `subscribe` returns does nothing. What listeners of record views
   throw or reject with reaches the storage's `error` event
-- `metautil` is no longer a dependency
+- Metautil 6 is the only runtime dependency, for now from its branch
+  `shared-utilities`, which npm 12 installs with `--allow-git=all`. It
+  replaces the local helpers for bytes, checks, caches, signals and ranges.
+  Stored data, digests and signatures stay the same
+- The browser module imports `./metautil.js`: serve `metautil.mjs` of the same
+  Metautil under that name beside `globalstorage.mjs`. An older one, without
+  the shared utilities, fails at import
+- `serveMedia` accepts the range unit in any case, as RFC 9110 asks: `Bytes=0-1`
+  is answered with 206, it was ignored
 - A failed write no longer leaves later appends to entry lists waiting
   forever. A malformed record of a peer is refused with `EPROTOCOL` and its
   page goes on. `resolve` refuses a null value with `ESCHEMA`, `increment`

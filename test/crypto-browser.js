@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const node = require('..');
+const { importBundle } = require('./utils/bundle.js');
 
 const verifyCrypto = async (writer, reader) => {
   const { privateKey, publicKey } = await writer.generateKeys('sign');
@@ -42,14 +43,14 @@ const verifyCrypto = async (writer, reader) => {
   await assert.rejects(reader.openJson(decryptionKey, frame, context));
 };
 
-test('Node and the browser bundle cross-verify and decrypt', async () => {
-  const browser = await import('../globalstorage.mjs');
+test('Node and the browser bundle cross-verify and decrypt', async (t) => {
+  const browser = await importBundle(t);
   await verifyCrypto(node, browser);
   await verifyCrypto(browser, node);
 });
 
-test('native Ed25519 and X25519 keys interoperate across entries', async () => {
-  const browser = await import('../globalstorage.mjs');
+test('Ed25519 and X25519 keys interoperate across entries', async (t) => {
+  const browser = await importBundle(t);
   const { subtle } = globalThis.crypto;
   const signer = await node.generateKeys('ed25519');
   const raw = await node.exportKey(signer.publicKey, 'raw');
@@ -76,8 +77,8 @@ test('native Ed25519 and X25519 keys interoperate across entries', async () => {
   assert.deepEqual(left, right);
 });
 
-test('directional session keys and OAEP interoperate', async () => {
-  const browser = await import('../globalstorage.mjs');
+test('directional session keys and OAEP interoperate', async (t) => {
+  const browser = await importBundle(t);
   const alice = await node.generateKeys('agree');
   const bob = await browser.generateKeys('agree');
   const left = await node.deriveSessionKeys(

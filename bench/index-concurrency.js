@@ -16,6 +16,8 @@ const main = async () => {
   for (const path of ['/bench/index-concurrency.html', '/globalstorage.mjs']) {
     files.set(path, await readFile(join(__dirname, '..', path)));
   }
+  const metautil = require.resolve('metautil/metautil.mjs');
+  files.set('/metautil.js', await readFile(metautil));
   const finished = Promise.withResolvers();
   const server = createServer(async (req, res) => {
     const pathname = req.url.split('?')[0];

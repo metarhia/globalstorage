@@ -57,6 +57,7 @@ const createHost = (units = {}) => ({
   },
 });
 
+// Not the one of Metautil: tests mock setTimeout while they wait here
 const until = async (check, limit = 5000) => {
   const deadline = performance.now() + limit;
   while (!check()) {

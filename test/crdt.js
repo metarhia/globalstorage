@@ -16,6 +16,7 @@ const {
   isDelta,
   mutableData,
 } = require('../lib/crdt.js');
+const { importBundle } = require('./utils/bundle.js');
 
 const stamp = (time, replica = 'device-a') => ({ time, replica });
 const join = (states) => states.reduce(merge, {});
@@ -109,9 +110,9 @@ test('RGA insertion anchors at the requested equal occurrence', () => {
   ]);
 });
 
-test('Node and browser expose explicit CRDT edits beside merge', async () => {
+test('Node and browser expose explicit CRDT edits beside merge', async (t) => {
   const node = require('..');
-  const browser = await import('../globalstorage.mjs');
+  const browser = await importBundle(t);
   for (const [writer, reader] of [
     [node, browser],
     [browser, node],

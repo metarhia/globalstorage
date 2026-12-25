@@ -58,6 +58,13 @@ try {
 Use the example inside an async function in CommonJS. A runnable equivalent is
 provided in [example.js](./example.js).
 
+[Metautil](https://github.com/metarhia/metautil) 6 is the only runtime
+dependency, for now from its branch `shared-utilities`. npm 12 installs a
+dependency from Git with `--allow-git=all`. The browser module imports
+`./metautil.js`: serve `metautil.mjs` of the same Metautil under that name
+beside it, also for a Service Worker and Dedicated Workers, which have to be
+module workers.
+
 Entity declarations support a flat field map and options such as
 `{ sign: 'optional' }`. When a policy name and value also describe a field
 type, the flat field declaration takes precedence. Use an explicit `fields`
@@ -1995,9 +2002,9 @@ or signatures by every receiver, which would change the trust model.
 
 ## Development
 
-Run `npm ci`, `npm run build` and `npm test` from the checkout. The build
-regenerates the browser module from the shared source. Node.js 22 or later is
-required.
+Run `npm ci --allow-git=all`, `npm run build` and `npm test` from the
+checkout. The build regenerates the browser module from the shared source.
+Node.js 22 or later is required.
 
 ## Contributors
 
