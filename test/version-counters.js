@@ -60,9 +60,9 @@ const edit = async (db, id, index, step, next) => {
     await db.merge(id, heads[0], heads[1]);
     return;
   }
-  const options = heads.length > 1 ? { parents: heads } : {};
   const changes = { [`r${index}`]: step, shared: next(4) };
-  await db.update(id, changes, options);
+  if (heads.length > 1) await db.set(id, changes, { parents: heads });
+  else await db.update(id, changes);
 };
 
 test('an evicted replica never reuses its own dots', async (t) => {

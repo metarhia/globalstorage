@@ -756,7 +756,7 @@ test('a cut that only the sender has refuses no heads', async (t) => {
   // It merges them, and an old head comes back beside the merge
   const heads = await compacted.heads(id);
   assert.equal(heads.length, 2);
-  await compacted.update(id, { n: 6 }, { parents: heads });
+  await compacted.set(id, { n: 6 }, { parents: heads });
   await move(late, compacted);
   assert.equal((await compacted.heads(id)).length, 2);
   await move(compacted, full);
@@ -785,7 +785,7 @@ test('merges with a late branch leave a bounded history bounded', async (t) => {
     // A device that lags edits an old revision, then the two are merged
     if (line.length > 15) {
       await db.update(id, { b: ++n }, { parents: [line.at(-15)] });
-      await db.update(id, { a: ++n }, { parents: await db.heads(id) });
+      await db.set(id, { a: ++n }, { parents: await db.heads(id) });
       line = line.concat(await db.heads(id));
     }
     await db.retain();

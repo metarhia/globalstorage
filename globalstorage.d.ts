@@ -319,6 +319,10 @@ export interface StorageOptions {
    * `ELOCKED`.
    */
   signer?: (Signer | KeySigner) & { epoch?: number; version?: number };
+  /**
+   * The public key of a signer this storage accepts, or null: his signatures
+   * then do not count, and a version without any other is `EACCESS`.
+   */
   resolveSigner?: (
     id: string,
     version: number,
@@ -401,14 +405,28 @@ export interface RecordMeta extends Omit<Snapshot, 'data'> {
   deleted: boolean;
   checksum: string;
   encrypted: string | null;
-  proof?: {
-    keyId: string;
-    version: number;
-    epoch: number;
-    serial: number;
-    parent: string | null;
-    signature: string;
-  };
+  /** The only signature of the record; it names all heads. */
+  proof?: RecordProof;
+  /**
+   * Instead of `proof`, when versions made apart compete and nobody has
+   * signed them together, or when several people signed the same version: each
+   * signature with the heads it names, 16 at most. A head that no part names
+   * is not signed.
+   */
+  proofs?: {
+    heads: string[];
+    schema: number;
+    deleted: boolean;
+    proof: RecordProof;
+  }[];
+}
+export interface RecordProof {
+  keyId: string;
+  version: number;
+  epoch: number;
+  serial: number;
+  parent: string | null;
+  signature: string;
 }
 export interface MutationOptions {
   /**
@@ -422,6 +440,10 @@ export interface MutationOptions {
   entity?: string;
   scope?: string;
   revision?: string | null;
+  /**
+   * Published revisions a versioned write follows. An `update` takes one that
+   * holds a value; over several it is `ECONFLICT`, `set` writes the whole value.
+   */
   parents?: string[];
   /**
    * This replica's edit session of the record (`session.session`): a
@@ -431,6 +453,10 @@ export interface MutationOptions {
   edit?: string;
   /** `local`, or the collection's policy; anything else is `ESCHEMA`. */
   sync?: SyncPolicy;
+  /**
+   * Signs the record. No conflict policy runs under a signature: a signed
+   * write with `edit` never takes in a concurrent change, both heads stay.
+   */
   sign?: boolean;
   signal?: AbortSignal;
 }
@@ -558,8 +584,9 @@ export class Storage {
     options?: MutationOptions,
   ): Promise<string | false>;
   /**
-   * Drops a record from this replica. `EINVALID` for a record that a change
-   * list names: a storage with period hashes keeps those.
+   * Drops a record from this replica, also one whose signature is no longer
+   * accepted: a session then takes the version it refused. `EINVALID` for a
+   * record that a change list names: a storage with period hashes keeps those.
    */
   evict(
     id: string,
@@ -731,9 +758,12 @@ export class Storage {
   invocations(contract: string): EntryLog;
   usage(options?: { signal?: AbortSignal }): Promise<StorageUsage>;
   /**
-   * Reads every stored revision node and reports the first that is
-   * damaged or a missing head. Encrypted nodes wait for unlock, cancelled
-   * by `signal`.
+   * Reads every stored revision node and checks the signatures of every
+   * record that has or needs one. Reports the first damaged node, missing
+   * head, record without an accepted signature, or versioned or signed
+   * record of a collection that the schema lacks. Bodies of mutable and
+   * immutable records are left to their reads. Encrypted nodes wait for
+   * unlock, cancelled by `signal`.
    */
   validate(options?: {
     signal?: AbortSignal;

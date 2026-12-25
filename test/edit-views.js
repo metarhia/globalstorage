@@ -440,3 +440,34 @@ test('a field rebuilt after a save emits one change', async (t) => {
   assert.equal(kept.shown.length, taken.size);
   assert.deepEqual(kept.view.a, { x: 1, y: 2 });
 });
+
+test('edits during a save that conflicts stay on what it wrote', async (t) => {
+  const { db, id, view } = await expired(t, 'Page');
+  await db.update(id, { title: 'c' });
+  await db.retain();
+  const saving = view.save();
+  view.body = 'late';
+  await saving;
+  assert.equal((await db.heads(id)).length, 2);
+  // The session expires again before the pending edit is saved
+  t.mock.timers.setTime(Date.now() + EDIT_DURATION * 2);
+  await db.retain();
+  assert.deepEqual(db.editing(id), []);
+  await assert.rejects(view.save(), { code: 'ECONFLICT' });
+  const { key } = await view.conflict();
+  const value = { title: 'd', body: 'x' };
+  assert.ok(await db.resolve(id, { key, strategy: 'manual', value }));
+  await view.save();
+  assert.deepEqual(await db.get(id), { title: 'd', body: 'late' });
+});
+
+test('a view starts no edit on competing heads', async (t) => {
+  const { db, id, view } = await expired(t, 'Page');
+  await db.update(id, { title: 'c' });
+  await view.save();
+  const change = () => {
+    view.body = 'late';
+  };
+  assert.throws(change, { code: 'ECONFLICT' });
+  assert.deepEqual(view.delta(), {});
+});

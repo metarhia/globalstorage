@@ -276,6 +276,7 @@ test('write paths reach the registry only by their session', async () => {
     '#purgeEdits:purge',
     // The edit API itself
     '#openEdit:open',
+    '[OPEN_VIEW_EDIT]:own',
     '[OPEN_VIEW_EDIT]:advance',
     'editing:editing',
     '#editingChanged:editing',
@@ -493,7 +494,8 @@ const editedFrontier = async (change) => {
   const base = session.base;
   await first.close();
   const frontier = JSON.parse(await files.read('state', 'frontier.json'));
-  assert.deepEqual(frontier.edit, { session: session.session, base });
+  const edit = { session: session.session, base, authored: null };
+  assert.deepEqual(frontier.edit, edit);
   change(frontier);
   await files.write('state', 'frontier.json', JSON.stringify(frontier));
   return { files, id, session, base };
@@ -550,7 +552,7 @@ test('a frontier edit cannot move a session to an older node', async (t) => {
   await first.close();
   // The frontier names the other unreleased session and a stored old node
   const frontier = JSON.parse(await files.read('state', 'frontier.json'));
-  frontier.edit = { session: other.session, base: old };
+  frontier.edit = { session: other.session, base: old, authored: null };
   await files.write('state', 'frontier.json', JSON.stringify(frontier));
   const { db, errors } = await reopen(t, files);
   assert.deepEqual(

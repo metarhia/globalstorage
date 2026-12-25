@@ -637,7 +637,7 @@ test('authority versions are adopted and fenced', async (t) => {
   assert.deepEqual(await b.get(id), { owner: 'third' });
 });
 
-test('concurrent signed versions are refused', async (t) => {
+test('concurrent signed versions compete', async (t) => {
   const aliceKeys = await generateKeys('sign');
   const bobKeys = await generateKeys('sign');
   const alice = { keyId: 'alice', ...aliceKeys };
@@ -660,13 +660,19 @@ test('concurrent signed versions are refused', async (t) => {
   assert.deepEqual(await a.get(id), { n: 2 });
   await a.update(id, { n: 3 });
   await b.update(id, { n: 4 });
-  const before = await b.metadata(id);
-  await assert.rejects(move(a, b), {
-    code: 'EACCESS',
-    message: 'Signed versions are concurrent',
-  });
-  assert.deepEqual(await b.metadata(id), before);
-  assert.equal((await b.describeHistory(id)).order.length, 3);
+  await move(a, b);
+  const { heads, proof, proofs } = await b.metadata(id);
+  assert.equal(heads.length, 2);
+  assert.equal(proof, undefined);
+  const signatures = proofs.map((part) => [
+    part.proof.keyId,
+    part.heads.length,
+  ]);
+  assert.deepEqual(signatures.sort(), [
+    ['alice', 1],
+    ['bob', 1],
+  ]);
+  assert.equal((await b.describeHistory(id)).order.length, 4);
 });
 
 test('a tampered delta version is corrupt on read', async (t) => {

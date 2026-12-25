@@ -461,10 +461,12 @@ const cutKeyframe = async (offer, parent, depth, count, cut = parent) => {
 };
 
 // The proof a peer has beside an offer, made by a signer both trust
-const proofOf = (message, signer) => {
+const proofOf = async (message, signer) => {
   const plan = { origin: 'local' };
   const options = { signer: keySigner(signer) };
-  return recordProof(message, { sign: 'required' }, null, plan, options);
+  const entity = { sign: 'required' };
+  const { proof } = await recordProof(message, entity, null, plan, options);
+  return proof;
 };
 
 test('a received cut leaves the stored history in place', async (t) => {
@@ -573,7 +575,7 @@ test('a local revision under a received cut keeps its history', async (t) => {
   await twin.update(id, { count: 4 });
   const [next] = await twin.heads(id);
   await receiveNext(storage, await cutKeyframe(offer, next, 5, 5));
-  const change = storage.update(id, { count: 4 }, { parents: offer.heads });
+  const change = storage.set(id, { count: 4 }, { parents: offer.heads });
   await assert.rejects(change, { code: 'ECONFLICT' });
   await move(twin, storage);
   await other.update(id, { count: 9 });
@@ -761,10 +763,10 @@ test('no change is made below a received keyframe', async (t) => {
     const [next] = await twin.heads(id);
     await receiveNext(db, await cutKeyframe(offer, next, depth, 50));
     const parents = offer.heads;
-    const edit = db.update(id, { count: 4 }, { parents });
+    const edit = db.set(id, { count: 4 }, { parents });
     await assert.rejects(edit, { code: 'ECONFLICT' });
     // Any other edit works, and the record still travels
-    await db.update(id, { count: 5 }, { parents });
+    await db.set(id, { count: 5 }, { parents });
     const { order, incomplete } = await db.describeHistory(id);
     assert.equal(order.length, 6);
     assert.equal(incomplete, false);
@@ -803,7 +805,7 @@ const forgeAbove = async (db, twin, id, offset, change) => {
 test('no forged keyframe detaches the history of a later edit', async (t) => {
   const changes = {
     delete: (id, parents) => (db) => db.delete(id, { parents }),
-    update: (id, parents) => (db) => db.update(id, { count: 9 }, { parents }),
+    update: (id, parents) => (db) => db.set(id, { count: 9 }, { parents }),
   };
   for (const retention of ['full', 'bounded']) {
     for (const [name, changeOf] of Object.entries(changes)) {
@@ -926,7 +928,7 @@ test('a false depth above a revision stops no replica', async (t) => {
     for (const storage of [node, device]) {
       assert.deepEqual(await storage.heads(id), heads);
     }
-    await device.update(id, { count: 9 }, { parents: heads });
+    await device.set(id, { count: 9 }, { parents: heads });
     await moveAll(device, node);
     await moveAll(node, fresh);
     for (const storage of all) {
@@ -980,7 +982,7 @@ test('a received depth moves no bound of another head', async (t) => {
   const { order } = await db.describeHistory(id);
   for (const hash of before) assert.ok(order.includes(hash));
   await db.compact(id);
-  await db.update(id, { count: 9 }, { parents: await db.heads(id) });
+  await db.set(id, { count: 9 }, { parents: await db.heads(id) });
   await db.retain();
   const left = await db.describeHistory(id);
   assert.ok(left.order.includes(offer.heads[0]));
@@ -1121,7 +1123,7 @@ test('a head sent again below a keyframe keeps its history', async (t) => {
     assert.equal(order.length, 8, retention);
     await move(db, fresh);
     assert.deepEqual((await fresh.describeHistory(id)).order, order);
-    await db.update(id, { count: 9 }, { parents: heads });
+    await db.set(id, { count: 9 }, { parents: heads });
     await db.retain();
     assert.equal((await db.describeHistory(id)).order.length, 9);
   }

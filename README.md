@@ -1178,14 +1178,18 @@ In the browser, attached I/O workers write fragments in place through
 `FileSystemSyncAccessHandle`; the owner itself writes through
 `createWritable`.
 
-Use a collection's encryption, signing and authority options to establish
-its publication policy. The KeyStore manages named key versions. What a node
-holds is proven by its period hashes and change lists above.
-`validate({ signal })` reads every stored revision node of every versioned
-record, heads and history alike: a node that does not match its hash, or a
-missing head, makes the result `valid: false` with a `reason` naming the
-record. Encrypted nodes are read with their key, so on a locked store this
-waits for unlock, cancelled by `signal`.
+Use a collection's encryption, signing and authority options to establish its
+publication policy. The KeyStore manages named key versions. What a node holds
+is proven by its period hashes and change lists above. `validate({ signal })`
+reads every stored revision node of every versioned record, heads and history
+alike, and checks the signatures of every record that has or needs one: a node
+that does not match its hash, a missing head, a record without an accepted
+signature, or a versioned or signed record of a collection that the schema lacks
+makes the result `valid: false`. It stops at the first one, and `reason` names
+the record. The body of a mutable or immutable record is not checked here but by
+each read of it: an encrypted one is not opened, and one without a signature is
+not read at all. Encrypted nodes are read with their key, so on a locked store
+this waits for unlock, cancelled by `signal`.
 
 `storage.audit(data, { scope, operation })` keeps an application event as
 an entry of the system list `audit` in `scope` (default `default`) and
@@ -1406,8 +1410,8 @@ from `Permissions` after authenticating the connection. Clients use
 grant and record formats. Local-only records remain on their installation.
 Each acknowledged import saves the remote journal position with the local
 outbound cursor. An authenticated restore that moves backward reconciles the
-eligible inventory in both directions. A changed identity or conflicting
-signed history suspends synchronization for manual recovery.
+eligible inventory in both directions. A changed identity suspends
+synchronization for manual recovery.
 
 For a Metacom host, use a build with the route removal and cancellation
 support in [Metacom #573](https://github.com/metarhia/metacom/pull/573).
@@ -1741,11 +1745,32 @@ only as far as the bounded search of one message reaches.
 
 With an `authority`, only that key writes, and its signed heads replace the
 receiver's when their clocks have seen every local head; a concurrent or
-stale authority state is `EACCESS` and changes nothing. Other signed records
-adopt only a successor of the local state: concurrent signed versions are
-`EACCESS` and change nothing. A `resolveSigner` callback receives the
-record metadata and must not derive a public key from it: that would let a
-message claim the authority.
+stale authority state is `EACCESS` and changes nothing. In other signed records
+concurrent versions compete (see
+[Conflicts and signatures](#conflicts-and-signatures)).
+
+Each signature of an authority has a higher `serial` than the one before. Who
+holds its key can name the highest there is, 9007199254740991: every replica
+takes that state as the last, and each later write is refused with `ELIMIT`
+where it is made. The key can also delete or change any record of the
+collection, so guard it as the collection itself.
+
+A `resolveSigner` callback answers with the public key of a signer it accepts,
+or with null for one it does not know. It receives the record metadata and must
+not derive a public key from it: that would let a message claim the authority. A
+signed write asks it for its own signature too and is `EACCESS` when that one is
+not accepted. An open does not ask it, so a storage opens whatever happened to a
+key: each read of a record checks its signatures, and `validate()` those of the
+whole storage. A version that only a refused key has signed cannot be read
+(`EACCESS`), and a query or an export that meets it fails. Nor does it take a
+successor: a pull refuses the next version with `EACCESS` and lists it, also one
+signed by an accepted key. The way out is `storage.evict` with a
+`remoteAvailable`, which does not check the signature: the next session, or
+`sync.retry()`, then takes a version that was refused as a new device does.
+`sync.confirmed` answers false while the uplink has a newer version than this
+one, so here the application decides by itself. When a member leaves, better go
+on accepting his key for what he signed before, and take away his right to write
+instead.
 
 Content grants, with field rules or a read filter, never receive versioned
 records; an export page skips them and sends the rest.
@@ -1953,23 +1978,29 @@ await session.renew();
 await session.release();
 ```
 
-A session is durable at once in `edits/`. Its `base` is the record's heads
-(`[]` for a new versioned record, with `entity` and `scope` given to
-`edit`), or null for a mutable record. A write with `{ edit }` takes the
-base as its parents: when the heads moved meanwhile it branches, and the
-collection's policy reconciles the two heads in the same write. The base
-then moves to the new head and the session renews. It moves with the commit
-even when its file cannot be written (reported as `error`), and an open
-after a crash between the commit and that file finds the move; a move naming
-nodes the record does not hold, or malformed, is ignored and reported as
-`error`. Retention keeps the base until release or expiry; a write whose
-base is gone rejects with `ECONFLICT` ('Edit base is no longer available')
-and writes nothing, so the draft stays with the caller. `duration` defaults
-to 10 minutes and is at most one hour (`RangeError`); `renew()` extends it.
-Expiry ends a session, local or remote, whichever process opened it: the
-next `retain()` sweep drops it, as does `edit()` when the storage holds
-1,024 local sessions, before it refuses with `ELIMIT`. A write through a
-dropped session is a `TypeError` ('Unknown edit session').
+A session is durable at once in `edits/`. Its `base` is the record's heads (`[]`
+for a new versioned record, with `entity` and `scope` given to `edit`), or null
+for a mutable record. A write with `{ edit }` takes the base as its parents:
+when the heads moved meanwhile it branches, and the collection's policy
+reconciles the two heads in the same write, unless the write is signed (see
+[Conflicts and signatures](#conflicts-and-signatures)). The base then moves to
+the new head and the session renews. It moves with the commit even when its file
+cannot be written (reported as `error`), and an open after a crash between the
+commit and that file finds the move; a move naming nodes the record does not
+hold, or malformed, is ignored and reported as `error`. Retention keeps the base
+until release or expiry; a write whose base is gone rejects with `ECONFLICT`
+('Edit base is no longer available') and writes nothing, so the draft stays with
+the caller. An `update` changes one version: in a session opened on competing
+heads, or on a record that was not there, it rejects with `ECONFLICT`, since it
+would drop every field it does not name. Resolve the conflict and open a new
+session, since this one stays on the versions it was opened on, or write the
+whole value with `set`: after a resolution that conflicts with it. The same
+holds for an `update` with several `parents`. `duration` defaults to 10 minutes
+and is at most one hour (`RangeError`); `renew()` extends it. Expiry ends a
+session, local or remote, whichever process opened it: the next `retain()` sweep
+drops it, as does `edit()` when the storage holds 1,024 local sessions, before
+it refuses with `ELIMIT`. A write through a dropped session is a `TypeError`
+('Unknown edit session').
 
 `set`, `update`, `delete`, `merge` and `resolve` without `edit` are atomic:
 they read and write their base under one lock, so they need no session.
@@ -2008,23 +2039,23 @@ registrations per replica and record, 64 per replica and 4,096 in all.
 
 A versioned record view edits through a session on the heads it shows when a
 change starts its pending edits, and `save()` writes with it: a compatible
-concurrent change merges, an incompatible one leaves the view conflicted.
-Edits in the second half of the session renew it; a save on an expired or
-released session opens one again on the base of the pending edits, so a
-concurrent change to the same field still conflicts. When that base is gone,
-the save rejects with `ECONFLICT` ('Edit base is no longer available') and
-keeps the edits: read them with `delta()` and apply them to a new view. An
-edit made while a save is in flight builds on what that save wrote, unless a
-concurrent change that landed after it changed one of its paths: then it
-keeps the heads the view showed then as its base, so that change still
-conflicts with it. Paths compare as conflict paths do, objects per field.
-A view's saves run one after another: each takes the pending edits, base and
-session when the saves before it settled, failed ones included, and those
-still queued when the view is disposed reject with `ECLOSED` unwritten. A
-save on a locked or disposed view queues behind none: it rejects at once.
+concurrent change merges, an incompatible one leaves the view conflicted. Edits
+in the second half of the session renew it; a save on an expired or released
+session opens one again on the base of the pending edits, so a concurrent change
+to the same field still conflicts. When that base is gone, the save rejects with
+`ECONFLICT` ('Edit base is no longer available') and keeps the edits: read them
+with `delta()` and apply them to a new view. An edit made while a save is in
+flight builds on what that save wrote, unless a concurrent change that landed
+after it changed one of its paths: then it keeps the heads the view showed then
+as its base, so that change still conflicts with it. A conflicted view starts no
+edit: assigning a field throws `ECONFLICT` until the conflict is resolved, and
+edits already pending stay. Paths compare as conflict paths do, objects per
+field. A view's saves run one after another: each takes the pending edits, base
+and session when the saves before it settled, failed ones included, and those
+still queued when the view is disposed reject with `ECLOSED` unwritten. A save
+on a locked or disposed view queues behind none: it rejects at once.
 `view.reserve()` reserves the record and `view.conflict()` describes its
-conflict; `dispose()` releases both. Mutable views keep their revision
-check.
+conflict; `dispose()` releases both. Mutable views keep their revision check.
 
 ### Conflicts
 
@@ -2080,9 +2111,63 @@ lock; an edit write whose resolver or validator ran while another write of
 the same record committed starts again from the current state, up to 8
 times, before it rejects with `ECONFLICT`.
 
-Concurrent signed versions are still refused with `EACCESS`, under
-`snapshot` and `history` alike. Keeping them would need per-version proofs
-or signatures by every receiver, which would change the trust model.
+### Conflicts and signatures
+
+A signature covers only what its signer provided. A write is signed when it
+has `{ sign: true }`, when the entity has `sign: 'required'` or an
+`authority`, or when the record already has a signature. No policy runs
+under a signature: a signed write with an edit session whose base is behind
+leaves both heads, also when their states are equal or a resolver is
+registered, and an import never joins heads when the stored record or the
+offered one is signed: versions that people made apart on two devices compete,
+whether both signed or one. The person who saw both versions resolves them:
+
+```js
+const { key, heads } = await storage.conflict(id);
+const value = { ...heads[0].value, title: 'Agreed' };
+await storage.resolve(id, { key, strategy: 'manual', value, sign: true });
+```
+
+`resolve` and `merge` name the versions they join, so the caller answers for
+the result. Both sign it when the record already has a signature and take
+`sign: true` otherwise. When the policy has joined an earlier save of the
+session without a signature, a signed save starts from the session's own
+version before that join, and the conflict shows the difference; a new
+session, or a record view that has shown the joined value, starts from it.
+
+While heads compete, each keeps the signatures it came with, and a write signs
+only the version it makes. The metadata then has `proofs`, a list of `{ heads,
+schema, deleted, proof }`, in place of `proof`; a head that no part names has no
+signature. In a `history` collection two people who make the same change make
+the same version: both sign it, and `proofs` names both, also when it is the
+only head. One signature names 16 heads at most, and a record has 256
+signatures at most; an offer beyond that is refused with `EACCESS`.
+
+The signers of a version are the keys in the parts that name its head, each of
+which vouches for that version by itself. Only signatures whose key is accepted
+count: those of a member who left, or of one not known on this device yet, are
+left out of the metadata and of what is stored next. So nobody can take a
+version away by signing it too: it stays readable and writable while one of its
+signatures is accepted. `EACCESS` is the answer to a version that has
+signatures and none accepted, and to an invalid signature of an accepted key.
+With `sign: 'required'` every head needs one accepted signature, whoever gave
+it, and an offer that lacks any is refused with `EACCESS`.
+
+A signature that was left out does not go on from here: a node that does not
+know a new member yet drops his signature for every device behind it, without a
+refusal to him, and gets it only with the next change of the record. Make a new
+key known to the nodes first.
+
+A resolution is signed as one version: it has `proof` again and replaces the
+others on every replica. A device without a signer shows such a conflict and
+cannot resolve it (`EACCESS`). A signed version goes only under a signature: an
+unsigned one that claims to follow it is refused with `EACCESS`, and an offer
+without the signature takes none away. An `authority` signs all heads itself,
+and its concurrent states are refused. A signed `update` without `edit`,
+`parents` or `revision` changes the value stored at that moment, whoever wrote
+it, and signs the result: name the `revision` the user has seen. In a mutable
+record concurrent fields are one state by design, and a signature covers that
+whole state: keep content that people sign in versioned records.
 
 ## Development
 

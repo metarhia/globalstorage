@@ -129,6 +129,8 @@ export interface ResolveOptions {
   value?: unknown;
   /** The registered resolver for `custom`. */
   resolver?: string;
+  /** Signs the result; a record with a signature is signed without it. */
+  sign?: boolean;
   signal?: AbortSignal;
 }
 

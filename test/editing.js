@@ -113,6 +113,7 @@ test('An edit session is a durable local registration', async () => {
     scope: 'global',
     replica: DEVICE,
     base: [hash(1)],
+    authored: null,
     started: 1000,
     expires: 6000,
     duration: 5000,
@@ -138,6 +139,7 @@ test('An edit session is a durable local registration', async () => {
     entity: 'Draft',
     scope: 'global',
     base: [hash(1)],
+    authored: null,
   });
   const tooLong = { duration: EDIT_MAX_DURATION + 1 };
   await assert.rejects(registry.open(draft(), tooLong), RangeError);
@@ -269,7 +271,7 @@ test('A base is kept until release or expiry, revoking nothing', async () => {
   // Renewal protects the base again; a write moves it
   await first.renew();
   assert.deepEqual(registry.bases('doc'), [hash(1)]);
-  await registry.advance(first.session, 'doc', [hash(4)]);
+  await registry.advance(first.session, 'doc', [hash(4)], null);
   assert.deepEqual(first.base, [hash(4)]);
   assert.deepEqual(registry.bases('doc'), [hash(4)]);
   assert.equal(first.expires, now() + 1000);
@@ -439,7 +441,8 @@ test('A foreign reservation never refuses or delays this replica', async () => {
 
   // A write reaches only its own session, which says nothing of others
   const own = client.registry.own(mine.session, 'doc');
-  assert.deepEqual(Object.keys(own).sort(), ['base', 'entity', 'id', 'scope']);
+  const known = ['authored', 'base', 'entity', 'id', 'scope'];
+  assert.deepEqual(Object.keys(own).sort(), known);
   assert.throws(() => client.registry.own(theirs.session, 'doc'), TypeError);
   assert.throws(() => server.registry.own(theirs.session, 'doc'), TypeError);
   const parents = await editParents(
@@ -452,7 +455,7 @@ test('A foreign reservation never refuses or delays this replica', async () => {
 
   // Retention keeps more for the foreign base and nothing else changes
   assert.deepEqual(server.registry.bases('doc'), [hash(1)]);
-  await client.registry.advance(mine.session, 'doc', [hash(2)]);
+  await client.registry.advance(mine.session, 'doc', [hash(2)], null);
   await setTimeout(5);
   assert.deepEqual(server.registry.bases('doc'), [hash(1), hash(2)]);
   assert.equal(mine.remote, 'acknowledged');
@@ -648,7 +651,7 @@ test('No lock is held across a remote call or the records lock', async () => {
   await other.renew();
   assert.deepEqual(registry.bases('doc'), [hash(1)]);
   await files.lock('records', 'exclusive', async () => {
-    await registry.advance(other.session, 'doc', [hash(5)]);
+    await registry.advance(other.session, 'doc', [hash(5)], null);
     assert.deepEqual(registry.own(other.session, 'doc').base, [hash(5)]);
   });
   await other.release();
@@ -715,7 +718,7 @@ test('Sends behind a hung one join a single waiting send', async () => {
   const session = await client.registry.open(draft());
   await eventually(() => calls === 1);
   for (let i = 0; i < 100; i++) {
-    await client.registry.advance(session.session, 'doc', [hash(i + 10)]);
+    await client.registry.advance(session.session, 'doc', [hash(i + 10)], null);
     await session.renew();
   }
   end();

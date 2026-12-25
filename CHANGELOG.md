@@ -836,6 +836,14 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   `staging/` at the next open, with the rest of the staging
 - Pass the local history once when an import publishes: a walk of more than
   4,096 steps was made up to three more times, also for one new revision
+- Keep both heads when a signed edit meets a concurrent change. The policy
+  of the collection joined them, so a signature covered a change its signer
+  had not seen. It no longer runs under a signature: for a write with
+  `sign: true`, of an entity with `sign: 'required'` or of a record signed
+  before, equal states and a custom resolver included, nor for an import into
+  a signed record. A signed save after an unsigned one that the policy joined
+  starts from the session's own version. `resolve` takes `sign: true`. Files
+  in `edits/` have a new field, `authored`
 - Refuse versions of a versioned `snapshot` collection with `EACCESS` under a
   grant whose `replica` is not the id of a storage: nothing checked what their
   clocks claimed to have seen, so a client could replace an edit of another
@@ -892,6 +900,28 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Name the reason when a lookup in a list copy finds a damaged entry, ignore a
   service file whose whole name is `.json`, and drop the repeats of a grow-only
   set in an invalid state when it is merged
+- Refuse an `update` over competing heads, or on a version without a value,
+  with `ECONFLICT`: in an edit session opened on a conflict and with several
+  `parents` it dropped every field it did not name, and could sign the result.
+  `set` writes the whole value. A conflicted record view starts no edit, and
+  edits made during a save that conflicts stay on the version it wrote
+- Keep signed versions that people made apart as competing heads, under
+  `snapshot` and `history`, whether both are signed or one. Each side refused
+  the other with `EACCESS`, and the two devices stayed apart. A write signs only
+  the version it makes: while heads compete, the metadata and the messages have
+  `proofs`, a list of `{ heads, schema, deleted, proof }`, in place of `proof`.
+  Two people who sign the same version are both named, and a key that is not
+  accepted takes away its own signature alone. An unsigned version still cannot
+  replace a signed one
+- Open a storage whose last record has a signature that is no longer accepted,
+  as after its key was withdrawn: `open()` failed with `EACCESS`. Reads of the
+  record still do, and `validate()` names a record without an accepted
+  signature, and a signed one of a collection that the schema lacks. A pull that
+  brings the next version lists its refusal, where it stopped for good, and
+  `evict` takes such a record away, so that the version can come. A signed write
+  checks its own signature before it is stored, and a member can no longer end
+  the signatures of others by naming the highest `serial` in his own; a write
+  after the highest of an `authority` is `ELIMIT`
 - List a refused record once for each session: one that a peer of
   `sync.exchange()` took left the list although the uplink had refused it. A
   dismissed push refusal stays in its file, out of the list, so that the

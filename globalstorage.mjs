@@ -5433,8 +5433,9 @@ const RECORD_SCAN_BATCH = 8;
 const RECENT_NODES = 32;
 
 const recordMetaOf = (fields) => {
-  const proof =
-    fields.proof === undefined ? {} : { proof: copyJson(fields.proof) };
+  const signed = {};
+  if (fields.proof !== undefined) signed.proof = copyJson(fields.proof);
+  if (fields.proofs !== undefined) signed.proofs = copyJson(fields.proofs);
   return {
     id: fields.id,
     entity: fields.entity,
@@ -5447,7 +5448,7 @@ const recordMetaOf = (fields) => {
     heads: fields.heads?.slice() ?? [],
     sync: fields.sync,
     encrypted: fields.encrypted ?? null,
-    ...proof,
+    ...signed,
     checksum: fields.checksum ?? '',
   };
 };
@@ -5553,6 +5554,9 @@ const checkMeta = (meta, id) => {
   }
   if (meta.proof !== undefined && !isPlainObject(meta.proof)) {
     throw corrupted(id, 'signed proof');
+  }
+  if (meta.proofs !== undefined && !Array.isArray(meta.proofs)) {
+    throw corrupted(id, 'signed proofs');
   }
   if (!isDigest(checksum)) throw corrupted(id, 'checksum');
 };
@@ -5871,12 +5875,23 @@ class RecordFiles {
   }
 
   // Recovery reads without keys: an encrypted record is checked up to its
-  // envelope checksum and proof, and returned as meta only, without state
-  async inspect(id) {
+  // envelope checksum and proof, and returned as meta only, without state.
+  // With `isTrusted` the proof is left to the reads of the record
+  async inspect(id, isTrusted = false) {
     if (!isRecordId(id)) return null;
     const slot = recordSlot(id);
     const text = await this.#files.read(recordFolder(slot), `${slot}.json`);
-    return text === undefined ? null : this.#open(text, id, true);
+    return text === undefined ? null : this.#open(text, id, true, isTrusted);
+  }
+
+  // The record with its state and all signatures it has, none of them checked:
+  // enough to take it away, and for nothing else
+  async unverified(id) {
+    const cached = this.#cache.get(id);
+    if (cached) return cached.envelope;
+    const slot = recordSlot(id);
+    const text = await this.#files.read(recordFolder(slot), `${slot}.json`);
+    return text === undefined ? null : this.#open(text, id, false, true);
   }
 
   // The current metadata alone, without keys: from memory when the record
@@ -5887,7 +5902,10 @@ class RecordFiles {
     return envelope?.meta ?? null;
   }
 
-  async #open(text, id, isInspection = false) {
+  async #open(text, id, isInspection = false, isTrusted = false) {
+    const verify = isTrusted ? null : this.#verifyRecord;
+    // With the signatures that count: the check leaves out the others
+    const signedMeta = async (meta) => (verify ? verify({ meta }) : meta);
     const parsed = await parseRecord(text, id);
     const { meta, state } = parsed;
     const policy = this.#policy(meta.entity);
@@ -5903,9 +5921,7 @@ class RecordFiles {
         throw corrupted(id, 'encrypted body');
       }
       if (isInspection) {
-        const sealed = deepFreeze({ meta });
-        await this.#verifyRecord?.(sealed);
-        return sealed;
+        return deepFreeze({ meta: await signedMeta(meta) });
       }
       const { version, frame } = state;
       const access = this.#access;
@@ -5915,9 +5931,7 @@ class RecordFiles {
       stateText = undefined;
     }
     await checkRecordState(meta, value, stateText, this.#hashOf(meta.entity));
-    const envelope = deepFreeze({ meta, state: value });
-    await this.#verifyRecord?.(envelope);
-    return envelope;
+    return deepFreeze({ meta: await signedMeta(meta), state: value });
   }
 
   async createEnvelope(fields, state, text = canonicalItem(state)) {
@@ -7060,6 +7074,8 @@ class Record {
     }
     const assigned = next === undefined ? undefined : copyJson(next);
     if (this.#pending.size === 0) {
+      // Competing heads show no value to edit
+      this.#assertResolved();
       this.#baseRevision = this.#revision;
       this.#editHeads = this.#heads.slice();
       const isVersioned = this.#entity.strategy === 'versioned';
@@ -7073,7 +7089,8 @@ class Record {
 
   #noteSavingEdit(name) {
     if (!this.#savingEdit) {
-      this.#savingEdit = this.#heads.slice();
+      const isShown = !this.#isConflicted;
+      this.#savingEdit = isShown ? this.#heads.slice() : this.#editHeads;
       const shown = { ...this.#data };
       for (const [key, { value }] of this.#pending) shown[key] = value;
       this.#savingShown = shown;
@@ -7234,7 +7251,11 @@ class Record {
       this.#pending.set(name, { value });
       isRebuilt = true;
     }
-    if (!this.#rebaseNext) this.#editHeads = this.#heads.slice();
+    // Competing heads are no base: such edits stay on what the save wrote
+    if (!this.#rebaseNext) {
+      const written = this.#session?.base ?? null;
+      this.#editHeads = this.#isConflicted ? written : this.#heads.slice();
+    }
     // A rebuilt field shows another writer's change the view did not show
     if (isRebuilt) {
       this.#emit('change', { id: this.#id, revision: this.#revision });
@@ -13328,6 +13349,326 @@ class Permissions {
     return createAccess(session);
   }
 }
+
+// record-auth.js
+
+const RECORD_SIGNATURE = 'gs:record-signature:1';
+
+const PROOF_KEYS = [
+  'keyId',
+  'version',
+  'epoch',
+  'serial',
+  'parent',
+  'signature',
+];
+
+// A signature of some of the heads that compete: those its signer made, with
+// the schema and the deletion mark the record had then
+const PART_KEYS = ['heads', 'schema', 'deleted', 'proof'];
+// Each signature has a limit of its own: under a shared one a signer could
+// name so many heads that no signature of another fits beside his
+const MAX_PART_HEADS = 16;
+const MAX_PARTS = 256;
+const MAX_SERIAL = Number.MAX_SAFE_INTEGER;
+
+// The signatures of a record as parts: of all its heads, or of some
+const signedParts = (meta) => {
+  if (!meta?.proof) return meta?.proofs ?? [];
+  const { heads, schema, deleted, proof } = meta;
+  return [{ heads, schema, deleted, proof }];
+};
+
+const proofOf = ({ proof, proofs }) => {
+  if (proof) return { proof };
+  return proofs ? { proofs } : {};
+};
+
+const isSignedRecord = (meta) => signedParts(meta).length > 0;
+
+// The heads among `heads` that a signature of the record names
+const signedHeads = (meta, heads) => {
+  const named = new Set(signedParts(meta).flatMap((part) => part.heads));
+  return heads.filter((hash) => named.has(hash));
+};
+
+// Who signed which of `heads`. Two people can make the very same version, and
+// then each signature of it counts
+const signersOf = (part, heads) => {
+  const { keyId } = part.proof;
+  const named = part.heads.filter((hash) => heads.includes(hash));
+  return named.map((hash) => `${hash}:${keyId}`);
+};
+
+// The parts that say of one of `heads` what no earlier one does. The limit
+// takes only those of a head that another part names
+const partsOf = (heads, parts) => {
+  const kept = new Set();
+  const left = new Set(heads);
+  for (const part of parts) {
+    const found = part.heads.filter((hash) => left.delete(hash));
+    if (found.length > 0) kept.add(part);
+  }
+  const known = new Set();
+  for (const part of kept) {
+    for (const signer of signersOf(part, heads)) known.add(signer);
+  }
+  for (const part of parts) {
+    if (kept.size === MAX_PARTS) break;
+    const signers = signersOf(part, heads);
+    if (signers.every((signer) => known.has(signer))) continue;
+    for (const signer of signers) known.add(signer);
+    kept.add(part);
+  }
+  return [...kept];
+};
+
+// `{ proof }` for one signature of the whole record, else `{ proofs }`
+const joinedProofs = (fields, parts) => {
+  const { heads, schema, deleted } = fields;
+  const proofs = partsOf(heads, parts);
+  if (proofs.length === 0) return {};
+  const [{ proof }] = proofs;
+  const whole = [{ heads, schema, deleted, proof }];
+  return sameJson(proofs, whole) ? { proof } : { proofs };
+};
+
+const authorityOf = (entity) => {
+  if (typeof entity.authority === 'string') {
+    return { keyId: entity.authority, epoch: 1 };
+  }
+  return entity.authority;
+};
+
+// The signatures of a record with these fields after an import. An authority
+// signs all heads, and its latest signature takes the place of the earlier
+const importedProofs = (fields, entity, previous, message) => {
+  const parts = [message, previous].flatMap(signedParts);
+  const isAuthority = Boolean(authorityOf(entity));
+  return joinedProofs(fields, isAuthority ? parts.slice(0, 1) : parts);
+};
+
+// Whether the message has a signature of one of `heads` that the record lacks
+const addsSignature = (message, previous, heads) => {
+  const signersIn = (meta) =>
+    signedParts(meta).flatMap((part) => signersOf(part, heads));
+  const known = new Set(signersIn(previous));
+  return signersIn(message).some((signer) => !known.has(signer));
+};
+
+// Whether a local write stores a signature: one that the entity, the caller
+// or a signature the record already has asks for
+const isSignedWrite = (entity, previous, sign) =>
+  Boolean(authorityOf(entity)) ||
+  entity.sign === 'required' ||
+  Boolean(sign) ||
+  isSignedRecord(previous);
+
+const signatureData = (meta, proof) => [
+  meta.id,
+  meta.entity,
+  meta.scope,
+  meta.strategy,
+  meta.schema,
+  meta.revision,
+  meta.deleted,
+  meta.heads,
+  proof.keyId,
+  proof.version,
+  proof.epoch,
+  proof.serial,
+  proof.parent,
+];
+
+// Whether the key is accepted; its signature then has to be valid. The signer
+// is normalized by keySigner: its own private key, or a key of the store used
+// for each signature without waiting for unlock
+const verifyProof = async (meta, entity, options, keys) => {
+  const { proof } = meta;
+  const authority = authorityOf(entity);
+  // Another member would look signed: the signature covers only these
+  if (
+    !hasExactKeys(proof, PROOF_KEYS) ||
+    !isSegment(proof.keyId) ||
+    !isIntegerInRange(proof.version, 1) ||
+    !isIntegerInRange(proof.epoch) ||
+    !isIntegerInRange(proof.serial, 1) ||
+    (proof.parent !== null && !isDigest(proof.parent))
+  ) {
+    throw accessDenied();
+  }
+  if (
+    authority &&
+    (authority.keyId !== proof.keyId || authority.epoch !== proof.epoch)
+  ) {
+    throw accessDenied();
+  }
+  const { signer } = options;
+  const isOwn = signer?.keyId === proof.keyId;
+  const isRaw = isOwn && !signer.isStored;
+  let publicKey;
+  if (options.resolveSigner) {
+    publicKey = await options.resolveSigner(
+      proof.keyId,
+      proof.version,
+      meta,
+      proof.epoch,
+    );
+  } else if (isRaw && (signer.version ?? 1) === proof.version) {
+    publicKey = signer.publicKey;
+  } else if ((isOwn && signer.isStored) || authority) {
+    // Public keys verify in any lock state; only an endorsed version of a
+    // signing key of the store is accepted, any other is no proof
+    publicKey = await storedPublic(keys, proof.keyId, proof.version);
+  }
+  if (!publicKey) return false;
+  const valid = await verify(
+    publicKey,
+    RECORD_SIGNATURE,
+    signatureData(meta, proof),
+    proof.signature,
+  );
+  if (!valid) throw accessDenied();
+  return true;
+};
+
+// Each part says who signed a head of the record as no other does, and all
+// together name every head where the entity requires signatures. An authority
+// signs all heads itself. A key that is not accepted, of a member who left or
+// of one not known here yet, takes away its own signature alone: anyone could
+// add one to the version of another. A head that loses all it had is refused
+const verifyParts = async (meta, entity, options, keys) => {
+  const { proofs, heads } = meta;
+  const isList = Array.isArray(proofs) && proofs.length > 0;
+  const isAllowed = meta.strategy === 'versioned' && !authorityOf(entity);
+  if (!isList || !isAllowed || meta.proof || proofs.length > MAX_PARTS) {
+    throw accessDenied();
+  }
+  for (const part of proofs) {
+    const isPart =
+      hasExactKeys(part, PART_KEYS) &&
+      isSortedDigests(part.heads, MAX_PART_HEADS) &&
+      isIntegerInRange(part.schema, 1) &&
+      typeof part.deleted === 'boolean' &&
+      isPlainObject(part.proof);
+    if (!isPart) throw accessDenied();
+  }
+  if (partsOf(heads, proofs).length < proofs.length) throw accessDenied();
+  const isWhole = signedHeads(meta, heads).length === heads.length;
+  if (entity.sign === 'required' && !isWhole) throw accessDenied();
+  const { proofs: parts, ...header } = meta;
+  const accepted = [];
+  for (const part of parts) {
+    const signed = { ...header, ...part };
+    signed.revision = await logicalRevision(signed);
+    const isAccepted = await verifyProof(signed, entity, options, keys);
+    if (isAccepted) accepted.push(part);
+  }
+  if (accepted.length === parts.length) return meta;
+  const named = signedHeads({ proofs: accepted }, heads);
+  if (named.length < signedHeads(meta, heads).length) throw accessDenied();
+  return { ...header, ...joinedProofs(meta, accepted) };
+};
+
+// The metadata with the signatures that count, the same when all do
+const verifyRecordProof = async (meta, entity, options, keys) => {
+  if (meta.proofs !== undefined) {
+    return verifyParts(meta, entity, options, keys);
+  }
+  if (meta.proof) {
+    // It is one part of the record once other heads compete with these
+    const isPart = meta.strategy === 'versioned' && !authorityOf(entity);
+    const isLong = isPart && meta.heads.length > MAX_PART_HEADS;
+    if (isLong) throw accessDenied();
+    const isAccepted = await verifyProof(meta, entity, options, keys);
+    if (!isAccepted) throw accessDenied();
+  } else if (authorityOf(entity) || entity.sign === 'required') {
+    throw accessDenied();
+  }
+  return meta;
+};
+
+// The heads a local write signs: the ones it made, also when another writer
+// has made the same. The others keep the signatures they have. Where the
+// entity requires signatures it signs also a head that has none
+const headsToSign = (fields, entity, previous, nodes) => {
+  const made = new Set(nodes.map(([hash]) => hash));
+  const named = signedHeads(previous, fields.heads);
+  const isRequired = entity.sign === 'required';
+  const isOwn = (hash) =>
+    made.has(hash) || (isRequired && !named.includes(hash));
+  return fields.heads.filter(isOwn);
+};
+
+// The proof of a local write, `{ proof }` or `{ proofs }`
+const signedProof = async (fields, entity, previous, plan, signer) => {
+  const authority = authorityOf(entity);
+  const earlier = signedParts(previous);
+  const serials = earlier.map((part) => part.proof.serial);
+  const last = Math.max(0, ...serials);
+  // A signer may name the last number: the next signature repeats it. Replicas
+  // take only a higher one from an authority, so nothing follows its last
+  if (authority && last === MAX_SERIAL) {
+    throw codedError('ELIMIT', 'The authority has used its last serial');
+  }
+  const serial = Math.min(last + 1, MAX_SERIAL);
+  const sign = async (meta, keys) => {
+    const proof = {
+      keyId: signer.keyId,
+      version: keys.version,
+      epoch: authority?.epoch ?? signer.epoch ?? 0,
+      serial,
+      parent: previous?.revision ?? null,
+    };
+    const data = signatureData(meta, proof);
+    proof.signature = await keys.sign(RECORD_SIGNATURE, data);
+    return proof;
+  };
+  const isPartial = entity.strategy === 'versioned' && !authority;
+  if (!isPartial) {
+    return signer.use(async (keys) => ({ proof: await sign(fields, keys) }));
+  }
+  const { schema, deleted } = fields;
+  const made = headsToSign(fields, entity, previous, plan.nodes);
+  const own = await signer.use(async (keys) => {
+    const parts = [];
+    for (const heads of chunksOf(made, MAX_PART_HEADS)) {
+      const part = { ...fields, heads };
+      part.revision = await logicalRevision(part);
+      parts.push({ heads, schema, deleted, proof: await sign(part, keys) });
+    }
+    return parts;
+  });
+  return joinedProofs(fields, own.concat(earlier));
+};
+
+// The proof of a write, `{ proof }` or `{ proofs }`, empty without one
+const recordProof = async (fields, entity, previous, plan, options, keys) => {
+  const authority = authorityOf(entity);
+  if (plan.origin === 'remote') {
+    const { proof, proofs } = plan;
+    const given = proofs ? { proofs } : {};
+    if (proof) given.proof = proof;
+    const signed = { ...fields, ...given };
+    const accepted = await verifyRecordProof(signed, entity, options, keys);
+    if (isSignedRecord(previous) && !isSignedRecord(accepted)) {
+      throw accessDenied();
+    }
+    return proofOf(accepted);
+  }
+  if (!isSignedWrite(entity, previous, plan.sign)) return {};
+  const signer = options.signer;
+  if (!signer || (authority && signer.keyId !== authority.keyId)) {
+    throw accessDenied();
+  }
+  const given = await signedProof(fields, entity, previous, plan, signer);
+  const signed = { ...fields, ...given };
+  const accepted = await verifyRecordProof(signed, entity, options, keys);
+  // The write asks for this signature: it is not one to leave out
+  const isSigner = (part) => part.proof.keyId === signer.keyId;
+  if (!signedParts(accepted).some(isSigner)) throw accessDenied();
+  return proofOf(accepted);
+};
 
 // entry-index.js
 
@@ -22688,6 +23029,7 @@ const EDIT_ENTRY_KEYS = [
   'scope',
   'replica',
   'base',
+  'authored',
   'started',
   'expires',
   'duration',
@@ -22755,6 +23097,10 @@ const isEditScope = (value) =>
 const isEditBase = (base) =>
   base === null || isSortedDigests(base, EDIT_BASE_LIMIT);
 
+// The session's own version below a merge of the policy in its base, null
+// when the base holds nothing that its user has not seen
+const isAuthored = (value) => value === null || isDigest(value);
+
 const checkEditDuration = (duration) => {
   if (isEditDuration(duration)) return duration;
   throw new RangeError('Invalid edit duration');
@@ -22771,6 +23117,7 @@ const isEditEntry = (entry) => {
     isEditScope(entry.scope) &&
     isReplicaLabel(entry.replica);
   if (!isShaped || !isEditBase(entry.base)) return false;
+  if (!isAuthored(entry.authored)) return false;
   const isTimed =
     isNatural(entry.started) &&
     isNatural(entry.expires) &&
@@ -22998,15 +23345,18 @@ const editingRoute = async (registry, request, peer) => {
 };
 
 // The parents of a write made with an edit session: its stored base, or
-// ECONFLICT when any of it is gone, so the caller keeps its draft
-const editParents = async (registry, session, id, isStored) => {
-  const { base } = registry.own(session, id);
+// ECONFLICT when any of it is gone, so the caller keeps its draft. A signed
+// write starts from the session's own version, so the signature never covers
+// a change that only the policy has joined
+const editParents = async (registry, session, id, isStored, isSigned) => {
+  const { base, authored } = registry.own(session, id);
   if (base === null) return null;
-  for (let i = 0; i < base.length; i++) {
-    const stored = await isStored(base[i]);
+  const parents = isSigned && authored !== null ? [authored] : base;
+  for (let i = 0; i < parents.length; i++) {
+    const stored = await isStored(parents[i]);
     if (stored !== true) throw editBaseUnavailable();
   }
-  return base;
+  return parents;
 };
 
 class EditSession {
@@ -23282,8 +23632,9 @@ class EditRegistry {
   own(session, id) {
     const entry = this.sessionOf(session);
     if (!entry || entry.id !== id) throw unknownEditSession();
+    const { entity, scope, authored } = entry;
     const base = entry.base === null ? null : entry.base.slice();
-    return { id, entity: entry.entity, scope: entry.scope, base };
+    return { id, entity, scope, base, authored };
   }
 
   // Bases that retention keeps: unexpired local and remote registrations
@@ -23296,6 +23647,7 @@ class EditRegistry {
       const entry = this.#entries.get(session);
       if (!isLiveEntry(entry, now) || entry.base === null) continue;
       for (let i = 0; i < entry.base.length; i++) found.add(entry.base[i]);
+      if (entry.authored !== null) found.add(entry.authored);
     }
     return Array.from(found).sort();
   }
@@ -23382,6 +23734,7 @@ class EditRegistry {
         scope,
         replica: this.#replica,
         base: base === null ? null : base.slice(),
+        authored: null,
         started: now,
         expires: now + duration,
         duration,
@@ -23537,8 +23890,9 @@ class EditRegistry {
   // renews. May run under the records lock, so the uplink is told later.
   // Memory moves with the commit even when the file write fails, which
   // rejects after the session advanced: the next write takes the new base
-  async advance(session, id, base) {
-    if (!isEditBase(base)) throw new TypeError('Invalid edit base');
+  async advance(session, id, base, authored) {
+    const isValid = isEditBase(base) && isAuthored(authored);
+    if (!isValid) throw new TypeError('Invalid edit base');
     let failure = null;
     const entry = await this.#locked(async () => {
       const current = this.sessionOf(session);
@@ -23546,6 +23900,7 @@ class EditRegistry {
       const advanced = this.#put({
         ...current,
         base: base === null ? null : base.slice(),
+        authored,
         expires: this.#now() + current.duration,
         remote: unsentRemote(current.remote === 'local'),
       });
@@ -23565,14 +23920,16 @@ class EditRegistry {
   // After a restart: the publication frontier names the base that its
   // committed write moved the session to, which a crash before the session
   // file kept from it. Resolves with whether the session changed
-  settle(session, id, base) {
-    if (!isEditBase(base)) throw new TypeError('Invalid edit base');
+  settle(session, id, base, authored) {
+    const isValid = isEditBase(base) && isAuthored(authored);
+    if (!isValid) throw new TypeError('Invalid edit base');
     return this.#locked(async () => {
       const current = this.sessionOf(session);
       const isBehind = current?.id === id && !sameJson(current.base, base);
       if (!isBehind) return false;
       const remote = unsentRemote(current.remote === 'local');
-      await this.#store({ ...current, base: base.slice(), remote });
+      const moved = { base: base.slice(), authored, remote };
+      await this.#store({ ...current, ...moved });
       return true;
     });
   }
@@ -23676,6 +24033,7 @@ class EditRegistry {
         scope: request.scope,
         replica,
         base: request.base === null ? null : request.base.slice(),
+        authored: null,
         started: previous?.started ?? now,
         expires: now + duration,
         duration,
@@ -24575,130 +24933,6 @@ class RefusedRecords {
   }
 }
 
-// record-auth.js
-
-const RECORD_SIGNATURE = 'gs:record-signature:1';
-
-const PROOF_KEYS = [
-  'keyId',
-  'version',
-  'epoch',
-  'serial',
-  'parent',
-  'signature',
-];
-
-const authorityOf = (entity) => {
-  if (typeof entity.authority === 'string') {
-    return { keyId: entity.authority, epoch: 1 };
-  }
-  return entity.authority;
-};
-
-const signatureData = (meta, proof) => [
-  meta.id,
-  meta.entity,
-  meta.scope,
-  meta.strategy,
-  meta.schema,
-  meta.revision,
-  meta.deleted,
-  meta.heads,
-  proof.keyId,
-  proof.version,
-  proof.epoch,
-  proof.serial,
-  proof.parent,
-];
-
-// The signer is normalized by keySigner: its own private key, or a key of
-// the store used for each signature without waiting for unlock
-const verifyRecordProof = async (meta, entity, options, keys) => {
-  const proof = meta.proof;
-  const authority = authorityOf(entity);
-  if (!proof) {
-    if (authority || entity.sign === 'required') throw accessDenied();
-    return;
-  }
-  // Another member would look signed: the signature covers only these
-  if (
-    !hasExactKeys(proof, PROOF_KEYS) ||
-    !isSegment(proof.keyId) ||
-    !isIntegerInRange(proof.version, 1) ||
-    !isIntegerInRange(proof.epoch) ||
-    !isIntegerInRange(proof.serial, 1) ||
-    (proof.parent !== null && !isDigest(proof.parent))
-  ) {
-    throw accessDenied();
-  }
-  if (
-    authority &&
-    (authority.keyId !== proof.keyId || authority.epoch !== proof.epoch)
-  ) {
-    throw accessDenied();
-  }
-  const { signer } = options;
-  const isOwn = signer?.keyId === proof.keyId;
-  const isRaw = isOwn && !signer.isStored;
-  let publicKey;
-  if (options.resolveSigner) {
-    publicKey = await options.resolveSigner(
-      proof.keyId,
-      proof.version,
-      meta,
-      proof.epoch,
-    );
-  } else if (isRaw && (signer.version ?? 1) === proof.version) {
-    publicKey = signer.publicKey;
-  } else if ((isOwn && signer.isStored) || authority) {
-    // Public keys verify in any lock state; only an endorsed version of a
-    // signing key of the store is accepted, any other is no proof
-    publicKey = await storedPublic(keys, proof.keyId, proof.version);
-  }
-  if (!publicKey) throw accessDenied();
-  const valid = await verify(
-    publicKey,
-    RECORD_SIGNATURE,
-    signatureData(meta, proof),
-    proof.signature,
-  );
-  if (!valid) throw accessDenied();
-};
-
-const recordProof = async (fields, entity, previous, plan, options, keys) => {
-  const authority = authorityOf(entity);
-  if (plan.origin === 'remote') {
-    const proof = plan.proof;
-    await verifyRecordProof({ ...fields, proof }, entity, options, keys);
-    if (previous?.proof && !proof) throw accessDenied();
-    return proof;
-  }
-  if (
-    !authority &&
-    entity.sign !== 'required' &&
-    !plan.sign &&
-    !previous?.proof
-  ) {
-    return null;
-  }
-  const signer = options.signer;
-  if (!signer || (authority && signer.keyId !== authority.keyId)) {
-    throw accessDenied();
-  }
-  return signer.use(async (keys) => {
-    const proof = {
-      keyId: signer.keyId,
-      version: keys.version,
-      epoch: authority?.epoch ?? signer.epoch ?? 0,
-      serial: (previous?.proof?.serial ?? 0) + 1,
-      parent: previous?.revision ?? null,
-    };
-    const data = signatureData(fields, proof);
-    proof.signature = await keys.sign(RECORD_SIGNATURE, data);
-    return proof;
-  });
-};
-
 // replicas.js
 
 // Acknowledged progress of other replicas in this storage's sequence
@@ -25172,8 +25406,8 @@ class Publication {
   }
 
   // Only the frontier record is read: generation comes from the frontier.
-  // Reading it may ask the application to resolve a signer, so the repair
-  // that follows is a boundary of its own
+  // Its signature is not checked here, as every read of the record checks it:
+  // one that the application no longer accepts must not close the storage
   async #recover() {
     const files = this.#files;
     const frontier = await readJsonState(files, STATE_FOLDER, FRONTIER_FILE);
@@ -25199,7 +25433,7 @@ class Publication {
     ) {
       throw codedError('ECORRUPT', 'Invalid publication frontier');
     }
-    const envelope = await this.#records.inspect(frontier.id);
+    const envelope = await this.#records.inspect(frontier.id, true);
     if (envelope && envelope.meta.seq > frontier.seq) {
       throw codedError('ECORRUPT', 'Record is ahead of its frontier');
     }
@@ -25986,6 +26220,7 @@ const publicMeta = (meta) => {
     heads,
     deleted,
     proof,
+    proofs,
   } = meta;
   const header = {
     id,
@@ -25998,6 +26233,7 @@ const publicMeta = (meta) => {
     deleted,
   };
   if (proof) header.proof = proof;
+  if (proofs) header.proofs = proofs;
   return header;
 };
 
@@ -26697,6 +26933,11 @@ const receiveImmutable = async (internals, entity, message, before, access) => {
   return true;
 };
 
+// A signed head goes only under a signature: whoever takes it away has to
+// have signed one of the heads that follow it
+const unsignedReplacement = () =>
+  codedError('EACCESS', 'A signed version needs a signed successor');
+
 const assertAuthority = (entity, message, before) => {
   if (
     !entity.authority ||
@@ -26943,6 +27184,14 @@ const reportRefusal = (internals, entity, message, error) => {
   internals.emit('error', mergeRefusal(record, error));
 };
 
+const setProofs = (plan, previous, message) => {
+  const { entity, heads, deleted } = plan;
+  const fields = { heads, schema: entity.version, deleted };
+  const { proof, proofs } = importedProofs(fields, entity, previous, message);
+  plan.proof = proof;
+  plan.proofs = proofs;
+};
+
 // Origins of competing heads after an import: the earlier local heads
 // against the offered ones
 const importOrigins = (heads, previous) => {
@@ -26971,9 +27220,13 @@ const reconcileHeads = async (internals, entity, message, heads, options) => {
 };
 
 // An export sends all heads in one message, so the ones a record collects
-// fit in the page budget together, as each offer does
-const checkHeadsCost = async (message, heads, load, stateOf) => {
-  const header = { ...publicMeta(message), kind: 'versions', heads };
+// fit in the page budget together, as each offer does, with the signatures
+// that the record has of them after the import
+const checkHeadsCost = async (message, signed, heads, load, stateOf) => {
+  const meta = publicMeta(message);
+  delete meta.proof;
+  delete meta.proofs;
+  const header = { ...meta, ...signed, kind: 'versions', heads };
   let cost = jsonCost({ ...header, versions: heads });
   for (const id of heads) {
     const { schema, clock } = await load(id);
@@ -27019,10 +27272,13 @@ const receiveVersions = async (
   checkPeerDots(offered, local, access);
   const result = versionResult(entity, message, local, offered);
   let { heads } = result;
-  const isOffered = sameJson(heads, message.heads);
-  if (message.proof && !entity.authority && !isOffered) {
-    if (sameJson(heads, previous)) return false;
-    throw codedError('EACCESS', 'Signed versions are concurrent');
+  const signed = signedHeads(message, message.heads);
+  for (const hash of signedHeads(before?.meta, previous)) {
+    if (heads.includes(hash)) continue;
+    const { seen } = local.find((head) => head.hash === hash);
+    const follows = (version) =>
+      signed.includes(version.hash) && clockSubset(seen, version.seen);
+    if (!offered.some(follows)) throw unsignedReplacement();
   }
   const pending = new Map();
   const load = (hash) => pending.get(hash) ?? stored(hash);
@@ -27049,8 +27305,9 @@ const receiveVersions = async (
     states.set(created.hash, state);
   }
   const origins = importOrigins(heads, previous);
-  const isReconciled =
-    heads.length === 2 && !message.proof && !entity.authority;
+  // Nothing is joined under a signature, the stored one or the offered one
+  const isSigned = isSignedRecord(message) || isSignedRecord(before?.meta);
+  const isReconciled = heads.length === 2 && !isSigned && !entity.authority;
   const merged = isReconciled
     ? await reconcileHeads(internals, entity, message, heads, { load, issued })
     : null;
@@ -27066,16 +27323,22 @@ const receiveVersions = async (
       reportRefusal(internals, entity, message, error);
     }
   }
-  const addsProof = Boolean(message.proof) && !before?.meta.proof;
-  if (sameJson(heads, previous) && !addsProof) return false;
+  const isSame = sameJson(heads, previous);
+  if (isSame && !addsSignature(message, before?.meta, heads)) return false;
   const stateOf = (hash) => states.get(hash) ?? reconstruct(hash, load);
-  if (heads.length > 1) await checkHeadsCost(message, heads, load, stateOf);
+  const { version: schema } = entity;
+  const fields = { heads, schema, deleted: message.deleted };
+  const joined = importedProofs(fields, entity, before?.meta, message);
+  if (heads.length > 1 || joined.proofs) {
+    await checkHeadsCost(message, joined, heads, load, stateOf);
+  }
   const current = heads.length === 1 ? await stateOf(heads[0]) : null;
   const prior =
     previous.length === 1 ? await reconstruct(previous[0], stored) : null;
   const command = receivedCommand(message, access.signal);
   const version = { heads, nodes: Array.from(pending), state: current };
   const { plan, data } = versionPlan(command, entity, before, version);
+  setProofs(plan, before?.meta, message);
   plan.origins = origins;
   plan.stale = options.recovery === true;
   const entry = { kind: 'revision', heads };
@@ -27377,6 +27640,30 @@ class RevisionImport {
     this.signal.throwIfAborted();
   }
 
+  // Signed heads of before that are not among `heads` are below a signed one
+  async checkSigned(heads, cuts) {
+    const { before, message } = this;
+    const signed = signedHeads(before?.meta, this.previous);
+    const gone = new Set(signed.filter((hash) => !heads.includes(hash)));
+    if (gone.size === 0) return;
+    let floor = Infinity;
+    for (const hash of gone) {
+      floor = Math.min(floor, (await this.held(hash)).depth);
+    }
+    const sources = signed.concat(signedHeads(message, message.heads));
+    const kept = heads.filter((hash) => sources.includes(hash));
+    if (kept.length === heads.length) return;
+    const walk = new RevisionWalk(this.read, cuts);
+    await walk.pushAll(kept);
+    while (gone.size > 0 && walk.size > 0 && walk.top.depth > floor) {
+      const { node, unlinked } = await walk.next().catch((error) => {
+        throw this.missed(error);
+      });
+      if (unlinked === null) node.parents.forEach((hash) => gone.delete(hash));
+    }
+    if (gone.size > 0) throw unsignedReplacement();
+  }
+
   // Two unsigned competing heads reconcile under the entity's policy, outside
   // every lock: reads take the read lock one by one, and the commit checks
   // the record again. A state the checks refuse leaves both heads
@@ -27469,8 +27756,8 @@ class RevisionImport {
   async apply() {
     const { internal, message, before, entity } = this;
     const { id, heads: advertised } = message;
-    const addsProof = message.proof && !before?.meta.proof;
-    if (this.arrived.size === 0 && !addsProof) {
+    const isProving = addsSignature(message, before?.meta, this.previous);
+    if (this.arrived.size === 0 && !isProving) {
       await this.guard(internal.observe, () => {});
       return false;
     }
@@ -27600,14 +27887,15 @@ class RevisionImport {
       throw codedError('EPROTOCOL', 'Revision deletion state mismatch');
     }
     let heads = [...headsToKeep].sort();
+    await this.checkSigned(heads, cuts);
     const saved = await this.savedCuts(cuts, checked, reached);
     const boundaries = [...saved].sort();
     const staged = { stage: this.stage, hashes: checked };
     // Revisions that came below a stored keyframe change no head and are
     // published all the same when the record keeps them: the history is whole
-    // only with them. An offered proof covers the offered heads alone
+    // only with them
     const isKept = sameJson(heads, this.previous);
-    const isSame = isKept && !(addsProof && sameJson(heads, advertised));
+    const isSame = isKept && !isProving;
     if (isSame) {
       const isAdded = await this.guard(internal.observe, async () => {
         await checkValidation();
@@ -27630,9 +27918,9 @@ class RevisionImport {
     }
     const additions = [];
     const origins = importOrigins(heads, this.previous);
-    // Signed heads that stay are not joined: nobody here signs the result
-    const isJoinable = !message.proof && !(isKept && before?.meta.proof);
-    if (heads.length === 2 && isJoinable && !entity.authority) {
+    // Nothing is joined under a signature: nobody here signs the result
+    const isSigned = isSignedRecord(message) || isSignedRecord(before?.meta);
+    if (heads.length === 2 && !isSigned && !entity.authority) {
       const merged = await this.reconcile(heads);
       if (merged) {
         additions.push([merged.hash, merged.node]);
@@ -27647,9 +27935,7 @@ class RevisionImport {
     const command = receivedCommand(message, this.signal);
     const version = { heads, nodes: additions, state: current };
     const { plan, data } = versionPlan(command, entity, before, version);
-    // Heads that stay keep their proof: the offered one covers other heads
-    const isOwn = isKept && additions.length === 0;
-    if (isOwn && !sameJson(heads, advertised)) plan.proof = before?.meta.proof;
+    setProofs(plan, before?.meta, message);
     plan.origins = origins;
     plan.stale = this.recovery === true;
     plan.staged = staged;
@@ -27671,29 +27957,29 @@ class RevisionImport {
 
 const beginRevisionImport = async (
   storage,
-  message,
+  offer,
   access,
   signal,
   options = {},
 ) => {
   const internal = storage[SYNC_STORAGE];
   // Revision graphs travel only for history collections
-  if (storage.entity(message.entity).sync !== 'history') throw accessDenied();
-  if (!validHeads(message.heads) || message.heads.length === 0) {
+  if (storage.entity(offer.entity).sync !== 'history') throw accessDenied();
+  if (!validHeads(offer.heads) || offer.heads.length === 0) {
     throw codedError('EPROTOCOL', 'Invalid revision offer');
   }
-  const revision = await logicalRevision(message);
-  if (revision !== message.revision) {
+  const revision = await logicalRevision(offer);
+  if (revision !== offer.revision) {
     throw codedError('EPROTOCOL', 'Revision offer digest mismatch');
   }
   // The offer is authorized before any body is staged, and a deleted head
   // can publish only with the delete right. Bodies are authorized by their
   // rebuilt states at publication
-  const meta = publicMeta(message);
+  const meta = publicMeta(offer);
   if (!access.allowHistory(meta)) throw accessDenied();
   access.assert('write', meta);
   if (meta.deleted) access.assert('delete', meta);
-  await internal.verifyProof(message);
+  const message = await internal.verifyProof(offer);
   return internal.observe(async () => {
     signal.throwIfAborted();
     const { id } = message;
@@ -27820,20 +28106,20 @@ const receiveWith = async (
 
 // Application validators run outside the record owner. Immutable-node staging
 // and final publication each fence the authorized snapshot under that owner.
-const prepareImport = async (storage, message, access, signal, options) => {
+const prepareImport = async (storage, offered, access, signal, options) => {
   const internals = storage[SYNC_STORAGE];
+  const position = importPosition(internals, access, offered);
   // A custom resolver is application code too: it never runs in the lock
   const external =
     access.hasValidator ||
     internals.hasValidator ||
-    internals.hasResolver(message.entity);
-  const isFenced = external || Boolean(message.proof);
+    internals.hasResolver(offered.entity);
+  const isFenced = external || isSignedRecord(offered);
   const isLocal = isFenced && !access.hasValidator;
-  const position = importPosition(internals, access, message);
-  if (isLocal) internals.records.watch(message.id);
+  if (isLocal) internals.records.watch(offered.id);
   try {
     const fence = isFenced ? await internals.observe(position) : null;
-    await internals.verifyProof(message);
+    const message = await internals.verifyProof(offered);
     if (!external) {
       return await internals.write(async () => {
         const current = fence === null ? null : await position();
@@ -27903,7 +28189,7 @@ const prepareImport = async (storage, message, access, signal, options) => {
     if (!changed) await guard(internals.observe, () => {});
     return changed;
   } finally {
-    if (isLocal) internals.records.unwatch(message.id);
+    if (isLocal) internals.records.unwatch(offered.id);
   }
 };
 
@@ -29455,9 +29741,10 @@ class SyncSession {
   async #admitRefusal(record) {
     const id = record?.id;
     if (!isRecordId(id)) return;
+    // The header alone: the signature of the held record may not count now
     const { observe, records } = this.#internals;
-    const meta = await observe(() => records.meta(id));
-    if (meta !== null) return;
+    const header = await observe(() => records.header(id));
+    if (header !== null) return;
     if (this.#unknownRefusals === MAX_UNKNOWN_REFUSALS) {
       throw codedError('ELIMIT', 'Too many refused records');
     }
@@ -29578,8 +29865,8 @@ class SyncSession {
     const { observe, records } = this.#internals;
     for (const id of ids) {
       if (offered.has(id)) continue;
-      const meta = await observe(() => records.meta(id));
-      const isGone = meta === null || meta.sync === 'local';
+      const header = await observe(() => records.header(id));
+      const isGone = header === null || header.meta.sync === 'local';
       if (isGone) await this.#refused.forget(id, 'push');
     }
   }
@@ -30235,9 +30522,10 @@ class Synchronization {
 
 // An edit on the frontier can settle a registration after a crash.
 const isFrontierEdit = (edit) =>
-  hasExactKeys(edit, ['session', 'base']) &&
+  hasExactKeys(edit, ['session', 'base', 'authored']) &&
   isUuid(edit.session) &&
-  isSortedDigests(edit.base, 16);
+  isSortedDigests(edit.base, 16) &&
+  (edit.authored === null || isDigest(edit.authored));
 
 // A staged write of record `id` whose application validation runs outside
 // the records lock
@@ -30309,6 +30597,8 @@ const corruption = async (operation) => {
     return error.message;
   }
 };
+
+const hasNodes = (meta) => meta.strategy === 'versioned';
 
 const sameMembers = (list, set) =>
   list.length === set.size && list.every((item) => set.has(item));
@@ -30406,9 +30696,17 @@ const changedKeys = (before, after) => {
   return keys;
 };
 
-// Only `delete` removes a record: every other write carries an object
+const noSingleValue = (parents) => {
+  const message =
+    parents.length > 1
+      ? 'Competing heads have no single value to update'
+      : 'The version to update holds no value';
+  return codedError('ECONFLICT', message);
+};
+
 const DATA_OPS = ['insert', 'set', 'update', 'swap'];
 
+// Only `delete` removes a record: every other write carries an object
 const checkCommandData = ({ op, data }) => {
   if (!DATA_OPS.includes(op)) return;
   const fields = op === 'swap' ? data?.changes : data;
@@ -30900,7 +31198,8 @@ class Storage {
       if (!isCurrent) {
         throw codedError('ECORRUPT', 'Frontier edit base is not the heads');
       }
-      await this.#edits.settle(edit.session, id, edit.base);
+      const { session, base, authored } = edit;
+      await this.#edits.settle(session, id, base, authored);
     } catch (error) {
       if (problems) problems.push(error);
       else this.#emit('error', error);
@@ -31493,8 +31792,15 @@ class Storage {
 
   async evict(id, options = {}) {
     if (!isRecordId(id)) throw new TypeError('Invalid record id');
-    const meta = (row) => (row ? copyJson(row.meta) : null);
-    const observed = await this.#read(id, meta, options.signal);
+    // Its signature is not asked for: a record whose signer is not accepted any
+    // more goes in this way, and comes again from the uplink
+    const load = () => this.#records.unverified(id);
+    const observe = () =>
+      this.#observe(async () => {
+        const row = await load();
+        return row ? copyJson(row.meta) : null;
+      });
+    const observed = await this.#entry(options.signal, observe);
     if (!observed || !matchesOptions(observed, options)) return false;
     // A node answers for every write its change lists name
     if (this.#keepsChanges(observed)) {
@@ -31511,7 +31817,7 @@ class Storage {
     }
     const write = () =>
       this.#write(async () => {
-        const before = await this.#records.read(id);
+        const before = await load();
         if (before?.meta.seq !== observed.seq) return false;
         const { meta } = before;
         const entity = this.entity(meta.entity);
@@ -31624,15 +31930,16 @@ class Storage {
       throw scopeConflict();
     }
     const options = { ...command.options, entity, scope };
-    return { ...command, options };
+    return { ...command, options, authored: own.authored };
   }
 
   // After a write with a session, under the same lock: its base moves to
   // the new head and it renews. The write stands when this fails
-  async #advanceEdit(command, base) {
+  async #advanceEdit(command, base, authored = null) {
     const { edit } = command.options;
     if (edit === undefined) return;
-    await this.#attempt(() => this.#edits.advance(edit, command.id, base));
+    const { id } = command;
+    await this.#attempt(() => this.#edits.advance(edit, id, base, authored));
   }
 
   // A step whose failure is reported and fails nothing else
@@ -31736,7 +32043,7 @@ class Storage {
     }
     const id = command.id;
     const load = this.#records.recentLoader(id, before?.meta);
-    const parents = await this.#parentsOf(command, before, load);
+    const parents = await this.#parentsOf(command, entity, before, load);
     if (parents.length > 1 && !options.parents && !options.edit) {
       throw codedError('ECONFLICT', 'Competing heads require explicit parents');
     }
@@ -31745,6 +32052,8 @@ class Storage {
       const value = await reconstruct(parents[0], load);
       current = value?.present ? value.value : null;
     }
+    // Built from nothing, the update would drop every field it does not name
+    if (op === 'update' && current === null) throw noSingleValue(parents);
     let state = { present: false };
     if (op !== 'delete') {
       // As in mutable writes, a field given as undefined is absent: update
@@ -31854,19 +32163,20 @@ class Storage {
   // branches from the session's base, and the entity's unattended policy
   // reconciles the two heads in the same write: an identical state or a
   // strict three-way merge at once, a custom resolver outside the lock.
-  // A merge that fails validation leaves both heads (fail closed)
+  // A merge that fails validation leaves both heads (fail closed), and so
+  // does a signed write: its signer has not seen the other change
   async #applyEdited(command, entity, before, version) {
     const { parents, current, state } = version;
     const data = state.present ? state.value : null;
     if (data !== null) validateData(entity, data);
     if (isUnchanged(command, before, parents, current, data)) {
-      await this.#advanceEdit(command, before.meta.heads);
+      await this.#advanceEdit(command, before.meta.heads, command.authored);
       return before.meta.revision;
     }
     const created = await this.#createVersion(command, entity, before, version);
     if (created.heads === null) {
       const revision = pastRevision(command, before);
-      await this.#advanceEdit(command, [created.hash]);
+      await this.#advanceEdit(command, [created.hash], command.authored);
       return revision;
     }
     const load = (hash) =>
@@ -31892,10 +32202,12 @@ class Storage {
 
   // The unattended plan for a write that left two heads, one of them its own
   async #branchPlan(edited) {
-    const { created, entity, identity, load } = edited;
+    const { command, before, created, entity, identity, load } = edited;
     const isBranch =
       created.heads.length === 2 && created.heads.includes(created.hash);
     if (!isBranch) return null;
+    const { sign } = command.options;
+    if (isSignedWrite(entity, before?.meta, sign)) return null;
     const policy = this.#policies.get(entity.name);
     const record = { ...identity, heads: created.heads };
     return reconcilePlan(policy, record, conflictGraph(entity, load));
@@ -31957,12 +32269,17 @@ class Storage {
     plan.origins = { [created.hash]: 'local' };
     const isSole = heads.length === 1;
     const advanced = isSole ? heads : [created.hash];
-    plan.edit = { session: command.options.edit, base: advanced };
+    const { edit, sign } = command.options;
+    const isSigned = isSignedWrite(entity, before?.meta, sign);
+    const joined = decision ? created.hash : null;
+    const unseen = command.authored ?? joined;
+    const authored = isSigned ? null : unseen;
+    plan.edit = { session: edit, base: advanced, authored };
     const entry = decision
       ? { kind: 'revision', heads }
       : { kind: 'revision', revision: created.hash };
     const revision = await this.#commit(plan, entry, edited.current, data);
-    await this.#advanceEdit(command, advanced);
+    await this.#advanceEdit(command, advanced, authored);
     return revision;
   }
 
@@ -32012,8 +32329,8 @@ class Storage {
 
   // The parents of a versioned write: the heads, explicit published
   // parents, or an edit session's base, which must still be stored
-  async #parentsOf(command, before, load) {
-    const { edit, parents } = command.options;
+  async #parentsOf(command, entity, before, load) {
+    const { edit, parents, sign } = command.options;
     if (edit !== undefined) {
       if (parents !== undefined) {
         throw new TypeError('An edit session sets the parents');
@@ -32022,7 +32339,13 @@ class Storage {
         const node = await load(hash);
         return node !== null;
       };
-      const base = await editParents(this.#edits, edit, command.id, isStored);
+      const base = await editParents(
+        this.#edits,
+        edit,
+        command.id,
+        isStored,
+        isSignedWrite(entity, before?.meta, sign),
+      );
       if (base === null) throw unknownEditSession();
       return base;
     }
@@ -32095,7 +32418,7 @@ class Storage {
     // A write is signed or its proof verified; a policy change keeps the
     // previous proof, which must still cover the rewritten fields
     const isWrite = plan.mode === 'write';
-    const proof = isWrite
+    const signed = isWrite
       ? await recordProof(
           fields,
           entity,
@@ -32104,8 +32427,9 @@ class Storage {
           this.#auth,
           this.#keys,
         )
-      : before.meta.proof;
-    if (proof) fields.proof = proof;
+      : { proof: before.meta.proof, proofs: before.meta.proofs };
+    if (signed.proof) fields.proof = signed.proof;
+    if (signed.proofs) fields.proofs = signed.proofs;
     if (!isWrite) await this.#verifyProof({ meta: fields });
     // An unchanged write returns before encrypting and checksumming. An
     // import that only adds history below the heads is no such write
@@ -32116,6 +32440,7 @@ class Storage {
       !addsHistory &&
       before &&
       Boolean(before.meta.proof) === Boolean(fields.proof) &&
+      sameJson(before.meta.proofs ?? null, fields.proofs ?? null) &&
       before.meta.revision === revision
     ) {
       return revision;
@@ -32580,12 +32905,13 @@ class Storage {
     const sweep = async () => {
       await this.#purgeEdits();
       const isCompacted = (meta) => {
+        if (!hasNodes(meta)) return false;
         const entity = this.#entities.get(meta.entity);
         return entity !== undefined && entity.retention !== 'full';
       };
       const after = cursor ?? '';
       const page = await this.#observe(() =>
-        this.#versionedPage(after, stop, limit, isCompacted),
+        this.#recordPage(after, stop, limit, isCompacted),
       );
       const counts = { compacted: 0, removed: 0, deferred: 0 };
       const result = { cursor: page.cursor, ...counts };
@@ -32700,7 +33026,8 @@ class Storage {
     const { state } = decision;
     // Staging takes null for a deletion, which only an absent state is
     if (state.present) validateData(entity, state.value);
-    const command = commandOf('resolve', id, null, { signal: options.signal });
+    const { sign, signal } = options;
+    const command = commandOf('resolve', id, null, { sign, signal });
     const { plan, data } = versionPlan(command, entity, before, {
       heads: [node.hash],
       nodes: [[node.hash, node.node]],
@@ -32754,11 +33081,13 @@ class Storage {
     }
     const base = session.base;
     const shown = base === null ? null : heads.toSorted();
-    if (!rebase || sameJson(base, shown)) return session;
+    const { authored } = this.#edits.own(session.session, id);
+    const isShown = authored === null && sameJson(base, shown);
+    if (!rebase || isShown) return session;
     const check = () => this.#hasNodes(id, shown);
     const isStored = await this.#observe(check);
     if (!isStored) throw editBaseUnavailable();
-    await this.#edits.advance(session.session, id, shown);
+    await this.#edits.advance(session.session, id, shown, null);
     return session;
   }
 
@@ -33127,12 +33456,20 @@ class Storage {
   // waits for unlock
   async #verifyNodes(signal) {
     const stop = anySignal(signal, this.#lifetime.signal);
+    // The records that have nodes, and those that have or need a signature
+    const isVerified = (meta) => {
+      if (hasNodes(meta) || isSignedRecord(meta)) return true;
+      const entity = this.#entities.get(meta.entity);
+      return entity !== undefined && isSignedWrite(entity, meta, false);
+    };
     let cursor = '';
     while (cursor !== null) {
       const after = cursor;
       let page;
       try {
-        page = await this.#observe(() => this.#versionedPage(after, stop));
+        const read = () =>
+          this.#recordPage(after, stop, RETAIN_LIMIT, isVerified);
+        page = await this.#observe(read);
       } catch (error) {
         if (error?.code !== 'ECORRUPT') throw error;
         return error.message;
@@ -33147,14 +33484,9 @@ class Storage {
     return '';
   }
 
-  // Ids of the versioned records that `accepts` takes among the next
-  // `limit` slots after `after`; the cursor is null after the last slot
-  async #versionedPage(
-    after,
-    signal,
-    limit = RETAIN_LIMIT,
-    accepts = () => true,
-  ) {
+  // Ids of the records that `accepts` takes among the next `limit` slots
+  // after `after`; the cursor is null after the last slot
+  async #recordPage(after, signal, limit, accepts) {
     const ids = [];
     let cursor = null;
     let scanned = 0;
@@ -33163,7 +33495,7 @@ class Storage {
       if (scanned === limit) return { ids, cursor };
       scanned++;
       cursor = slot;
-      if (meta.strategy === 'versioned' && accepts(meta)) ids.push(meta.id);
+      if (accepts(meta)) ids.push(meta.id);
     }
     return { ids, cursor: null };
   }
@@ -33174,9 +33506,21 @@ class Storage {
   // removed or whose record was replaced meanwhile is not damage
   async #verifyRecordNodes(id, signal) {
     let meta = null;
+    const inspect = async () => {
+      try {
+        return (await this.#records.inspect(id))?.meta;
+      } catch (error) {
+        const { code, message } = error ?? {};
+        if (code !== 'EACCESS' && code !== 'ESCHEMA') throw error;
+        // The schema may lack the collection of the record
+        const text =
+          code === 'ESCHEMA' ? `: ${message}` : ' has no accepted signature';
+        throw codedError('ECORRUPT', `Record ${id}${text}`);
+      }
+    };
     const heads = async () => {
-      const found = (await this.#records.inspect(id))?.meta;
-      if (found?.strategy !== 'versioned') return;
+      const found = await inspect();
+      if (!found || !hasNodes(found)) return;
       for (const hash of found.heads) {
         const entry = await this.#records.readNodeEntry(id, hash, found);
         if (entry) continue;
@@ -33196,8 +33540,8 @@ class Storage {
       const failed = await corruption(() => read(record));
       if (!failed) continue;
       const confirm = async () => {
-        const current = (await this.#records.inspect(id))?.meta;
-        if (current?.strategy === 'versioned') await read(current);
+        const current = await inspect();
+        if (current && hasNodes(current)) await read(current);
       };
       const damage = await this.#observe(() => corruption(confirm));
       if (damage) return damage;
