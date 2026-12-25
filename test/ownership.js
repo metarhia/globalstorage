@@ -8,17 +8,19 @@ const { installMockOpfs } = require('./utils/mock-opfs.js');
 const { MockSyncFileHandle } = require('./utils/mock-opfs.js');
 const { MockIndexedDB } = require('./utils/mock-browser.js');
 const { sleep, until, isPending, within } = require('./utils/owner.js');
+const { openOwner } = require('./utils/owner.js');
 const { startExecutor, connectExecutor } = require('./utils/owner.js');
 const { blockSyncWrites, countSyncWrites } = require('./utils/owner.js');
 const { openOwnerFiles } = require('../lib/fsi-browser.js');
-const { installOwner, connectStorageOwner } = require('../lib/owner.js');
-const { installStorageOwner } = require('../lib/owner.js');
-const { attachIo, serveIo } = require('../lib/owner.js');
-const { IO_PROTOCOL, LEASE_EXPIRE } = require('../lib/ownership.js');
-const { EXECUTOR_FAILURES } = require('../lib/ownership.js');
-const { rootLock, leaseDbName } = require('../lib/ownership.js');
-const { ownershipOf } = require('../lib/ownership.js');
-const { ROOT_PREFIX, errorRecord, errorFrom } = require('../lib/ownership.js');
+const { installOwner, connectStorageOwner } = require('../lib/root-owner.js');
+const { installStorageOwner } = require('../lib/root-owner.js');
+const { attachIo, serveIo } = require('../lib/root-owner.js');
+const { IO_PROTOCOL, LEASE_EXPIRE } = require('../lib/root-ownership.js');
+const { EXECUTOR_FAILURES } = require('../lib/root-ownership.js');
+const { rootLock, leaseDbName } = require('../lib/root-ownership.js');
+const { ownershipOf } = require('../lib/root-ownership.js');
+const { ROOT_PREFIX } = require('../lib/root-ownership.js');
+const { errorRecord, errorFrom } = require('../lib/root-ownership.js');
 
 const FOLDER = 'binaries/media/bodies';
 
@@ -26,12 +28,6 @@ const setup = (t) => {
   const mock = installMockOpfs();
   t.after(() => mock.uninstall());
   return mock.browser;
-};
-
-const openOwner = async (t, context, path) => {
-  const files = await openOwnerFiles(path, {}, context.platform);
-  t.after(() => files.close());
-  return files;
 };
 
 const rootRequests = (browser, path) =>

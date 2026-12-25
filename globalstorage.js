@@ -1,8 +1,9 @@
 'use strict';
 
 const { Storage, open } = require('./lib/storage.js');
-const { installStorageOwner, connectStorageOwner } = require('./lib/owner.js');
-const { attachStorageIo, serveStorageIo } = require('./lib/owner.js');
+const { installStorageOwner } = require('./lib/root-owner.js');
+const { connectStorageOwner } = require('./lib/root-owner.js');
+const { attachStorageIo, serveStorageIo } = require('./lib/root-owner.js');
 const { Reference, Record, Collection } = require('./lib/views.js');
 const { SmartContract, DataReader } = require('./lib/contract.js');
 const { KeyStore, verifyKeyHistory } = require('./lib/keys.js');

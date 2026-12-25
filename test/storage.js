@@ -7,6 +7,7 @@ const path = require('node:path');
 const { open, Storage, createMemoryFiles, Permissions } = require('..');
 const { useTemp } = require('./utils/temp.js');
 const { recordFolder, recordName } = require('./utils/layout.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const mockSchema = {
   entities: {
@@ -295,8 +296,7 @@ test('schema upgrades publish equal values and retain history', async (t) => {
     const page = await store.sync.exportPage(cursor, { access });
     await peer.sync.importPage(page.records, {
       access,
-      revisionNodes: (offer, cursor, request) =>
-        store.sync.revisionNodes(offer, cursor, { access, ...request }),
+      revisionNodes: nodesFrom(store, access),
     });
     if (!page.more) break;
     cursor = page.cursor;

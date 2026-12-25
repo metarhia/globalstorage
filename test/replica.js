@@ -3,11 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, Permissions, generateKeys } = require('..');
+const { nodesFrom } = require('./utils/pages.js');
 
 const access = Permissions.local([{ read: true, write: true, delete: true }]);
 const resolveFrom = (source) => ({
-  revisionNodes: (offer, cursor, request) =>
-    source.sync.revisionNodes(offer, cursor, { access, ...request }),
+  revisionNodes: nodesFrom(source, access),
 });
 const move = async (from, to, cursor = null) => {
   for (;;) {

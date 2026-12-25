@@ -3,6 +3,7 @@
 const timers = require('node:timers/promises');
 
 const { Emitter } = require('metautil');
+const { Permissions, registerStorage } = require('../..');
 
 const copy = (data) => {
   const json = JSON.stringify(data);
@@ -260,11 +261,22 @@ class Connection extends Emitter {
   }
 }
 
+// A storage served to connections made on `units`: the caller closes the
+// service, in the order its test needs
+const serveStorage = (storage, options = {}) => {
+  const units = {};
+  const permissions = new Permissions();
+  const settings = { permissions, methods: ROUTES, ...options };
+  const service = registerStorage(createHost(units), storage, settings);
+  return { units, permissions, service };
+};
+
 module.exports = {
   Connection,
   tick,
   until,
   createHost,
+  serveStorage,
   ROUTES,
   BINARY_ROUTES,
 };

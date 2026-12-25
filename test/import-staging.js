@@ -6,15 +6,16 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 
-const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { open, createMemoryFiles, Permissions } = require('..');
 const { logicalRevision } = require('../lib/records.js');
 const { revisionId } = require('../lib/revisions.js');
 const { isDigest } = require('../lib/format.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
 const { openFiles } = require('../lib/fsi-node.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { crashed, crashable } = require('./utils/crash.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const schema = { entities: { Doc: { strategy: 'versioned' } } };
 const rules = [{ read: true, write: true, delete: true }];
@@ -34,8 +35,7 @@ const source = async (t, updates) => {
   for (let n = 1; n <= updates; n++) await db.update(id, { n });
   const page = await db.sync.exportPage(null, { access });
   const offer = page.records.find((message) => message.id === id);
-  const revisionNodes = (message, cursor, request) =>
-    db.sync.revisionNodes(message, cursor, { access, ...request });
+  const revisionNodes = nodesFrom(db, access);
   return { db, id, offer, revisionNodes };
 };
 
@@ -746,10 +746,7 @@ test('an import that stays stale fails its page as before', async (t) => {
 
 test('a pushed import goes on through commits to its record', async (t) => {
   const { db, id, offer, revisionNodes, files } = await diverged(t, 140);
-  const units = {};
-  const permissions = new Permissions();
-  const host = createHost(units);
-  const service = registerStorage(host, db, { permissions, methods: ROUTES });
+  const { units, permissions, service } = serveStorage(db);
   const socket = new Connection(units);
   socket.open();
   t.after(async () => {
@@ -778,13 +775,7 @@ test('a pushed import goes on through commits to its record', async (t) => {
 test('a pushed import drops its staging when it ends', async (t) => {
   const { offer, revisionNodes } = await source(t, 69);
   const { db: storage, files } = await receiver(t);
-  const units = {};
-  const permissions = new Permissions();
-  const host = createHost(units);
-  const service = registerStorage(host, storage, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage);
   const socket = new Connection(units);
   socket.open();
   let isClosed = false;
@@ -882,13 +873,7 @@ test('lists of interrupted publications go with the next commit', async (t) => {
 const pushers = async (t, options = {}) => {
   const { offer, revisionNodes } = await source(t, 2);
   const { db, files } = await receiver(t);
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), db, {
-    ...options,
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(db, { ...options });
   t.after(() => service.close());
   const connect = async () => {
     const socket = new Connection(units);

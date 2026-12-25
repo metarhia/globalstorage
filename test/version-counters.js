@@ -7,7 +7,7 @@ const { open, Permissions, generateKeys } = require('..');
 const { versionDigest, versionId } = require('../lib/revisions.js');
 const { nextClock, nextDot } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
-const { exportAll } = require('./utils/pages.js');
+const { exportAll, messageOf } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -30,16 +30,8 @@ const move = async (from, to) => {
   await to.sync.importPage(records, { access });
 };
 
-const messageOf = async (from, id) => {
-  const page = await from.sync.exportPage(null, {
-    access,
-    selection: { ids: [id] },
-  });
-  return page.records[0];
-};
-
 const dotsOf = async (from, id) => {
-  const message = await messageOf(from, id);
+  const message = await messageOf(from, id, access);
   return message.versions.map((version) => version.clock.dot);
 };
 
@@ -118,7 +110,7 @@ test('a dot counter stops at the safe integer limit', () => {
 test('a first copy may not claim dots of this replica', async (t) => {
   const [a, b] = await openMany(t, 2);
   const id = await a.insert({ n: 1 }, { entity });
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const A = a.replica;
   const B = b.replica;
   const claims = [
@@ -207,13 +199,13 @@ test('an authority state must cover every local head', async (t) => {
   await move(c, b);
   assert.deepEqual(await b.get(id), { owner: 'c' });
   for (let i = 0; i < 70; i++) await b.update(id, { owner: `b${i}` });
-  const [version] = (await messageOf(b, id)).versions;
+  const [version] = (await messageOf(b, id, access)).versions;
   assert.deepEqual(version.clock.dot, [b.replica, 71]);
   assert.deepEqual(version.clock.seen[b.replica], [[1, 71]]);
 });
 
 const ownEntry = async (db, id) => {
-  const message = await messageOf(db, id);
+  const message = await messageOf(db, id, access);
   assert.equal(message.versions.length, 1);
   const [{ clock }] = message.versions;
   assert.equal(clock.dot[0], db.replica);

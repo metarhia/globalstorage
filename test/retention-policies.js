@@ -3,19 +3,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const {
-  open,
-  Permissions,
-  registerStorage,
-  createMemoryFiles,
-  generateKeys,
-} = require('..');
+const { open, Permissions, createMemoryFiles, generateKeys } = require('..');
 const { retentionPlan } = require('../lib/retention.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
 const { SYNC_STORAGE } = require('../lib/sync.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
-const { exportAll } = require('./utils/pages.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
+const { exportAll, nodesFrom } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -129,19 +123,13 @@ const move = async (from, to) => {
   const records = await exportAll(from, access);
   await to.sync.importPage(records, {
     access,
-    revisionNodes: (offer, cursor, request) =>
-      from.sync.revisionNodes(offer, cursor, { access, ...request }),
+    revisionNodes: nodesFrom(from, access),
   });
 };
 
 // A client of `db` attested as `phone`: presenting a journal cursor acks it
 const client = async (t, db) => {
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), db, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(db);
   const socket = new Connection(units);
   socket.open();
   t.after(() => {

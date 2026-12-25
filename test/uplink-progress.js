@@ -5,7 +5,12 @@ const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { open, Permissions, registerStorage, openFiles } = require('..');
 const { useTemp } = require('./utils/temp.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const {
+  Connection,
+  serveStorage,
+  ROUTES,
+  createHost,
+} = require('./utils/metacom.js');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 
 const HOUR = 3600000;
@@ -16,12 +21,7 @@ const rules = [{ read: true, write: true, delete: true }];
 // A hub serving attested replicas; each `attach` is one uplink to it
 const hub = async (t, options = {}) => {
   const db = await open({ memory: true, ...options });
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), db, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(db);
   t.after(async () => {
     service.close();
     await db.close();

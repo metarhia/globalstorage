@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { open, createMemoryFiles, compoundId } = require('..');
 const { recordSlot } = require('../lib/records.js');
+const { bySlot } = require('./utils/layout.js');
 
 const schema = {
   entities: {
@@ -14,8 +15,6 @@ const schema = {
     Plain: { fields: { kind: 'string' } },
   },
 };
-const bySlot = (a, b) =>
-  Number(recordSlot(a) > recordSlot(b)) - Number(recordSlot(a) < recordSlot(b));
 const idOf = (n) => compoundId('item', 'scope', `n${n}`);
 const PATHS = {
   scan: { entity: 'Plain', where: { kind: 'a' } },

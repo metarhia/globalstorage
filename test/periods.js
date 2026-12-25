@@ -12,13 +12,15 @@ const { verifyKeyHistory, KeyStore, exportKey } = require('..');
 const { verifyNodeKeys, nodeKeyLink, endorseNodeKey } = require('..');
 const { signRestart, compareRecordReference } = require('..');
 const { ListTree } = require('../lib/periods.js');
-const { leafHash, merkleRoot, inclusionProof } = require('../lib/merkle.js');
+const { leafHash, merkleRoot } = require('../lib/merkle.js');
 const { entryList, entryHash } = require('../lib/entries.js');
 const { entryGenesis, skipOf } = require('../lib/entries.js');
 const { sign } = require('../lib/crypto.js');
 const { digest } = require('../lib/format.js');
 const { crashable } = require('./utils/crash.js');
-const { createUnlockKey } = require('./utils/keys.js');
+const { createUnlockKey, spkiOf } = require('./utils/keys.js');
+const { prng } = require('./utils/random.js');
+const { treeRoot, inclusionProof } = require('./utils/merkle.js');
 
 const MINUTE = 60000;
 const FIVE = 300000;
@@ -32,17 +34,6 @@ const RECORDS = 'periods/records/0';
 
 let nodeKeys = null;
 const keysOf = () => (nodeKeys ??= generateKeys('sign'));
-
-// A deterministic generator, so that a failing size can be found again
-const prng = (seed) => {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-};
 
 const randomDigest = (random) => {
   let text = '';
@@ -198,7 +189,8 @@ test('the stored tree has the root and paths of RFC 9162', async () => {
       hashes.push(await leafHash(`list:${leaf.slot}`, leaf.hash));
     }
     const memo = new Map();
-    const root = await merkleRoot(hashes, memo);
+    const root = await treeRoot(hashes, memo);
+    assert.equal(await merkleRoot(hashes), root);
     assert.equal(await tree.root(target), root, `root of ${target}`);
     const cold = new ListTree(files, 'tree');
     assert.equal(await cold.root(target), root, `stored root of ${target}`);
@@ -1615,9 +1607,6 @@ test('a saved period block survives a crash and a key rotation', async (t) => {
   );
   assert.deepEqual((await back.storage.periods.verify()).problems, []);
 });
-
-const spkiOf = async (key) =>
-  Buffer.from(await exportKey(key, 'spki')).toString('base64url');
 
 test('a rotation signs the records from the next seq', async () => {
   const node = await openRotating();

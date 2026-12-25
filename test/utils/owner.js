@@ -4,11 +4,11 @@ const { setTimeout: sleep } = require('node:timers/promises');
 
 const metautil = require('metautil');
 
-const { serveIo } = require('../../lib/owner.js');
+const { serveIo } = require('../../lib/root-owner.js');
 const { openOwnerFiles } = require('../../lib/fsi-browser.js');
-const { IO_PROTOCOL, ownershipOf } = require('../../lib/ownership.js');
-const { ROOT_PREFIX, rootLock } = require('../../lib/ownership.js');
-const { leaseDbName } = require('../../lib/ownership.js');
+const { IO_PROTOCOL, ownershipOf } = require('../../lib/root-ownership.js');
+const { ROOT_PREFIX, rootLock } = require('../../lib/root-ownership.js');
+const { leaseDbName } = require('../../lib/root-ownership.js');
 const { MockFileHandle, MockSyncFileHandle } = require('./mock-opfs.js');
 const { installMockOpfs } = require('./mock-opfs.js');
 const { createFakeIndexedDb } = require('./fake-idb.js');

@@ -7,6 +7,7 @@ const { open, compoundId } = require('..');
 const { crashed, crashable } = require('./utils/crash.js');
 const { DiskIndex } = require('../lib/index-disk.js');
 const { encodeKey, keyBounds } = require('../lib/indexes.js');
+const { generator } = require('./utils/random.js');
 
 const Item = {
   fields: { kind: 'string', n: 'number', title: 'string' },
@@ -16,14 +17,6 @@ const schema = { entities: { Item } };
 const entity = 'Item';
 const KINDS = ['a', 'ab', 'b', 'ba', 'c'];
 const WORDS = ['alpha', 'beta', 'gamma', 'delta'];
-
-const generator = (seed) => {
-  let state = seed;
-  return (limit) => {
-    state = (state * 48271) % 2147483647;
-    return Math.floor((state / 2147483647) * limit);
-  };
-};
 
 // Memory files read as a disk root: the storage keeps a disk index there
 const diskFiles = (files) => ({ ...files, root: 'disk' });

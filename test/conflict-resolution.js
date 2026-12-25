@@ -6,6 +6,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 
 const { open, generateKeys, createMemoryFiles, Permissions } = require('..');
 const { SYNC_STORAGE } = require('../lib/sync.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const CHANGED = { code: 'ECONFLICT', message: 'Conflict changed' };
 const NOT_APPLICABLE = { code: 'EINVALID' };
@@ -425,8 +426,7 @@ test('a refused merge of an import names its record', async (t) => {
   const plain = Permissions.local(rules);
   const move = async (from, to, access) => {
     const page = await from.sync.exportPage(null, { access: plain });
-    const revisionNodes = (offer, cursor, request) =>
-      from.sync.revisionNodes(offer, cursor, { access: plain, ...request });
+    const revisionNodes = nodesFrom(from, plain);
     await to.sync.importPage(page.records, { access, revisionNodes });
   };
   // The grant refuses only the merged state

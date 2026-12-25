@@ -4,14 +4,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, Permissions, createMemoryFiles, generateKeys } = require('..');
-const { registerStorage } = require('..');
 const { versionDigest, versionId } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
 const { shareDataKey } = require('./utils/keys.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
-const { exportAll } = require('./utils/pages.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
+const { exportAll, messageOf } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -36,16 +35,8 @@ const move = async (from, to, grant = access) => {
   return records;
 };
 
-const messageOf = async (from, id) => {
-  const page = await from.sync.exportPage(null, {
-    access,
-    selection: { ids: [id] },
-  });
-  return page.records[0];
-};
-
 const clocksOf = async (from, id) => {
-  const message = await messageOf(from, id);
+  const message = await messageOf(from, id, access);
   return message.versions.map((version) => version.clock);
 };
 
@@ -292,7 +283,7 @@ test('forged versions are refused and write nothing', async (t) => {
   const id = await a.insert({ n: 1 }, { entity });
   await move(a, b);
   await b.update(id, { n: 2 });
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const [own] = await clocksOf(b, id);
   const A = a.replica;
   const B = b.replica;
@@ -496,7 +487,7 @@ test('a forged version cannot resurrect a deleted record', async (t) => {
   const id = await a.insert({ text: 'alive' }, { entity });
   await move(a, b);
   await a.delete(id);
-  const deletion = await messageOf(a, id);
+  const deletion = await messageOf(a, id, access);
   await b.sync.importPage([deletion], { access });
   const before = await b.metadata(id);
   const [tombstone] = deletion.versions;
@@ -548,7 +539,7 @@ test('revision routes serve history records only', async (t) => {
   }
   const page = await a.sync.revisionNodes(await offer(book), null, { access });
   assert.equal(page.nodes.length, 1);
-  const header = await messageOf(a, draft);
+  const header = await messageOf(a, draft, access);
   const { versions, ...rest } = header;
   assert.equal(versions.length, 1);
   const history = { ...rest, kind: 'revisions' };
@@ -556,7 +547,7 @@ test('revision routes serve history records only', async (t) => {
     code: 'EPROTOCOL',
     message: 'Wrong record message',
   });
-  const bookMessage = await messageOf(a, book);
+  const bookMessage = await messageOf(a, book, access);
   const swapped = { ...bookMessage, kind: 'versions', versions };
   await assert.rejects(b.sync.importPage([swapped], { access }), {
     code: 'EPROTOCOL',
@@ -727,7 +718,7 @@ test('a message cannot change the receiver record policy', async (t) => {
   const id = 'kept-local';
   await a.insert({ n: 1 }, { id, entity });
   await b.insert({ n: 0 }, { id, entity, sync: 'local' });
-  const message = await messageOf(a, id);
+  const message = await messageOf(a, id, access);
   for (const forged of [message, { ...message, sync: 'snapshot' }]) {
     await assert.rejects(b.sync.importPage([forged], { access }), {
       code: 'EACCESS',
@@ -747,7 +738,7 @@ test('resolving all heads keeps clocks compact', async (t) => {
     await b.update(id, { title: `b${round}` });
     await move(a, b);
     await move(b, a);
-    const { versions } = await messageOf(a, id);
+    const { versions } = await messageOf(a, id, access);
     assert.equal(versions.length, 2);
     const theirs = versions.find((item) => item.clock.dot[0] === b.replica).id;
     // A branch from an older parent leaves a gap in this replica's dots
@@ -782,12 +773,7 @@ test('an uplink exchanges sealed versions both ways', async (t) => {
     open({ memory: true, schema }),
     open({ memory: true, schema }),
   ]);
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), remote, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(remote);
   const { secretKey: key } = await generateKeys('data');
   const socket = new Connection(units);
   socket.open();
@@ -841,7 +827,7 @@ test('one versions message searches a bounded local history', async (t) => {
   const id = await a.insert({ n: 0 }, { entity });
   await move(a, b);
   for (let n = 1; n <= 300; n++) await b.update(id, { n });
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const versions = [];
   for (let i = 0; i < 64; i++) {
     const replica = replicaId(i + 1);
@@ -901,7 +887,7 @@ test('a present version with a null value needs valid data', async (t) => {
   const { a, b } = await openPair(t);
   const id = await a.insert({ n: 1 }, { entity });
   await move(a, b);
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const clock = { dot: [a.replica, 2], seen: { [a.replica]: [[1, 2]] } };
   const version = await versionOf(base, { present: true, value: null }, clock);
   const before = await b.metadata(id);
@@ -916,7 +902,7 @@ test('a present version with a null value needs valid data', async (t) => {
 test('offered versions may not share a dot', async (t) => {
   const { a, b } = await openPair(t);
   const id = await a.insert({ n: 1 }, { entity });
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const dot = [OUTSIDER, 1];
   const versions = [
     await versionOf(base, present({ n: 2 }), {
@@ -946,7 +932,7 @@ test('null record data is refused locally as on import', async (t) => {
     assert.deepEqual(await a.metadata(id), before, name);
   }
   const id = await a.insert({ n: 1 }, { entity });
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   await b.sync.importPage([base], { access });
   const clock = {
     dot: [a.replica, 2],
@@ -966,7 +952,7 @@ test('a grant of a replica names no unknown edits of others', async (t) => {
   const grantOf = (replica) => Permissions.local(rules, { replica });
   const id = await a.insert({ n: 1 }, { entity });
   await move(a, node, grantOf(a.replica));
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const top = Number.MAX_SAFE_INTEGER;
   const own = { [OUTSIDER]: [[1, 1]] };
   const clocks = [
@@ -1019,7 +1005,7 @@ test('a page of edits under the name of a replica hides none', async (t) => {
   const grantOf = (replica) => Permissions.local(rules, { replica });
   const id = await a.insert({ n: 1 }, { entity });
   await move(a, node, grantOf(a.replica));
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const offers = [];
   for (let n = 2; n <= 5; n++) {
     const clock = { dot: [a.replica, n], seen: { [a.replica]: [[1, n]] } };
@@ -1044,7 +1030,7 @@ test('a page of edits under the name of a replica hides none', async (t) => {
 test('competing heads fit in one page together', async (t) => {
   const { a, b } = await openPair(t);
   const id = await a.insert({ text: '' }, { entity });
-  const base = await messageOf(a, id);
+  const base = await messageOf(a, id, access);
   const offers = [];
   for (let i = 1; i <= 4; i++) {
     const clock = {

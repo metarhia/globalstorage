@@ -2,11 +2,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { open, Permissions, registerStorage } = require('..');
+const { open, Permissions } = require('..');
 const { createMemoryFiles, createUuid } = require('..');
 const { RefusedRecords } = require('../lib/conflicts.js');
 const { logicalRevision } = require('../lib/records.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
@@ -27,12 +27,7 @@ const refusing = () => {
 };
 
 const serve = (db, grant = rules) => {
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), db, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(db);
   const connect = () => {
     const socket = new Connection(units);
     const token = permissions.grant(grant);

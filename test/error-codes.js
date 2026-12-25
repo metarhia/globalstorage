@@ -3,23 +3,17 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, registerStorage } = require('..');
+const { open } = require('..');
 const { codedError } = require('../lib/format.js');
 const { generateKeys, sealBytes, openBytes } = require('..');
 const { openFiles } = require('../lib/fsi-node.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
 const general = [{ read: true, write: true, delete: true }];
 
 const serve = (storage) => {
-  const units = {};
-  const permissions = new Permissions();
-  const host = createHost(units);
-  const service = registerStorage(host, storage, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage);
   const socket = new Connection(units);
   socket.open();
   const call = async (method, args) => {

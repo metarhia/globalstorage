@@ -1,9 +1,17 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { open, createMemoryFiles } = require('../..');
 const { canonical } = require('../../lib/format.js');
 
 const BATCH = 1024;
+
+// A storage in memory that closes after the test
+const openMemory = async (t, options) => {
+  const storage = await open({ files: createMemoryFiles(), ...options });
+  t.after(() => storage.close());
+  return storage;
+};
 
 // Appends `count` entries `op-<i>` from `from`, in batches
 const fill = async (log, from, count, text = 'message') => {
@@ -59,4 +67,4 @@ const counted = (files) => {
   return { files: wrapped, take };
 };
 
-module.exports = { BATCH, fill, listFolder, contents, counted };
+module.exports = { BATCH, openMemory, fill, listFolder, contents, counted };

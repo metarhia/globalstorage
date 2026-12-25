@@ -3,9 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, registerStorage } = require('..');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { open, Permissions } = require('..');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { recordedDatabase } = require('./utils/recorded.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const schema = { entities: { Doc: { strategy: 'versioned' } } };
 const rights = { read: true, write: true };
@@ -22,11 +23,7 @@ const deletedOffer = async (t) => {
   const page = await source.sync.exportPage(null, { access: sourceGrant });
   const offer = page.records.find((message) => message.id === id);
   assert.equal(offer.deleted, true);
-  const revisionNodes = (message, cursor, request) =>
-    source.sync.revisionNodes(message, cursor, {
-      access: sourceGrant,
-      ...request,
-    });
+  const revisionNodes = nodesFrom(source, sourceGrant);
   return { source, offer, revisionNodes };
 };
 
@@ -49,13 +46,7 @@ test('a deleted head needs the delete right before staging', async (t) => {
 test('the service route stages no deleted head without delete', async (t) => {
   const { source, offer } = await deletedOffer(t);
   const { storage, changes, watch } = await recordedDatabase(t, schema);
-  const units = {};
-  const permissions = new Permissions();
-  const host = createHost(units);
-  const service = registerStorage(host, storage, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage);
   const socket = new Connection(units);
   socket.open();
   t.after(async () => {

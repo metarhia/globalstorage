@@ -4,8 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { setImmediate: tick } = require('node:timers/promises');
-const { open, Permissions, registerStorage } = require('..');
-const { Connection, createHost, ROUTES, until } = require('./utils/metacom.js');
+const { open, Permissions } = require('..');
+const { Connection, serveStorage, until } = require('./utils/metacom.js');
 
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
 
@@ -13,12 +13,7 @@ const rules = [{ scope: 'room', read: true, write: true, delete: true }];
 const serveFiltered = async (t, filter) => {
   const local = await open({ memory: true });
   const remote = await open({ memory: true });
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), remote, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(remote);
   t.after(async () => {
     await local.close();
     service.close();

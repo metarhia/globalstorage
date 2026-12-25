@@ -7,21 +7,14 @@ const { open, createMemoryFiles, Permissions } = require('..');
 const { skipOf, entryPath, verifyEntries } = require('..');
 const { operationBucket } = require('../lib/entry-index.js');
 const { EntryFiles, changeList } = require('../lib/entries.js');
-const { crashed, crashable } = require('./utils/crash.js');
-const { fill, listFolder, contents } = require('./utils/entries.js');
+const { crashed, crashable, eachCut } = require('./utils/crash.js');
+const { openMemory, fill, listFolder } = require('./utils/entries.js');
+const { contents } = require('./utils/entries.js');
 
 const schema = { entities: { Message: { strategy: 'log' } } };
 const secret = { entities: { Message: { strategy: 'log', encrypt: 'data' } } };
 
-const openMemory = async (t, options = {}) => {
-  const storage = await open({
-    files: createMemoryFiles(),
-    schema,
-    ...options,
-  });
-  t.after(() => storage.close());
-  return storage;
-};
+const openStorage = (t, options = {}) => openMemory(t, { schema, ...options });
 
 const range = (first, last) =>
   Array.from({ length: last - first + 1 }, (_, i) => first + i);
@@ -84,7 +77,7 @@ test('a path between any two entries takes about 3 log2(n) steps', () => {
 });
 
 test('appends are atomic, ordered and idempotent by operation', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   const empty = await log.head();
   assert.equal(empty.seq, 0);
@@ -115,7 +108,7 @@ test('appends are atomic, ordered and idempotent by operation', async (t) => {
 });
 
 test('pages cover the tail, block edges and both directions', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   await fill(log, 0, 50);
   const seqs = (page) => page.entries.map((entry) => entry.seq);
@@ -202,7 +195,7 @@ test('verify walks the skip path and reports a damaged file', async (t) => {
 });
 
 test('a path of links carries no content or erasure state', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   await fill(log, 0, 35);
   await log.erase(1, { mark: 35 });
@@ -233,7 +226,7 @@ test('a path of links carries no content or erasure state', async (t) => {
 });
 
 test('a partial entry cannot pass for a link or an erasure', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   const { entries } = await log.append(item('one'));
   const [entry] = entries;
@@ -253,7 +246,7 @@ test('a partial entry cannot pass for a link or an erasure', async (t) => {
 });
 
 test('erasure keeps links, marks and the position', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   await fill(log, 0, 40);
   assert.equal(await log.erase(5, { mark: 40 }), 'erased');
@@ -280,7 +273,7 @@ test('erasure keeps links, marks and the position', async (t) => {
 });
 
 test('a log refuses records and a copy, and a copy an append', async (t) => {
-  const storage = await openMemory(t, {
+  const storage = await openStorage(t, {
     schema: {
       entities: {
         Message: { strategy: 'log' },
@@ -299,7 +292,7 @@ test('a log refuses records and a copy, and a copy an append', async (t) => {
   await assert.rejects(copy.store(page), { code: 'EINVALID' });
   await assert.rejects(copy.read(), { code: 'EINVALID' });
   await assert.rejects(copy.remove(), { code: 'EINVALID' });
-  const source = await openMemory(t);
+  const source = await openStorage(t);
   const remote = source.entryLog('Message', 'copied');
   await remote.append(item('r'));
   const copied = storage.entryCopy('Message', 'copied');
@@ -310,7 +303,7 @@ test('a log refuses records and a copy, and a copy an append', async (t) => {
 });
 
 test('grants select the log by entity and scope', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   const reader = Permissions.local([
     { entity: 'Message', scope: 'room', read: true },
@@ -341,7 +334,7 @@ test('grants select the log by entity and scope', async (t) => {
 });
 
 test('a list refuses grant callbacks, asks a grant in the lock', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   await log.append(item('private'));
   const rules = [{ entity: 'Message', scope: 'room', read: true, write: true }];
@@ -436,7 +429,7 @@ test('periods never go back when the clock does', async (t) => {
   const times = [10 * 300000 + 5, 9 * 300000, 12 * 300000 + 1, 3];
   let call = 0;
   const now = () => times[Math.min(call++, times.length - 1)];
-  const storage = await openMemory(t, { now });
+  const storage = await openStorage(t, { now });
   const log = storage.entryLog('Message', 'room');
   const periods = [];
   for (let i = 0; i < 4; i++) {
@@ -476,35 +469,17 @@ test('appends run beside record writes and finish before close', async () => {
   });
 });
 
-const checkCuts = async (seed, operation, check) => {
-  const complete = await crashable(seed);
-  const reference = await open({ files: complete.files, schema });
-  complete.crashAfter();
-  await operation(reference);
-  const steps = complete.changes.slice();
-  const expected = await contents(reference.entryLog('Message', 'room'));
-  await reference.close();
-  assert.ok(steps.length > 0);
-  for (let count = 0; count < steps.length; count++) {
-    const context = `crash after ${steps.slice(0, count).join(', ')}`;
-    const run = await crashable(seed);
-    const crashing = await open({ files: run.files, schema });
-    run.crashAfter(count);
-    await assert.rejects(operation(crashing), crashed, context);
-    await crashing.close().catch(() => {});
-    const { files } = await crashable(run.disk);
-    const storage = await open({ files, schema });
-    try {
-      await check(storage, context);
-      await operation(storage);
-      const log = storage.entryLog('Message', 'room');
-      assert.deepEqual(await contents(log), expected, context);
-      assert.equal((await log.verify()).valid, true, context);
-    } finally {
-      await storage.close();
-    }
-  }
-  return steps;
+const checkCuts = (seed, operation, check) => {
+  const start = (files) => open({ files, schema });
+  const read = (storage) => contents(storage.entryLog('Message', 'room'));
+  const complete = async (storage, { context, expected }) => {
+    await check(storage, context);
+    await operation(storage);
+    const log = storage.entryLog('Message', 'room');
+    assert.deepEqual(await contents(log), expected, context);
+    assert.equal((await log.verify()).valid, true, context);
+  };
+  return eachCut(seed, { start, operation, read, check: complete });
 };
 
 const seeded = async (count) => {
@@ -539,30 +514,13 @@ test('a crash at every write of an append keeps the list whole', async () => {
 // Every cut of a first append leaves an empty list, never a damaged one,
 // and the same append then stores what it stores without a crash
 const cutFirst = async (start, append, read) => {
-  const complete = await crashable();
-  const reference = await start(complete.files);
-  complete.crashAfter();
-  await append(reference);
-  const steps = complete.changes.slice();
-  const expected = await read(reference);
-  await reference.close();
-  for (let count = 0; count < steps.length; count++) {
-    const context = `crash after ${steps.slice(0, count).join(', ')}`;
-    const run = await crashable();
-    const crashing = await start(run.files);
-    run.crashAfter(count);
-    await assert.rejects(append(crashing), crashed, context);
-    await crashing.close().catch(() => {});
-    const { files } = await crashable(run.disk);
-    const target = await start(files);
-    try {
-      assert.deepEqual(await read(target), [], context);
-      await append(target);
-      assert.deepEqual(await read(target), expected, context);
-    } finally {
-      await target.close();
-    }
-  }
+  const check = async (target, { context, expected }) => {
+    assert.deepEqual(await read(target), [], context);
+    await append(target);
+    assert.deepEqual(await read(target), expected, context);
+  };
+  const run = { start, operation: append, read, check };
+  const steps = await eachCut(undefined, run);
   return steps.map((step) => step.slice(step.lastIndexOf('/') + 1));
 };
 
@@ -736,7 +694,7 @@ test('appends that wait together share one commit', async (t) => {
 });
 
 test('a call leaves its group when aborted before the commit', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   const first = log.append(item('first'));
   const controller = new AbortController();

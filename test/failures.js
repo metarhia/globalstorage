@@ -4,11 +4,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, Permissions } = require('..');
-const { registerStorage, comparePeriodRecords } = require('..');
-const { installOwner } = require('../lib/owner.js');
+const { comparePeriodRecords } = require('..');
+const { installOwner } = require('../lib/root-owner.js');
 const { openOwnerFiles } = require('../lib/fsi-browser.js');
 const { installMockOpfs } = require('./utils/mock-opfs.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -85,10 +85,7 @@ test('a detach during a cycle is no error', async () => {
   const local = await open({ memory: true });
   const errors = [];
   local.on('error', (error) => errors.push(error));
-  const units = {};
-  const permissions = new Permissions();
-  const settings = { permissions, methods: ROUTES };
-  const service = registerStorage(createHost(units), remote, settings);
+  const { units, permissions, service } = serveStorage(remote);
   const socket = new Connection(units);
   const token = permissions.grant(rules);
   socket.open();

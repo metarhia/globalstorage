@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, generateKeys } = require('..');
 const { Permissions, SmartContract } = require('..');
-const { remoteContract } = require('../lib/contract.js');
+const { remoteEvidence } = require('../lib/contract.js');
 const { crashable } = require('./utils/crash.js');
 
 const schema = { entities: { Item: {} } };
@@ -93,15 +93,13 @@ test('a contract entry follows the target commit', async (t) => {
   const { entry: named, ...request } = reference;
   assert.equal(named.seq, entry.seq);
   const ask = () =>
-    remoteContract(
-      storage,
-      'contractEvidence',
-      request,
-      () => true,
-      {},
+    remoteEvidence(storage, request, {
+      authorize: () => true,
+      context: {},
       access,
-      { immediate, signal: access.signal },
-    );
+      immediate,
+      signal: access.signal,
+    });
   assert.deepEqual(await ask(), { pending: true });
   clock.time = T0 + 2 * STEP;
   await storage.periods.advance();
@@ -214,10 +212,9 @@ test('evidence needs the right to read what the call read', async (t) => {
   const ask = (rules) => {
     const access = Permissions.local(rules);
     const { signal } = access;
-    const options = { immediate, signal };
-    const method = 'contractEvidence';
-    const allow = () => true;
-    return remoteContract(storage, method, request, allow, {}, access, options);
+    const authorize = () => true;
+    const options = { authorize, context: {}, access, immediate, signal };
+    return remoteEvidence(storage, request, options);
   };
   const narrow = [{ scope: 'own', read: true }];
   await assert.rejects(ask(narrow), { code: 'EACCESS' });

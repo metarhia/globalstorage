@@ -3,9 +3,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, registerStorage } = require('..');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { open, Permissions } = require('..');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { recordedDatabase } = require('./utils/recorded.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const schema = {
   entities: {
@@ -43,11 +44,7 @@ const disguisedRecords = async (t) => {
     const record = page.records.find((message) => message.id === id);
     return { ...record, ...binaryFields };
   };
-  const revisionNodes = (offer, cursor, request) =>
-    source.sync.revisionNodes(offer, cursor, {
-      access: sourceGrant,
-      ...request,
-    });
+  const revisionNodes = nodesFrom(source, sourceGrant);
   const immutable = disguise(note);
   const offer = disguise(doc);
   const mutable = disguise(memo);
@@ -55,13 +52,7 @@ const disguisedRecords = async (t) => {
 };
 
 const serve = (storage) => {
-  const units = {};
-  const permissions = new Permissions();
-  const host = createHost(units);
-  const service = registerStorage(host, storage, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage);
   const socket = new Connection(units);
   socket.open();
   const api = async (rules) => {

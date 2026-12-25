@@ -12,4 +12,8 @@ const nodeFolder = (id) => {
   return `revisions/${slot.slice(0, 2)}/${slot}`;
 };
 
-module.exports = { recordFolder, recordName, nodeFolder };
+// Ids in the order of their slots
+const bySlot = (a, b) =>
+  Number(recordSlot(a) > recordSlot(b)) - Number(recordSlot(a) < recordSlot(b));
+
+module.exports = { recordFolder, recordName, nodeFolder, bySlot };

@@ -4,9 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setTimeout: sleep } = require('node:timers/promises');
 
-const { open, Permissions, registerStorage, createMemoryFiles } = require('..');
+const { open, Permissions, createMemoryFiles } = require('..');
 const { ReplicaProgress } = require('../lib/replicas.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
@@ -129,12 +129,7 @@ test('loading stops at the table size', async () => {
 
 const serve = async (t) => {
   const db = await open({ memory: true });
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), db, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(db);
   t.after(async () => {
     service.close();
     await db.close();

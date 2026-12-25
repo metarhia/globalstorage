@@ -3,7 +3,7 @@
     "format.js",
     "fsi-common.js",
     "fsi-memory.js",
-    "ownership.js",
+    "root-ownership.js",
     "fsi-browser.js",
     "sha256-wasm.js",
     "sha256-browser.js",
@@ -44,6 +44,6 @@
     "sync-routes.js",
     "sync.js",
     "storage.js",
-    "owner.js"
+    "root-owner.js"
   ]
 }

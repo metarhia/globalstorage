@@ -2,14 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
+const { open, createMemoryFiles, Permissions } = require('..');
 const { generateKeys } = require('..');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { revisionId } = require('../lib/revisions.js');
 const { logicalRevision } = require('../lib/records.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { crashable } = require('./utils/crash.js');
 const { SYNC_STORAGE } = require('../lib/sync.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const schema = { entities: { Document: { strategy: 'versioned' } } };
@@ -40,12 +41,7 @@ test('uplink exchanges missing nodes in both directions', async (t) => {
   const target = await setup();
   const a = source.storage;
   const b = target.storage;
-  const units = {};
-  const permissions = new Permissions();
-  const server = registerStorage(createHost(units), b, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service: server } = serveStorage(b);
   const socket = new Connection(units);
   socket.open();
   const token = permissions.grant(rules);
@@ -129,8 +125,7 @@ test('exports omit orphans and imports reject unrelated cuts', async (t) => {
   const page = await a.sync.exportPage(null, { access });
   assert.equal(page.records.length, 1);
   const [record] = page.records;
-  const resolver = (offer, cursor, request) =>
-    a.sync.revisionNodes(offer, cursor, { access, ...request });
+  const resolver = nodesFrom(a, access);
   const batch = await resolver(record, null);
   assert.deepEqual(
     batch.nodes.map(({ hash }) => hash),
@@ -187,8 +182,7 @@ test('imports verify depths and accept compacted keyframes', async (t) => {
   const id = await a.insert({ count: 0 }, { entity: 'Document' });
   const [parent] = await a.heads(id);
   const initial = await a.sync.exportPage(null, { access });
-  const revisionNodes = (offer, cursor, request) =>
-    a.sync.revisionNodes(offer, cursor, { access, ...request });
+  const revisionNodes = nodesFrom(a, access);
   await b.sync.importPage(initial.records, { access, revisionNodes });
 
   const [offer] = initial.records;
@@ -259,8 +253,7 @@ test('distant siblings avoid scanning their shared history', async (t) => {
     const page = await a.sync.exportPage(cursor, { access });
     await b.sync.importPage(page.records, {
       access,
-      revisionNodes: (offer, cursor, request) =>
-        a.sync.revisionNodes(offer, cursor, { access, ...request }),
+      revisionNodes: nodesFrom(a, access),
     });
     return page.cursor;
   };
@@ -366,11 +359,7 @@ test('long linear imports validate parent-first across pages', async (t) => {
   const page = await a.sync.exportPage(null, { access: sourceAccess });
   await b.sync.importPage(page.records, {
     access,
-    revisionNodes: (offer, cursor, request) =>
-      a.sync.revisionNodes(offer, cursor, {
-        access: sourceAccess,
-        ...request,
-      }),
+    revisionNodes: nodesFrom(a, sourceAccess),
   });
   assert.deepEqual(
     values,
@@ -397,12 +386,7 @@ const hookedUplink = async (t, hook) => {
     }
     return read(folder, name);
   };
-  const units = {};
-  const permissions = new Permissions();
-  const server = registerStorage(createHost(units), b, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service: server } = serveStorage(b);
   const socket = new Connection(units);
   socket.open();
   t.after(async () => {
@@ -569,8 +553,7 @@ test('a local revision under a received cut keeps its history', async (t) => {
   const access = Permissions.local(rules);
   const move = async (from, to) => {
     const { records } = await from.sync.exportPage(null, { access });
-    const revisionNodes = (message, cursor, request) =>
-      from.sync.revisionNodes(message, cursor, { access, ...request });
+    const revisionNodes = nodesFrom(from, access);
     await to.sync.importPage(records, { access, revisionNodes });
   };
   const { id, offer } = await gapped(storage);
@@ -614,8 +597,7 @@ test('a received revision depth leaves room for changes', async (t) => {
     (await other.sync.exportPage(null, { access })).records,
     {
       access,
-      revisionNodes: (message, cursor, request) =>
-        other.sync.revisionNodes(message, cursor, { access, ...request }),
+      revisionNodes: nodesFrom(other, access),
     },
   );
   assert.equal((await storage.describeHistory(id)).order.length, 3);
@@ -753,8 +735,7 @@ test('a revision sent again brings no check of the history', async (t) => {
 const moveAll = async (from, to) => {
   const access = Permissions.local(rules);
   const { records } = await from.sync.exportPage(null, { access });
-  const revisionNodes = (message, cursor, request) =>
-    from.sync.revisionNodes(message, cursor, { access, ...request });
+  const revisionNodes = nodesFrom(from, access);
   await to.sync.importPage(records, { access, revisionNodes });
 };
 
@@ -1006,8 +987,7 @@ test('a revision sent again keeps the cut below it', async (t) => {
   };
   const move = async (from, to) => {
     const { records } = await from.sync.exportPage(null, { access });
-    const revisionNodes = (message, cursor, request) =>
-      from.sync.revisionNodes(message, cursor, { access, ...request });
+    const revisionNodes = nodesFrom(from, access);
     await to.sync.importPage(records, { access, revisionNodes });
   };
   for (const retention of ['bounded', 'compact', 'full']) {
@@ -1058,8 +1038,7 @@ test('a head received below a keyframe gives way to it', async (t) => {
   const access = Permissions.local(rules);
   const move = async (from, to) => {
     const { records } = await from.sync.exportPage(null, { access });
-    const revisionNodes = (message, cursor, request) =>
-      from.sync.revisionNodes(message, cursor, { access, ...request });
+    const revisionNodes = nodesFrom(from, access);
     await to.sync.importPage(records, { access, revisionNodes });
   };
   const { id, offer } = await gapped(db);
@@ -1098,8 +1077,7 @@ test('a head sent again below a keyframe keeps its history', async (t) => {
     t.after(() => Promise.all([db, twin, fresh].map((each) => each.close())));
     const move = async (from, to) => {
       const { records } = await from.sync.exportPage(null, { access });
-      const revisionNodes = (message, cursor, request) =>
-        from.sync.revisionNodes(message, cursor, { access, ...request });
+      const revisionNodes = nodesFrom(from, access);
       await to.sync.importPage(records, { access, revisionNodes });
     };
     const { id, offer } = await gapped(db);

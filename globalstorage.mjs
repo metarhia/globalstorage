@@ -1,4 +1,4 @@
-import { bytesToHex, isPlainObject, isIntegerInRange, untilAborted, chunksOf, remember, hasExactKeys, partitionPoint, deepFreeze, bytesToBase64url, base64urlToBytes, concatBytes, toBytes, anySignal, parseRange, resolveRange, hexToBytes, KeyedSemaphore, trimOldest } from './metautil.js';
+import { bytesToHex, isPlainObject, isIntegerInRange, untilAborted, chunksOf, remember, hasExactKeys, partitionPoint, deepFreeze, isHashObject, bytesToBase64url, base64urlToBytes, concatBytes, toBytes, anySignal, parseRange, resolveRange, hexToBytes, KeyedSemaphore, trimOldest } from './metautil.js';
 
 // format.js
 
@@ -8,6 +8,7 @@ const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const SEGMENT = /^[A-Za-z0-9._-]{1,200}$/;
+const ENTITY_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const HEX = Array.from({ length: 256 }, (_, i) =>
   i.toString(16).padStart(2, '0'),
 );
@@ -38,9 +39,28 @@ const isSortedList = (list, isItem, max = Infinity) => {
 
 const isSortedDigests = (list, max) => isSortedList(list, isDigest, max);
 
+const isDigestList = (value) => Array.isArray(value) && value.every(isDigest);
+
+// By UTF-16 code units, the default order of a sort
+const compareText = (a, b) => {
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
+};
+
 const isSegment = (value) => {
   const isName = typeof value === 'string' && SEGMENT.test(value);
   return isName && value !== '.' && value !== '..';
+};
+
+// The name of an entity or of a field in a schema
+const isEntityName = (value) =>
+  typeof value === 'string' && ENTITY_NAME.test(value);
+
+// What an index key or the field of a grant holds
+const isScalar = (value) => {
+  const type = typeof value;
+  if (value === null || type === 'boolean' || type === 'string') return true;
+  return type === 'number' && Number.isFinite(value);
 };
 
 // A string without lone surrogates
@@ -49,13 +69,14 @@ const isString = (value) => typeof value === 'string' && value.isWellFormed();
 // A counter, size or time: a safe integer from zero
 const isNatural = (value) => isIntegerInRange(value);
 
-// A well-formed string of 1 to `max` UTF-8 bytes
+// A well-formed string of 1 to `max` UTF-8 bytes. A code unit takes three
+// bytes at most, so a short text is not encoded
 const isBoundedText = (value, max) =>
   typeof value === 'string' &&
   value.length > 0 &&
   value.length <= max &&
   isString(value) &&
-  formatEncoder.encode(value).length <= max;
+  (value.length * 3 <= max || formatEncoder.encode(value).length <= max);
 
 // Record ids are compared exactly: no normalization, folding or trimming
 const isRecordId = (value) => isBoundedText(value, MAX_RECORD_ID_BYTES);
@@ -152,9 +173,28 @@ const canonicalItem = (item, depth = 1) => {
 
 const copyJson = (value) => JSON.parse(canonical(value));
 
-// Equal JSON values; the caller's absent marker equals only itself
-const sameJson = (a, b, absent = undefined) =>
-  a === b || (a !== absent && b !== absent && canonical(a) === canonical(b));
+// Equal values, both checked as JSON before. On others the answer has no
+// meaning, and it does not throw as `canonical` does
+const sameJson = (a, b) => {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object') return false;
+  if (a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!sameJson(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!Object.hasOwn(b, key) || !sameJson(a[key], b[key])) return false;
+  }
+  return true;
+};
 
 const canonicalBytes = (value) => formatEncoder.encode(canonical(value));
 
@@ -690,7 +730,7 @@ const createMemoryFiles = () => {
   };
 };
 
-// ownership.js
+// root-ownership.js
 
 const ROOT_PREFIX = 'globalstorage-';
 const OWNER_PROTOCOL = 'globalstorage.owner:2';
@@ -744,6 +784,8 @@ const ownerEnvelope = (path, fields) => ({
 const isOwnerMessage = (path, data) =>
   data?.protocol === OWNER_PROTOCOL && data.name === path;
 
+const ioMessage = (fields) => ({ protocol: IO_PROTOCOL, ...fields });
+
 const isIoMessage = (data) => data?.protocol === IO_PROTOCOL;
 
 const errorRecord = (error) => ({
@@ -795,14 +837,13 @@ const leaseOf = (value) => {
   const isOwner = value?.owner === null || typeof value?.owner === 'string';
   const isTarget =
     value?.target === null || OWNER_TARGETS.includes(value?.target);
-  const isGeneration = Number.isSafeInteger(value?.generation);
+  const isGeneration = isIntegerInRange(value?.generation);
   const isValid =
     isRecord &&
     value.format === LEASE_FORMAT &&
     isOwner &&
     isTarget &&
     isGeneration &&
-    value.generation >= 0 &&
     Number.isFinite(value.expires);
   if (!isValid) {
     throw codedError('ECORRUPT', 'Storage owner lease is malformed');
@@ -1144,7 +1185,7 @@ const createExecutors = (context) => {
   // tasks settle
   const leaveIdle = (executor) => {
     if (executors.has(executor) || executor.jobs.size > 0) return;
-    executor.port.postMessage({ protocol: IO_PROTOCOL, type: 'bye' });
+    executor.port.postMessage(ioMessage({ type: 'bye' }));
     lose(executor);
   };
 
@@ -1182,7 +1223,7 @@ const createExecutors = (context) => {
     const executor = new Executor(id, port, capacityOf(data.capacity));
     executors.add(executor);
     byPort.set(port, executor);
-    port.postMessage({ protocol: IO_PROTOCOL, type: 'welcome', ...token });
+    port.postMessage(ioMessage({ type: 'welcome', ...token }));
     const options = { mode: 'exclusive', signal: executor.watch.signal };
     const died = () => lose(executor);
     locks.request(executorLock(id), options, died).catch(() => {});
@@ -1223,17 +1264,8 @@ const createExecutors = (context) => {
     sequence++;
     const id = sequence;
     const { folder, body, parts, bytes, isTransfer } = task;
-    const message = {
-      protocol: IO_PROTOCOL,
-      type: 'run',
-      id,
-      token,
-      op: 'parts',
-      folder,
-      body,
-      parts,
-      bytes,
-    };
+    const work = { op: 'parts', folder, body, parts, bytes };
+    const message = ioMessage({ type: 'run', id, token, ...work });
     const transfer = bytes && isTransfer ? [bytes.buffer] : [];
     const job = Promise.withResolvers();
     executor.jobs.set(id, job);
@@ -1259,7 +1291,7 @@ const createExecutors = (context) => {
 
   const close = () => {
     isClosed = true;
-    const bye = { protocol: IO_PROTOCOL, type: 'bye' };
+    const bye = ioMessage({ type: 'bye' });
     for (const executor of Array.from(executors)) {
       executor.port.postMessage(bye);
       lose(executor);
@@ -1485,9 +1517,9 @@ class Ownership {
       if (matchesTag(entry.folder, tag)) started.push(entry.pending);
     }
     await Promise.allSettled(started);
-    const message = { protocol: IO_PROTOCOL, type: 'invalidate', tag };
-    this.executors.broadcast(message);
-    this.announce({ type: 'invalidate', tag });
+    const message = { type: 'invalidate', tag };
+    this.executors.broadcast(ioMessage(message));
+    this.announce(message);
   }
 
   restore(tag) {
@@ -2064,16 +2096,7 @@ const openRoot = async (name, ownership, platform) => {
           return;
         }
         const text = await (await handle.getFile()).text();
-        const existing = () => target.getFileHandle(to);
-        const found = await whenFound(existing, null);
-        const isNew = found === null;
-        const copy = await target.getFileHandle(to, { create: true });
-        try {
-          await publish(copy, text, undefined, signal);
-        } catch (error) {
-          if (isNew) await whenFound(() => target.removeEntry(to));
-          throw error;
-        }
+        await writeText(target, to, text, signal);
         await source.removeEntry(from);
       };
       for (const group of chunksOf(names, MOVE_GROUP)) {
@@ -2347,19 +2370,14 @@ const parseDot = (dot) => {
   return { time, seq, replica };
 };
 
-const compareCrdtText = (a, b) => {
-  if (a === b) return 0;
-  return a < b ? -1 : 1;
-};
-
 const compareParsedDots = (a, b) => {
   if (a.time !== b.time) return a.time - b.time;
   if (a.seq !== b.seq) return a.seq - b.seq;
-  return compareCrdtText(a.replica, b.replica);
+  return compareText(a.replica, b.replica);
 };
 
 const compareStamps = (a, b) =>
-  a.time - b.time || compareCrdtText(a.replica, b.replica);
+  a.time - b.time || compareText(a.replica, b.replica);
 
 // A missing stamp is older than every stamp
 const isLater = (stamp, than) => {
@@ -2478,17 +2496,14 @@ const joinGset = (source, delta) => {
   const keyed = items
     .concat(added.$gset)
     .map((item) => [canonical(item), item]);
-  keyed.sort((a, b) => compareCrdtText(a[0], b[0]));
+  keyed.sort((a, b) => compareText(a[0], b[0]));
   return { $gset: keyed.map((pair) => pair[1]) };
 };
 
 // Later time wins, then larger replica id, then larger value: every replica
 // picks the same register whatever order deltas arrive in
-const compareRegisters = (a, b) => {
-  if (a.time !== b.time) return a.time - b.time;
-  if (a.replica !== b.replica) return compareCrdtText(a.replica, b.replica);
-  return compareCrdtText(canonical(a.value), canonical(b.value));
-};
+const compareRegisters = (a, b) =>
+  compareStamps(a, b) || compareText(canonical(a.value), canonical(b.value));
 
 const joinRegister = (source, delta) => {
   const isNewer = compareRegisters(delta.$lww, source.$lww) > 0;
@@ -2818,19 +2833,84 @@ const isCounterBody = (body) => {
   return isShaped && isCounterSide(body.inc) && isCounterSide(body.dec);
 };
 
+const foldCounts = (target, counts) => {
+  const keys = Object.keys(counts);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const count = counts[key];
+    if (count > (crdtField(target, key) ?? 0)) target[key] = count;
+  }
+};
+
+const foldCounter = (leaves) => {
+  const inc = {};
+  const dec = {};
+  for (let i = 0; i < leaves.length; i++) {
+    const body = leaves[i].$counter;
+    foldCounts(inc, body.inc);
+    foldCounts(dec, body.dec);
+  }
+  return { $counter: { inc, dec } };
+};
+
+const foldGset = (leaves) => {
+  const items = new Map();
+  for (let i = 0; i < leaves.length; i++) {
+    const body = leaves[i].$gset;
+    for (let j = 0; j < body.length; j++) {
+      const item = body[j];
+      items.set(canonical(item), item);
+    }
+  }
+  const texts = Array.from(items.keys()).sort(compareText);
+  return { $gset: texts.map((text) => items.get(text)) };
+};
+
+const foldEntries = (target, entries) => {
+  const keys = Object.keys(entries);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const entry = entries[key];
+    const known = crdtField(target, key);
+    target[key] = known === undefined ? entry : pickEntry(known, entry);
+  }
+};
+
+const foldStructured = (tag, leaves) => {
+  const parts = TAG_PARTS[tag];
+  const names = Object.keys(parts);
+  const body = {};
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const isDots = parts[name] === 'dots';
+    const folded = isDots ? new Set() : {};
+    for (let j = 0; j < leaves.length; j++) {
+      const part = leaves[j][tag][name];
+      if (!isDots) foldEntries(folded, part);
+      else for (let k = 0; k < part.length; k++) folded.add(part[k]);
+    }
+    body[name] = isDots ? Array.from(folded).sort() : folded;
+  }
+  return { [tag]: body };
+};
+
+const foldRegister = (leaves) => leaves.reduce(joinRegister);
+
 const structuredOps = (tag, materialize) => ({
   join: (source, delta) => joinStructured(tag, source, delta),
+  fold: (leaves) => foldStructured(tag, leaves),
   diff: (source, target) => diffStructured(tag, source, target),
   materialize,
   latest: (body) => latestStructured(tag, body),
   isBody: (body, level) => isStructured(tag, body, level),
 });
 
-// Each tag's operations: join and diff take whole leaves, the rest take
-// bodies. The structured tags share generic ones driven by TAG_PARTS
+// Each tag's operations: join, fold and diff take whole leaves, the rest
+// take bodies. The structured tags share generic ones driven by TAG_PARTS
 const LEAF_OPS = {
   $lww: {
     join: joinRegister,
+    fold: foldRegister,
     diff: (source, target) =>
       joinRegister(source, target) === source ? CRDT_NO_CHANGE : target,
     materialize: (body) => body.value,
@@ -2839,6 +2919,7 @@ const LEAF_OPS = {
   },
   $counter: {
     join: joinCounter,
+    fold: foldCounter,
     diff: diffCounter,
     materialize: counterValue,
     latest: () => 0,
@@ -2846,6 +2927,7 @@ const LEAF_OPS = {
   },
   $gset: {
     join: joinGset,
+    fold: foldGset,
     diff: diffGset,
     materialize: (body) => body.slice(),
     latest: () => 0,
@@ -2943,6 +3025,21 @@ const merge = (source, delta) => {
   return mergeCrdtMaps(base, delta);
 };
 
+// Neighbours join in rounds: a delta of many fields is not copied once per
+// field. The fields keep the order in which the deltas name them
+const mergeAll = (deltas) => {
+  let list = deltas;
+  while (list.length > 1) {
+    const joined = [];
+    for (let i = 0; i < list.length; i += 2) {
+      const isPair = i + 1 < list.length;
+      joined.push(isPair ? merge(list[i], list[i + 1]) : list[i]);
+    }
+    list = joined;
+  }
+  return list.length > 0 ? list[0] : {};
+};
+
 // A later deletion ships alone: parts it drops need nothing
 const diffGen = (source, target, diffMaps) => {
   const before = source.$gen;
@@ -2994,69 +3091,6 @@ const diff = (source, target) => {
   return diffCrdtMaps(before, after);
 };
 
-const foldCounts = (target, counts) => {
-  const keys = Object.keys(counts);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const count = counts[key];
-    if (count > (crdtField(target, key) ?? 0)) target[key] = count;
-  }
-};
-
-const foldCounter = (leaves) => {
-  const inc = {};
-  const dec = {};
-  for (let i = 0; i < leaves.length; i++) {
-    const body = leaves[i].$counter;
-    foldCounts(inc, body.inc);
-    foldCounts(dec, body.dec);
-  }
-  return { $counter: { inc, dec } };
-};
-
-const foldGset = (leaves) => {
-  const items = new Map();
-  for (let i = 0; i < leaves.length; i++) {
-    const body = leaves[i].$gset;
-    for (let j = 0; j < body.length; j++) {
-      const item = body[j];
-      items.set(canonical(item), item);
-    }
-  }
-  const texts = Array.from(items.keys()).sort(compareCrdtText);
-  return { $gset: texts.map((text) => items.get(text)) };
-};
-
-const foldEntries = (target, entries) => {
-  const keys = Object.keys(entries);
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const entry = entries[key];
-    const known = crdtField(target, key);
-    target[key] = known === undefined ? entry : pickEntry(known, entry);
-  }
-};
-
-const foldStructured = (tag, leaves) => {
-  const parts = TAG_PARTS[tag];
-  const names = Object.keys(parts);
-  const body = {};
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i];
-    const isDots = parts[name] === 'dots';
-    const folded = isDots ? new Set() : {};
-    for (let j = 0; j < leaves.length; j++) {
-      const part = leaves[j][tag][name];
-      if (!isDots) foldEntries(folded, part);
-      else for (let k = 0; k < part.length; k++) folded.add(part[k]);
-    }
-    body[name] = isDots ? Array.from(folded).sort() : folded;
-  }
-  return { [tag]: body };
-};
-
-const foldRegister = (leaves) => leaves.reduce(joinRegister);
-
 // Several leaves join in one pass into one accumulator: the highest-ranked
 // kind wins, as in a join of each pair, and its bodies merge
 const joinLeaves = (leaves) => {
@@ -3068,10 +3102,7 @@ const joinLeaves = (leaves) => {
   }
   const same = leaves.filter((leaf) => crdtTag(leaf) === tag);
   if (same.length === 1) return same[0];
-  if (tag === '$lww') return foldRegister(same);
-  if (tag === '$counter') return foldCounter(same);
-  if (tag === '$gset') return foldGset(same);
-  return foldStructured(tag, same);
+  return LEAF_OPS[tag].fold(same);
 };
 
 const joinContents = (nodes) => {
@@ -3504,7 +3535,7 @@ const LEAF_WRITES = {
   rga: writeOf(changeRga),
 };
 
-const createEmptyMap = () => ({});
+const emptyMap = () => ({});
 
 // Each field changes on its own path; their deltas join into one
 const changeMap = (state, path, map, value, stamp, changeField) => {
@@ -3516,7 +3547,7 @@ const changeMap = (state, path, map, value, stamp, changeField) => {
   }
   const before = map ?? {};
   const isCreated = map === null;
-  let delta = isCreated ? routeAt(state, path, createEmptyMap, stamp) : {};
+  const deltas = isCreated ? [routeAt(state, path, emptyMap, stamp)] : [];
   const keys = new Set(Object.keys(before).concat(Object.keys(value)));
   for (const key of keys) {
     if (!isCrdtField(key)) throw new TypeError('Invalid map field');
@@ -3524,9 +3555,9 @@ const changeMap = (state, path, map, value, stamp, changeField) => {
     const previous = crdtField(before, key);
     const kind = kindOf(previous) ?? (isPlainObject(next) ? 'map' : 'lww');
     const field = path.concat(key);
-    delta = merge(delta, changeField(state, field, kind, next, stamp));
+    deltas.push(changeField(state, field, kind, next, stamp));
   }
-  return delta;
+  return mergeAll(deltas);
 };
 
 const createCrdtContext = (kind, stamp) => {
@@ -3620,8 +3651,6 @@ const rgaInsert = (state, path, index, values, stamp) => {
 // raises the removal stamp, and an edit lands in the parts its writer saw,
 // so a creation and a deletion compete by stamp and an edit dies with the
 // creations it saw
-const emptyMutable = () => ({});
-
 const isPresent = (state) => {
   const { fields } = state;
   return isGen(fields) && Object.keys(fields.$gen.parts).length > 0;
@@ -3950,9 +3979,6 @@ const clockSubset = (a, b) => {
   return true;
 };
 
-// Encodings are normalized, so equal dot sets have equal text
-const sameClock = (a, b) => canonical(a) === canonical(b);
-
 const clockBefore = (a, b) => clockSubset(a, b) && !clockSubset(b, a);
 
 // Sorts the intervals and joins overlapping and adjacent ones
@@ -4098,8 +4124,6 @@ const revisionProperty = (object, key) => {
   return isPresent ? object[key] : REVISION_ABSENT;
 };
 
-const sameRevisionValue = (a, b) => sameJson(a, b, REVISION_ABSENT);
-
 const revisionKeys = (objects) => {
   const keys = new Set();
   for (let i = 0; i < objects.length; i++) {
@@ -4113,7 +4137,7 @@ const pushRevisionDiff = (before, after, path, ops) => {
   if (before === after) return;
   const isNested = isPlainObject(before) && isPlainObject(after);
   if (!isNested) {
-    if (sameRevisionValue(before, after)) return;
+    if (sameJson(before, after)) return;
     ops.push(after === REVISION_ABSENT ? [path] : [path, after]);
     return;
   }
@@ -4191,8 +4215,7 @@ const memoLoad = (load) => {
   return read;
 };
 
-const compareDepth = (a, b) =>
-  a.depth - b.depth || (a.hash < b.hash ? -1 : Number(a.hash > b.hash));
+const compareDepth = (a, b) => a.depth - b.depth || compareText(a.hash, b.hash);
 
 const invalidOrder = () => codedError('EPROTOCOL', 'Invalid revision order');
 
@@ -4405,10 +4428,11 @@ const readRevisionChain = async (head, load, limits) => {
   return { anchor: node, deltas, bytes };
 };
 
-const replayRevisionChain = (chain) => {
-  let state = chain.anchor.data;
-  for (let i = chain.deltas.length - 1; i >= 0; i--) {
-    state = applyDelta(state, chain.deltas[i]);
+// Deltas as a walk to the parents collects them: the newest first
+const replayDeltas = (base, deltas) => {
+  let state = base;
+  for (let i = deltas.length - 1; i >= 0; i--) {
+    state = applyDelta(state, deltas[i]);
   }
   return state;
 };
@@ -4419,7 +4443,7 @@ const keyframeRevision = async (snapshot, parent, load, limits) => {
   const chain = await readRevisionChain(parent, load, limits);
   const depth = chain.deltas.length;
   if (chain.anchor === null || depth + 1 > limits.maxDepth) return snapshot;
-  const base = replayRevisionChain(chain);
+  const base = replayDeltas(chain.anchor.data, chain.deltas);
   const ops = jsonDelta(base, snapshot.data);
   const changeBytes = revisionBytes(ops);
   const snapshotBytes = revisionBytes(snapshot.data);
@@ -4538,10 +4562,7 @@ const rebuildRevision = async (hash, load, known, config) => {
   if (depth > limits.maxDepth || total > limits.maxDeltaBytes) {
     throw new RangeError('Revision replay limit exceeded');
   }
-  let state = base.state;
-  for (let i = deltas.length - 1; i >= 0; i--) {
-    state = applyDelta(state, deltas[i]);
-  }
+  const state = replayDeltas(base.state, deltas);
   if (!isRevisionState(state)) {
     throw new TypeError('Invalid versioned record state');
   }
@@ -4647,9 +4668,9 @@ const mergeRevisionValue = (
   conflicts,
   pick = (_base, ours) => ours,
 ) => {
-  if (sameRevisionValue(left, right)) return left;
-  if (sameRevisionValue(left, base)) return right;
-  if (sameRevisionValue(right, base)) return left;
+  if (sameJson(left, right)) return left;
+  if (sameJson(left, base)) return right;
+  if (sameJson(right, base)) return left;
   const isBaseMergeable = base === REVISION_ABSENT || isPlainObject(base);
   const isMergeable = isPlainObject(left) && isPlainObject(right);
   if (!isBaseMergeable || !isMergeable) {
@@ -4738,7 +4759,7 @@ const findVersionBase = async (pair, meet, load, maxSearch) => {
     found.push({ hash, seen, digest: node.digest, schema: node.schema });
     joined = joinClocks(joined, seen);
   }
-  if (!sameClock(joined, meet)) return { base: null, reason: 'missing' };
+  if (!sameJson(joined, meet)) return { base: null, reason: 'missing' };
   const bases = maximalVersions(found);
   const first = bases[0];
   const isAgreed = bases.every(
@@ -4786,7 +4807,7 @@ const mergeVersions = async (identity, left, right, load, dot, config) => {
   if (clockBefore(leftSeen, rightSeen)) return { hash: right, node: rightNode };
   if (clockBefore(rightSeen, leftSeen)) return { hash: left, node: leftNode };
   // Equal clocks with different ids: honest clocks never make them
-  if (sameClock(leftSeen, rightSeen)) return noMerge('ambiguous');
+  if (sameJson(leftSeen, rightSeen)) return noMerge('ambiguous');
   const seen = joinClocks(leftSeen, rightSeen);
   const parents = [left, right];
   const schema = mergedSchema(leftNode.schema, rightNode.schema);
@@ -4857,8 +4878,7 @@ const lowestCommon = (order, left, right) => {
 
 // The versions findVersionBase can reach without passing a base, over a
 // history walked children first; a superset of the base set is kept
-const versionBases = (order, left, right) => {
-  const nodes = new Map(order.map((node) => [node.hash, node]));
+const versionBases = (order, left, right, nodes) => {
   const meet = meetClocks(
     nodes.get(left).clock.seen,
     nodes.get(right).clock.seen,
@@ -4879,13 +4899,13 @@ const versionBases = (order, left, right) => {
 };
 
 // Competing heads keep their merge bases so they stay mergeable
-const mergeBases = (order, heads) => {
+const mergeBases = (order, heads, nodes) => {
   const isVersioned = Boolean(order[0]?.clock);
   const basesOf = isVersioned ? versionBases : lowestCommon;
   let bases = [];
   for (let i = 0; i < heads.length; i++) {
     for (let j = i + 1; j < heads.length; j++) {
-      bases = bases.concat(basesOf(order, heads[i], heads[j]));
+      bases = bases.concat(basesOf(order, heads[i], heads[j], nodes));
     }
   }
   return bases;
@@ -4903,7 +4923,7 @@ const compactPlan = ({ order, missing, cuts }, heads, retain = []) => {
   checkKnownRevisions(reached, retain);
   // Deltas and merges cannot be planned around a dependency that is absent
   if (missing.size > 0) return { remove: [], boundaries: [...cuts].sort() };
-  const keep = new Set(retain.concat(mergeBases(order, heads)));
+  const keep = new Set(retain.concat(mergeBases(order, heads, nodes)));
   for (let i = order.length - 1; i >= 0; i--) {
     const { hash, parents } = order[i];
     if (parents.some((parent) => keep.has(parent))) keep.add(hash);
@@ -5324,11 +5344,15 @@ class Journal {
     return { epoch: this.epoch, seq: this.sequence };
   }
 
+  // Whether the journal still has every entry after `seq` of `epoch`
+  #isKept(epoch, seq) {
+    if (epoch !== this.epoch || !isNatural(seq)) return false;
+    return seq <= this.sequence && seq >= this.#earliest - 1;
+  }
+
   #isStale(cursor) {
-    if (cursor?.epoch !== this.epoch) return true;
-    const { seq } = cursor;
-    if (!isNatural(seq) || seq > this.sequence) return true;
-    if (seq < this.#earliest - 1) return true;
+    const seq = cursor?.seq;
+    if (!this.#isKept(cursor?.epoch, seq)) return true;
     const first = this.#items.get(seq + 1)?.entry;
     return Boolean(first && first.time < Date.now() - this.#ageMs);
   }
@@ -5337,8 +5361,7 @@ class Journal {
   // journal no longer keeps all of them
   async since(epoch, seq) {
     await this.#loading;
-    if (epoch !== this.epoch || !isNatural(seq)) return null;
-    if (seq > this.sequence || seq < this.#earliest - 1) return null;
+    if (!this.#isKept(epoch, seq)) return null;
     const entries = [];
     for (let next = seq + 1; next <= this.sequence; next++) {
       entries.push(this.#items.get(next).entry);
@@ -5385,7 +5408,6 @@ const MOVE_CHUNK = 256;
 const HEADER_PREFIX = '{"meta":';
 const STATE_SEPARATOR = ',\n"state":';
 const STRATEGIES = ['mutable', 'immutable', 'versioned'];
-const RECORD_ENTITY_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const RECORD_DOMAIN = 'gs:record:1';
 const RECORD_SLOT_DOMAIN = 'gs:record:slot:1';
 const BOUNDARY_DOMAIN = 'gs:revision:boundary:1';
@@ -5417,14 +5439,15 @@ const recordMetaOf = (fields) => {
   };
 };
 
+// Without a round trip to WebCrypto, for the names of files and buckets
+const textHash = (text) => createHash('sha256').update(text).digest('hex');
+
 // The physical name of a record: 64 hex digits of a domain-separated SHA-256
 // of the id. Only a valid id is hashed, because UTF-8 encoding would turn a
 // lone surrogate into the replacement character and alias another id
 const recordSlot = (id) => {
   if (!isRecordId(id)) throw new TypeError('Invalid record id');
-  return createHash('sha256')
-    .update(`${RECORD_SLOT_DOMAIN}\n${id}`)
-    .digest('hex');
+  return textHash(`${RECORD_SLOT_DOMAIN}\n${id}`);
 };
 
 // A versioned record with competing heads has no single current value
@@ -5490,12 +5513,7 @@ const corrupted = (id, reason, cause) =>
 const checkMeta = (meta, id) => {
   if (!isPlainObject(meta)) throw corrupted(id, 'metadata');
   if (meta.id !== id || !isRecordId(meta.id)) throw corrupted(id, 'identity');
-  if (
-    typeof meta.entity !== 'string' ||
-    !RECORD_ENTITY_NAME.test(meta.entity)
-  ) {
-    throw corrupted(id, 'entity');
-  }
+  if (!isEntityName(meta.entity)) throw corrupted(id, 'entity');
   if (typeof meta.scope !== 'string' || !isJson(meta.scope)) {
     throw corrupted(id, 'scope');
   }
@@ -5652,6 +5670,7 @@ class RecordFiles {
   #watched = new Map();
   #cacheLimit = 0;
   #cacheBytes = 0;
+  #compactions = 0;
   #byteLimit = 0;
   #access = null;
   #entities = null;
@@ -5908,7 +5927,7 @@ class RecordFiles {
     const stored = await readJsonState(this.#files, folder, 'boundaries.json');
     if (stored === undefined) return [];
     const { parents, checksum } = stored;
-    if (!Array.isArray(parents) || !parents.every(isDigest)) {
+    if (!isDigestList(parents)) {
       throw corrupted(id, 'invalid compaction boundaries');
     }
     const expected = await digest(BOUNDARY_DOMAIN, [id, parents]);
@@ -6061,10 +6080,7 @@ class RecordFiles {
     const name = stagedList(stage);
     const list = await readJsonState(this.#files, STAGING_FOLDER, name);
     const isList =
-      isPlainObject(list) &&
-      list.id === id &&
-      Array.isArray(list.added) &&
-      list.added.every(isDigest);
+      isPlainObject(list) && list.id === id && isDigestList(list.added);
     if (!isList) throw codedError('ECORRUPT', 'Invalid publication frontier');
     return list.added;
   }
@@ -6124,6 +6140,27 @@ class RecordFiles {
       await attempt(() => this.#files.remove(STAGING_FOLDER, name));
     }
     return failures;
+  }
+
+  // Grows with each compaction of any record: who read revisions of several
+  // records sees that some of them may be gone
+  get compactions() {
+    return this.#compactions;
+  }
+
+  // Writes a compaction inside one boundary. Boundaries come first, so
+  // every node to remove is already below a cut; removals then go parents
+  // first, so a cut short leaves a chain still reachable from a cut, which
+  // the next plan over the history `beyond` cuts removes. Null saves no cuts
+  async compactNodes(id, { boundaries, remove, pruned }) {
+    this.#compactions++;
+    await this.#files.protect(async () => {
+      if (boundaries !== null) await this.saveBoundaries(id, boundaries);
+      for (let i = remove.length - 1; i >= 0; i--) {
+        await this.removeNode(id, remove[i]);
+      }
+      if (pruned !== null) await this.saveBoundaries(id, pruned);
+    });
   }
 
   async removeNode(id, hash) {
@@ -6307,7 +6344,6 @@ const ENTITY_STRATEGIES = ['mutable', 'immutable', 'versioned', 'log'];
 const SIGN_POLICIES = [false, 'optional', 'required'];
 const SYNC_POLICIES = ['local', 'snapshot', 'history'];
 const ARRAY_CRDTS = ['g-set', 'or-set', 'rw-set', 'mv', 'rga'];
-const SCHEMA_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const SYSTEM_ENTITIES = ['contract'];
 const ENTITY_OPTIONS = new Set([
   'strategy',
@@ -6405,8 +6441,7 @@ class FieldDefinition {
 // shadow a view member or an Object.prototype member
 const checkFieldName = (name) => {
   if (
-    typeof name !== 'string' ||
-    !SCHEMA_NAME.test(name) ||
+    !isEntityName(name) ||
     RESERVED_KEYS.includes(name) ||
     name in Record.prototype
   ) {
@@ -6520,8 +6555,7 @@ class EntityDefinition {
 const validAuthority = (policy) => {
   if (policy === null || isSegment(policy)) return true;
   return (
-    isPlainObject(policy) &&
-    Object.keys(policy).length === 2 &&
+    hasExactKeys(policy, ['keyId', 'epoch']) &&
     isSegment(policy.keyId) &&
     isIntegerInRange(policy.epoch, 1)
   );
@@ -6634,7 +6668,7 @@ const collectReferences = (entity) => {
 };
 
 const checkEntityName = (name, reserved) => {
-  if (typeof name !== 'string' || !SCHEMA_NAME.test(name)) {
+  if (!isEntityName(name)) {
     throw schemaError(`Invalid entity name: ${String(name)}`);
   }
   if (SYSTEM_ENTITIES.includes(name)) {
@@ -7502,12 +7536,6 @@ const encodeKey = (tuple) => {
   return key;
 };
 
-const isScalar = (value) => {
-  const type = typeof value;
-  if (value === null || type === 'boolean' || type === 'string') return true;
-  return type === 'number' && Number.isFinite(value);
-};
-
 const classOf = (value) => (value === null ? 'null' : typeof value);
 
 const afterKeyPrefix = (prefix) => {
@@ -7572,23 +7600,21 @@ const inBounds = (key, bounds) => {
   return bounds.isUpperOpen ? key < bounds.upper : key <= bounds.upper;
 };
 
-const tokenClip = (part, maxLength) => {
-  if (part.length <= maxLength) return part;
-  const clipped = part.slice(0, maxLength);
-  const last = clipped.charCodeAt(maxLength - 1);
+const tokenClip = (part) => {
+  if (part.length <= MAX_TOKEN_LENGTH) return part;
+  const clipped = part.slice(0, MAX_TOKEN_LENGTH);
+  const last = clipped.charCodeAt(MAX_TOKEN_LENGTH - 1);
   const isHigh = last >= 0xd800 && last <= 0xdbff;
-  return isHigh ? clipped.slice(0, maxLength - 1) : clipped;
+  return isHigh ? clipped.slice(0, MAX_TOKEN_LENGTH - 1) : clipped;
 };
 
-const tokenize = (text, limits = {}) => {
-  const maxLength = limits.maxLength ?? MAX_TOKEN_LENGTH;
-  const maxTokens = limits.maxTokens ?? MAX_TOKENS;
+const tokenize = (text, maxTokens = MAX_TOKENS) => {
   const parts = text.normalize('NFKC').toLowerCase().split(SEPARATOR);
   const seen = new Set();
   const tokens = [];
   for (let i = 0; i < parts.length && tokens.length < maxTokens; i++) {
     if (parts[i] === '') continue;
-    const token = tokenClip(parts[i], maxLength);
+    const token = tokenClip(parts[i]);
     if (token === '' || seen.has(token)) continue;
     seen.add(token);
     tokens.push(token);
@@ -7674,12 +7700,12 @@ const textOf = (value, parts) => {
   }
 };
 
-const textTokens = (definition, data, limits) => {
+const textTokens = (definition, data) => {
   const parts = [];
   for (let i = 0; i < definition.fields.length; i++) {
     textOf(readField(data, definition.fields[i]), parts);
   }
-  return tokenize(parts.join('\n'), limits);
+  return tokenize(parts.join('\n'));
 };
 
 const textKeys = (definition, data) => {
@@ -7805,10 +7831,8 @@ const keyIndex = (sorted, key) => partitionPoint(sorted, (item) => item < key);
 // Keep the same order as the browser indexes. Scope precedes the value for
 // a scoped search, and the public id breaks ties in both orders.
 const compareIndexRows = (a, b, scoped) => {
-  if (scoped && a.scope !== b.scope) return a.scope < b.scope ? -1 : 1;
-  if (a.key !== b.key) return a.key < b.key ? -1 : 1;
-  if (a.id === b.id) return 0;
-  return a.id < b.id ? -1 : 1;
+  const order = scoped ? compareText(a.scope, b.scope) : 0;
+  return order || compareText(a.key, b.key) || compareText(a.id, b.id);
 };
 
 class MemoryTable {
@@ -8022,8 +8046,7 @@ class MemoryIndex {
       (after === undefined || slots.get(id) > after) &&
       (scope === null || owned.get(id).scope === scope);
     const ids = collectIds(matchedSets(table, query), limit, isWanted);
-    const truncated = ids.length > limit;
-    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+    return { ids: ids.slice(0, limit), truncated: ids.length > limit, slots };
   }
 
   // One candidate per record even when several of its keys match.
@@ -8031,10 +8054,8 @@ class MemoryIndex {
     const matches = indexKeyFilter(query);
     const { scope = null } = query;
     const { slots } = this;
-    this.sortedIds ??= [...this.owned.keys()].sort(
-      (a, b) =>
-        Number(slots.get(a) > slots.get(b)) -
-        Number(slots.get(a) < slots.get(b)),
+    this.sortedIds ??= [...this.owned.keys()].sort((a, b) =>
+      compareText(slots.get(a), slots.get(b)),
     );
     const ids = this.sortedIds;
     const start = query.after
@@ -8281,6 +8302,8 @@ const IDB_VERSION = 4;
 const IDB_BATCH = 200;
 // Rows of all indexes one scan page reads in one transaction
 const IDB_ROWS = 4096;
+// Ids of a text lookup checked together: a request for each token of each
+const IDB_SAMPLE_BATCH = 64;
 // IndexedDB orders every array after every string, so an empty array is
 // above any slot or id; a string sentinel would be below some strings
 const IDB_ABOVE = [];
@@ -8492,15 +8515,18 @@ const idbTextLookup = async (store, name, query, limit) => {
     limit,
   );
   const sample = [...slots.keys()];
-  const ids = [];
-  for (let i = 0; i < sample.length && i < limit; i++) {
-    const id = sample[i];
+  const hasAll = async (id) => {
     const slot = slots.get(id);
     const checks = query.tokens.map((token) =>
       idbRequest(store.getKey([name, encodeKey([token]), slot, id])),
     );
     const present = await Promise.all(checks);
-    if (present.every(Boolean)) ids.push(id);
+    return present.every(Boolean);
+  };
+  const ids = [];
+  for (const batch of chunksOf(sample.slice(0, limit), IDB_SAMPLE_BATCH)) {
+    const found = await Promise.all(batch.map(hasAll));
+    ids.push(...batch.filter((_, i) => found[i]));
   }
   return { ids, truncated: sample.length > limit, slots };
 };
@@ -8681,7 +8707,7 @@ class IdbIndex {
       return { ids, truncated: ids.length > limit, slots };
     });
     const { ids, truncated, slots } = result;
-    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+    return { ids: ids.slice(0, limit), truncated, slots };
   }
 
   async conflicts(name, key, id, scope) {
@@ -8774,7 +8800,7 @@ const compareParts = (a, b) => {
   if (a === b) return 0;
   if (a === TUPLE_TOP) return 1;
   if (b === TUPLE_TOP) return -1;
-  return a < b ? -1 : 1;
+  return compareText(a, b);
 };
 
 // Element by element; a tuple sorts before its extensions
@@ -8837,8 +8863,7 @@ const isPage = (page, id) => {
 const isDiskState = (state) =>
   hasExactKeys(state, STATE_FIELDS) &&
   typeof state.hash === 'string' &&
-  Number.isSafeInteger(state.generation) &&
-  state.generation >= -1 &&
+  isIntegerInRange(state.generation, -1) &&
   typeof state.epoch === 'string' &&
   isNatural(state.root) &&
   isPageId(state.next) &&
@@ -9250,15 +9275,13 @@ class PageTree {
   // Entries before `key`
   async rank(key) {
     if (this.root === 0) return 0;
-    let rank = 0;
-    let level = 0;
-    let page = await this.page(this.root);
-    while (!page.leaf) {
-      const index = childIndex(page, key);
-      for (let i = 0; i < index; i++) rank += page.counts[i];
-      page = await this.#below(++level, page.children[index]);
+    const { path, leaf } = await this.#descend(key);
+    let rank = firstAtOrAfter(leaf.keys, key);
+    for (let i = 0; i < path.length; i++) {
+      const { page, index } = path[i];
+      for (let j = 0; j < index; j++) rank += page.counts[j];
     }
-    return rank + firstAtOrAfter(page.keys, key);
+    return rank;
   }
 
   async count() {
@@ -9270,14 +9293,8 @@ class PageTree {
   // the position of its first entry to read
   async *leaves(key) {
     if (this.root === 0) return;
-    const stack = [];
-    let page = await this.page(this.root);
-    while (!page.leaf) {
-      const index = childIndex(page, key);
-      stack.push({ page, index });
-      page = await this.#below(stack.length, page.children[index]);
-    }
-    yield* this.#follow(stack, page, firstAtOrAfter(page.keys, key));
+    const { path, leaf } = await this.#descend(key);
+    yield* this.#follow(path, leaf, firstAtOrAfter(leaf.keys, key));
   }
 
   // The same from the entry at a rank
@@ -9773,7 +9790,8 @@ class DiskIndex {
         await this.#exact(head, keys[i], after, limit, found);
       }
       const ids = [...found.keys()];
-      return { ids, truncated: found.size > limit, slots: found };
+      const truncated = ids.length > limit;
+      return { ids: ids.slice(0, limit), truncated, slots: found };
     }
     if (keys.length === 0) return { ids: [], truncated: false, slots: null };
     const widths = [];
@@ -9834,17 +9852,12 @@ class DiskIndex {
     if (query.bounds) return this.#orderedPage(name, query);
     const limit = query.limit ?? Infinity;
     const head = lookupHead(name, query);
-    if (query.tokens) {
-      const result = await this.#textLookup(head, query, limit);
-      const { ids, truncated, slots } = result;
-      return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
-    }
+    if (query.tokens) return this.#textLookup(head, query, limit);
     const slots = query.eq
       ? await this.#exact(head, encodeKey(query.eq), query.after, limit)
       : await this.#rangeLookup(head, query, limit);
     const ids = [...slots.keys()];
-    const truncated = ids.length > limit;
-    return { ids: truncated ? ids.slice(0, limit) : ids, truncated, slots };
+    return { ids: ids.slice(0, limit), truncated: ids.length > limit, slots };
   }
 
   // Up to SCAN_BATCH distinct ids in slot order after the `r` tuple `from`,
@@ -9953,8 +9966,8 @@ const BINARY_AREAS = new Map([
 
 const MAX_UNRECOGNIZED = 100;
 
-const emptyArea = (medium = 'files') => ({
-  medium,
+const emptyArea = () => ({
+  medium: 'files',
   files: 0,
   logical: 0,
   observable: 0,
@@ -10089,8 +10102,7 @@ const queryPath = (field) => {
 };
 
 const isOperatorObject = (value) => {
-  const isObject = typeof value === 'object' && value !== null;
-  if (!isObject || Array.isArray(value)) return false;
+  if (!isHashObject(value)) return false;
   const keys = Object.keys(value);
   if (keys.length === 0) return false;
   const known = keys.filter((key) => OPERATORS.includes(key));
@@ -10100,6 +10112,15 @@ const isOperatorObject = (value) => {
   }
   return true;
 };
+
+// The items of an `in`, so that a long list is not walked for each element
+const membersOf = (list) => ({
+  scalars: new Set(list.filter(isScalar)),
+  nested: list.filter((item) => !isScalar(item)),
+});
+
+const isMember = (element, { scalars, nested }) =>
+  scalars.has(element) || nested.some((item) => sameJson(element, item));
 
 const normalizeCondition = (field, value) => {
   const path = queryPath(field);
@@ -10125,7 +10146,8 @@ const normalizeCondition = (field, value) => {
       throw new TypeError(`Invalid ${op} operand`);
     }
   }
-  return { path, name: path.join('.'), ops };
+  const members = ops.in === undefined ? null : membersOf(ops.in);
+  return { path, name: path.join('.'), ops, members };
 };
 
 const normalizeSort = (sort) => {
@@ -10186,9 +10208,7 @@ const normalizeQuery = (query) => {
   if (query.textMode !== undefined && !['and', 'or'].includes(query.textMode)) {
     throw new TypeError('Invalid text mode');
   }
-  const tokens = hasText
-    ? tokenize(query.text, { maxTokens: QUERY_MAX_TOKENS + 1 })
-    : [];
+  const tokens = hasText ? tokenize(query.text, QUERY_MAX_TOKENS + 1) : [];
   if (tokens.length > QUERY_MAX_TOKENS) {
     throw new RangeError('Too many text tokens');
   }
@@ -10243,16 +10263,9 @@ const isComparable = (a, b) => {
   return isOrdered && type === typeof b;
 };
 
-const matchElement = (element, ops) => {
+const matchElement = (element, { ops, members }) => {
   if (isScalar(ops.eq) && element !== ops.eq) return false;
-  if (
-    ops.in &&
-    !ops.in.some((item) =>
-      isScalar(item) ? element === item : sameJson(element, item),
-    )
-  ) {
-    return false;
-  }
+  if (members !== null && !isMember(element, members)) return false;
   if (ops.prefix !== undefined) {
     const isMatch =
       typeof element === 'string' && element.startsWith(ops.prefix);
@@ -10276,7 +10289,8 @@ const hasElementOperators = (ops) =>
   ELEMENT_OPERATORS.some((operator) => ops[operator] !== undefined);
 
 // Arrays: every element operator must hold for the same element
-const matchOps = (value, ops) => {
+const matchCondition = (value, condition) => {
+  const { ops } = condition;
   if (ops.eq !== undefined && !isScalar(ops.eq)) {
     if (!sameJson(value, ops.eq)) return false;
   }
@@ -10291,7 +10305,7 @@ const matchOps = (value, ops) => {
   if (!isScalar(ops.eq) && !hasElementOperators(ops)) return true;
   const elements = Array.isArray(value) ? value : [value];
   for (let i = 0; i < elements.length; i++) {
-    if (matchElement(elements[i], ops)) return true;
+    if (matchElement(elements[i], condition)) return true;
   }
   return false;
 };
@@ -10299,9 +10313,8 @@ const matchOps = (value, ops) => {
 const matchWhere = (conditions, data) => {
   for (let i = 0; i < conditions.length; i++) {
     const condition = conditions[i];
-    if (!matchOps(readField(data, condition.path), condition.ops)) {
-      return false;
-    }
+    const value = readField(data, condition.path);
+    if (!matchCondition(value, condition)) return false;
   }
   return true;
 };
@@ -10317,10 +10330,7 @@ const sortKeys = (sort, data) => sort.map((item) => readField(data, item.path));
 
 // The default order is the physical one: ascending slot, no logical meaning.
 // An explicit sort breaks ties by the id, because the public id orders them
-const compareSlots = (a, b) => {
-  if (a.slot === b.slot) return 0;
-  return a.slot < b.slot ? -1 : 1;
-};
+const compareSlots = (a, b) => compareText(a.slot, b.slot);
 
 const compareEntries = (sort) => (a, b) => {
   if (sort.length === 0) return compareSlots(a, b);
@@ -10328,8 +10338,7 @@ const compareEntries = (sort) => (a, b) => {
     const order = compareValues(a.keys[i], b.keys[i]);
     if (order !== 0) return sort[i].isDesc ? -order : order;
   }
-  if (a.meta.id === b.meta.id) return 0;
-  return a.meta.id < b.meta.id ? -1 : 1;
+  return compareText(a.meta.id, b.meta.id);
 };
 
 // Bounded top-K window over a stream of matched entries
@@ -10495,6 +10504,7 @@ class QueryRun {
     this.permit = permit;
     this.observe = observe;
     const { sort, offset, limit } = query;
+    this.isSlotOrder = sort.length === 0;
     this.window = new QueryWindow(offset + limit, compareEntries(sort));
     this.textDefinition = null;
     this.indexTotal = null;
@@ -10514,25 +10524,27 @@ class QueryRun {
     const verdict = this.permit ? await this.permit(meta, data) : true;
     if (verdict !== true) return;
     const keys = sortKeys(query.sort, data);
-    const isDefault = query.sort.length === 0;
     let slot = '';
-    if (isDefault) slot = item.slot ?? recordSlot(meta.id);
+    if (this.isSlotOrder) slot = item.slot ?? recordSlot(meta.id);
     this.window.offer({ meta, data, keys, slot });
   }
 
   // The default order is the scan order: once the window is full, no later
-  // record can enter it, so the scan stops at the next one. An explicit sort
-  // needs every match, up to the candidate limit
+  // record can enter it, so reading stops at the next one
+  isFilled() {
+    if (!this.isSlotOrder || !this.window.isFull()) return false;
+    this.isComplete = false;
+    return true;
+  }
+
+  // An explicit sort needs every match, up to the candidate limit
   async scanAll() {
-    const { entity, scope, cursor, sort } = this.query;
+    const { entity, scope, cursor } = this.query;
     let scanned = 0;
     const filter = { entity, scope, cursor };
     for await (const item of this.source.scan(filter, this.observe)) {
-      if (sort.length === 0 && this.window.isFull()) {
-        this.isComplete = false;
-        break;
-      }
-      if (sort.length > 0 && ++scanned > QUERY_MAX_CANDIDATES) {
+      if (this.isFilled()) break;
+      if (!this.isSlotOrder && ++scanned > QUERY_MAX_CANDIDATES) {
         this.truncated = true;
         break;
       }
@@ -10571,7 +10583,7 @@ class QueryRun {
 
   // Candidate ids, in slot order for the default order; null to scan
   async candidates() {
-    const { indexSet, query } = this;
+    const { indexSet } = this;
     const plan = this.lookupPlan();
     if (!plan) return null;
     const read = () => indexSet.lookup(plan.name, plan.lookup);
@@ -10581,7 +10593,7 @@ class QueryRun {
       this.indexTotal = found.total;
       return found.ids;
     }
-    if (query.sort.length > 0) {
+    if (!this.isSlotOrder) {
       this.truncated = found.truncated;
       return found.ids;
     }
@@ -10608,14 +10620,9 @@ class QueryRun {
       await this.scanAll();
       return;
     }
-    const isDefaultOrder = query.sort.length === 0;
     let batch = [];
     for await (const id of ids) {
-      // Later slots cannot enter a full window in slot order
-      if (isDefaultOrder && this.window.isFull()) {
-        this.isComplete = false;
-        return;
-      }
+      if (this.isFilled()) return;
       batch.push(id);
       if (batch.length === QUERY_BATCH) {
         await this.hydrate(batch);
@@ -10636,12 +10643,11 @@ class QueryRun {
     // A full window in the default order never reports a total: whether the
     // scan stopped early would tell whether any record, readable or not,
     // follows the page
-    const isFull = query.sort.length === 0 && window.isFull();
+    const isFull = this.isSlotOrder && window.isFull();
     const isTotal = this.isComplete && !this.truncated && !isFull;
     const total = this.indexTotal ?? (isTotal ? window.count : null);
     const last = window.items.at(-1);
-    const isMore = query.sort.length === 0 && window.isFull() && items.length;
-    const cursor = isMore ? last.slot : null;
+    const cursor = isFull && items.length > 0 ? last.slot : null;
     return { items, total, truncated: this.truncated, cursor };
   }
 }
@@ -11101,10 +11107,9 @@ const openEnvelope = async (privateKey, envelope, context) => {
 
 const probeSign = async (publicKey, privateKey) => {
   const data = cryptoRandom(CRYPTO_PROBE_BYTES);
-  const algorithm =
-    privateKey.algorithm.name === 'Ed25519' ? 'Ed25519' : ECDSA_PARAMS;
-  const signature = await crypto.subtle.sign(algorithm, privateKey, data);
-  return crypto.subtle.verify(algorithm, publicKey, signature, data);
+  const params = SIGNING_PARAMS[signingPurpose(privateKey, 'private')];
+  const signature = await crypto.subtle.sign(params, privateKey, data);
+  return crypto.subtle.verify(params, publicKey, signature, data);
 };
 
 const probeAgree = async (publicKey, privateKey) => {
@@ -11156,6 +11161,7 @@ const checkKeyPair = async (purpose, publicKey, privateKey) => {
 const KEYS_FOLDER = 'keys';
 const KEYS_SUFFIX = '.json';
 const KEYS_CACHE_SIZE = 32;
+const ED25519_BYTES = 32;
 const KEYS_SEAL_DOMAIN = 'gs:key:2';
 const KEYS_ENDORSEMENT_DOMAIN = 'gs:key-endorsement:1';
 const UNUSABLE_PUBLIC = ['ENOTFOUND', 'EINVALID', 'EUNTRUSTED'];
@@ -11183,8 +11189,6 @@ const UNPROTECTED = Object.freeze({
   next: null,
   pending: false,
 });
-
-const utf8 = new TextEncoder();
 
 // Keys handed out and the session each one is bound to
 const bindings = new WeakMap();
@@ -11225,8 +11229,7 @@ const checkUnlockKey = (key) => {
 const isDerivation = (value) => {
   if (value === null) return true;
   try {
-    const bytes = utf8.encode(canonical(value));
-    return bytes.length <= DERIVATION_LIMIT;
+    return canonicalBytes(value).length <= DERIVATION_LIMIT;
   } catch {
     return false;
   }
@@ -11241,7 +11244,7 @@ const checkDerivation = (value, unlockKey) => {
   if (!isDerivation(value)) {
     throw new TypeError('Derivation must be JSON of at most 4 KiB');
   }
-  return JSON.parse(canonical(value));
+  return copyJson(value);
 };
 
 const isMaterial = (value) => typeof value === 'string' && value.length > 0;
@@ -11277,7 +11280,7 @@ const checkContext = (epoch) => ({
 });
 
 const sealCheck = async (unlockKey, epoch) => {
-  const bytes = crypto.getRandomValues(new Uint8Array(CHECK_BYTES));
+  const bytes = cryptoRandom(CHECK_BYTES);
   const frame = await sealBytes(unlockKey, bytes, checkContext(epoch));
   return bytesToBase64url(frame);
 };
@@ -12651,23 +12654,24 @@ const rawSigner = (signer) => {
   const signWith = (domain, value) => sign(privateKey, domain, value);
   const keys = { version, publicKey, sign: signWith };
   const use = async (task) => task(keys);
-  const loadPublic = async () => publicKey;
-  const resolve = async () => ({ version, publicKey });
   const fields = { keyId, version, epoch, publicKey, isStored: false };
-  return { ...fields, use, loadPublic, resolve };
+  return { ...fields, use };
 };
 
 const signerUnavailable = (keyId) =>
   codedError('EKEY', `Signing key ${keyId} is unavailable`);
 
+const exportedKey = async (key) =>
+  bytesToBase64url(await exportKey(key, 'spki'));
+
 const isSamePublicKey = async (a, b) => {
-  const left = await exportKey(a, 'spki');
-  const right = await exportKey(b, 'spki');
-  return bytesToBase64url(left) === bytesToBase64url(right);
+  const left = await exportedKey(a);
+  const right = await exportedKey(b);
+  return left === right;
 };
 
-// The version is resolved once, at first use or first public key lookup,
-// and every later signature uses exactly that version
+// The version is resolved once, at first use, and every later signature
+// uses exactly that version
 const storedSigner = (signer, store) => {
   const access = keyAccess(store);
   if (access === null) {
@@ -12719,16 +12723,10 @@ const storedSigner = (signer, store) => {
       return task({ ...used, sign: signWith });
     });
   };
-  const loadPublic = async () => {
-    const pinned = await pin();
-    return pinned === null ? null : pinned.publicKey;
-  };
   const fields = { keyId, version, epoch, publicKey, isStored: true };
-  return { ...fields, use, loadPublic, resolve: pin };
+  return { ...fields, use };
 };
 
-// `resolve` gives the version every signature names and its public key,
-// null while the key store has no such key
 const keySigner = (signer, store = null) => {
   if (signer === null || signer === undefined) return null;
   if (signers.has(signer)) return signer;
@@ -12779,26 +12777,35 @@ const isTrustedVersion = (value) =>
   isKeyVersion(value.version) &&
   isMaterial(value.publicKey);
 
-// One import per public key of a history; a key that does not import
-// signs nothing
-const publicKeyCache = () => {
+// The form of a public key in base64url by its purpose: SPKI of a P-256
+// key, the 32 raw bytes of an Ed25519 one
+const importPublic = (text, purpose) => {
+  const bytes = cryptoFromBase64Url(text);
+  const isRaw = purpose !== 'ed25519' || bytes.length === ED25519_BYTES;
+  if (!isRaw) throw new TypeError('Invalid Ed25519 public key');
+  return importKey(bytes, purpose, 'public');
+};
+
+// One import per public key of a history; a key that does not import signs
+// nothing
+const keyImporter = () => {
   const imported = new Map();
-  return (text) => {
-    let key = imported.get(text);
+  return (text, purpose = 'sign') => {
+    const name = `${purpose}:${text}`;
+    let key = imported.get(name);
     if (key === undefined) {
-      const load = async () =>
-        importKey(cryptoFromBase64Url(text), 'sign', 'public');
-      key = load().catch(() => null);
-      imported.set(text, key);
+      key = Promise.resolve()
+        .then(() => importPublic(text, purpose))
+        .catch(() => null);
+      imported.set(name, key);
     }
     return key;
   };
 };
 
-const isLinkSigned = async (key, link, signature) => {
+const isSigned = (key, domain, value, signature) => {
   if (key === null || signature === null) return false;
-  const domain = KEYS_ENDORSEMENT_DOMAIN;
-  return verify(key, domain, link, signature).catch(() => false);
+  return verify(key, domain, value, signature).catch(() => false);
 };
 
 // The earlier version endorses the later one and the later one proves it
@@ -12806,9 +12813,10 @@ const isLinkSigned = async (key, link, signature) => {
 const isLinked = async (history, from, to, keyOf) => {
   const link = endorsedLink(history, from, to);
   const endorser = await keyOf(from.publicKey);
-  const isEndorsed = await isLinkSigned(endorser, link, to.endorsement);
+  const domain = KEYS_ENDORSEMENT_DOMAIN;
+  const isEndorsed = await isSigned(endorser, domain, link, to.endorsement);
   if (!isEndorsed) return false;
-  return isLinkSigned(await keyOf(to.publicKey), link, to.proof);
+  return isSigned(await keyOf(to.publicKey), domain, link, to.proof);
 };
 
 const historyResult = (reason, versions, endorsed, keyOf) => {
@@ -12845,7 +12853,7 @@ const verifyKeyHistory = async (history, trusted) => {
   if (!isTrustedVersion(trusted)) {
     throw new TypeError('Invalid trusted key version');
   }
-  const keyOf = publicKeyCache();
+  const keyOf = keyImporter();
   if (!isPublicHistory(history)) {
     return historyResult('Invalid key history', [], [], keyOf);
   }
@@ -12897,8 +12905,7 @@ const highestPower = (value) => {
 // the split point use one more bit. The salt is the list's own random one
 // on this storage, so ids chosen elsewhere cannot fill one bucket
 const operationBucket = (salt, operation, buckets) => {
-  const text = `${OPERATION_INDEX_DOMAIN}\n${salt}\n${operation}`;
-  const hex = createHash('sha256').update(text).digest('hex');
+  const hex = textHash(`${OPERATION_INDEX_DOMAIN}\n${salt}\n${operation}`);
   const hash = parseInt(hex.slice(0, 13), 16);
   const level = highestPower(buckets);
   const low = hash % level;
@@ -12927,7 +12934,7 @@ const isIndexFile = (stored, list, bucket) => {
   if (!isFile) return false;
   for (let i = 0; i < seqs.length; i++) {
     if (!isRecordId(operations[i])) return false;
-    if (!isNatural(seqs[i]) || seqs[i] < 1) return false;
+    if (!isIntegerInRange(seqs[i], 1)) return false;
   }
   return true;
 };
@@ -13134,7 +13141,7 @@ const skipOf = (n) => {
 // Positions from `from` down to `to`, each named by a link of the one
 // before it: at most about 3 log2(from) steps through the skip links
 const entryPath = (from, to) => {
-  const isRange = isNatural(to) && to >= 1 && isNatural(from) && from >= to;
+  const isRange = isIntegerInRange(to, 1) && isIntegerInRange(from, to);
   if (!isRange) throw new RangeError('Invalid entry path');
   const path = [from];
   let at = from;
@@ -13153,10 +13160,7 @@ const entryPeriod = (timeMs) => {
   return Math.floor(timeMs / PERIOD_MS) * PERIOD_MS;
 };
 
-const slotOf = (domain, parts) =>
-  createHash('sha256')
-    .update(`${domain}\n${canonical(parts)}`)
-    .digest('hex');
+const slotOf = (domain, parts) => textHash(`${domain}\n${canonical(parts)}`);
 
 const listFolder = (slot) => `${ENTRIES_FOLDER}/${slot.slice(0, 2)}/${slot}`;
 
@@ -13164,8 +13168,9 @@ const blockOf = (seq) => Math.floor((seq - 1) / BLOCK_ENTRIES);
 
 const blockName = (block) => `${block}.json`;
 
-const createSalt = () =>
-  bytesToHex(crypto.getRandomValues(new Uint8Array(SALT_BYTES)));
+const isSalt = (value) => typeof value === 'string' && SALT.test(value);
+
+const createSalt = () => bytesToHex(cryptoRandom(SALT_BYTES));
 
 // The value of entry 0: the start of the list, bound to its identity, the
 // entity, the scope and the node that orders it
@@ -13191,8 +13196,7 @@ const corruptedLog = (list, reason) => {
 };
 
 const isEntryLinks = (entry) =>
-  isNatural(entry.seq) &&
-  entry.seq >= 1 &&
+  isIntegerInRange(entry.seq, 1) &&
   isNatural(entry.period) &&
   isRecordId(entry.operation) &&
   isDigest(entry.prev) &&
@@ -13220,12 +13224,7 @@ const isEntryView = (entry) => {
   if (erased === true) {
     return (salt === '' || salt === null) && content === null;
   }
-  return (
-    erased === false &&
-    typeof salt === 'string' &&
-    SALT.test(salt) &&
-    isJson(content)
-  );
+  return erased === false && isSalt(salt) && isJson(content);
 };
 
 // Stored entries of consecutive positions from `first`
@@ -13245,9 +13244,9 @@ const isListFile = (value, fields, list) =>
 // `salt` is the list's own for its operation index on this storage
 const isHead = (head, list) => {
   if (!isListFile(head, HEAD_FIELDS, list)) return false;
-  if (typeof head.salt !== 'string' || !SALT.test(head.salt)) return false;
+  if (!isSalt(head.salt)) return false;
   const { seq, hash, period, tail } = head;
-  const isTip = isNatural(seq) && seq >= 1 && isDigest(hash);
+  const isTip = isIntegerInRange(seq, 1) && isDigest(hash);
   if (!isTip || !isNatural(period) || !Array.isArray(tail)) return false;
   if (tail.length !== seq % BLOCK_ENTRIES) return false;
   if (!isEntryRun(tail, seq - tail.length + 1)) return false;
@@ -13333,12 +13332,15 @@ const verifyEntries = async (entries, options = {}) => {
   return { valid: true, seq: 0, reason: '' };
 };
 
-// Three bytes at most per UTF-16 unit: most contents need no encoding
-const checkContentSize = (content) => {
+// The content as a copy of its own. Three bytes at most per UTF-16 unit:
+// most contents need no encoding to be measured
+const copyContent = (content) => {
   const text = canonical(content);
-  if (text.length * 3 <= MAX_CONTENT_BYTES) return;
-  if (canonicalBytes(content).length <= MAX_CONTENT_BYTES) return;
-  throw codedError('ELIMIT', 'Entry content is larger than 512 KiB');
+  const isSmall = text.length * 3 <= MAX_CONTENT_BYTES;
+  if (!isSmall && canonicalBytes(content).length > MAX_CONTENT_BYTES) {
+    throw codedError('ELIMIT', 'Entry content is larger than 512 KiB');
+  }
+  return JSON.parse(text);
 };
 
 // One entry or a list of them, as `{ operation, content }`: a well-formed
@@ -13356,8 +13358,7 @@ const appendItems = (items) => {
     if (item.content === undefined || !isJson(item.content)) {
       throw new TypeError('Invalid entry content');
     }
-    checkContentSize(item.content);
-    return { operation: item.operation, content: copyJson(item.content) };
+    return { operation: item.operation, content: copyContent(item.content) };
   });
 };
 
@@ -13738,8 +13739,7 @@ const openEntry = async (keys, list, entry) => {
     : entry.body;
   const isPlain =
     hasExactKeys(plain, ['salt', 'content']) &&
-    typeof plain.salt === 'string' &&
-    SALT.test(plain.salt) &&
+    isSalt(plain.salt) &&
     isJson(plain.content);
   if (!isPlain) throw corruptedLog(list, `entry ${entry.seq} body`);
   return entryView(entry, plain.salt, plain.content, false);
@@ -14144,10 +14144,11 @@ class EntryFiles {
   // its stored entries; `ECONFLICT` when it holds only some
   async #storedBatch(list, head, items) {
     const blocks = new Map();
+    const reads = { repairs: new Map(), loaded: new Map() };
     let count = 0;
     for (let i = 0; i < items.length; i++) {
       const { operation } = items[i];
-      const stored = await this.#lookup(list, head, operation, blocks);
+      const stored = await this.#lookup(list, head, operation, blocks, reads);
       if (stored !== null) count++;
     }
     if (count === 0 || count === items.length) return count > 0;
@@ -14157,8 +14158,12 @@ class EntryFiles {
 
   async appendChecked(list, items, expected) {
     await this.priorView(list, items, expected);
-    const parts = [{ list, batches: [items] }];
-    const [outcome] = await this.appendLists(parts);
+    return this.appendOne(list, items);
+  }
+
+  // One call to one list, in a commit of its own
+  async appendOne(list, items) {
+    const [outcome] = await this.appendLists([{ list, batches: [items] }]);
     if (outcome.error !== null) throw outcome.error;
     return outcome.results[0];
   }
@@ -14316,26 +14321,21 @@ class EntryFiles {
     if (head === null || seq > head.seq) throw missingEntry(seq);
     if (mark > head.seq) throw missingEntry(mark);
     const files = this.#files;
+    const { entity, scope, folder } = list;
     const sealed = head.seq - head.tail.length;
-    if (seq > sealed) {
-      const entry = head.tail[seq - sealed - 1];
-      if (isErased(entry)) return 'erased';
-      if (isHeld) return this.#hold(list, entry, mark);
-      entry.body = { mark };
-      const write = () => writeJsonState(files, list.folder, ENTRY_HEAD, head);
-      await files.protect(write);
-      return 'erased';
-    }
+    const isTail = seq > sealed;
     const block = blockOf(seq);
-    const entries = await this.#block(list, block, new Map());
-    const entry = entries[seq - block * BLOCK_ENTRIES - 1];
+    const entries = isTail
+      ? head.tail
+      : await this.#block(list, block, new Map());
+    const before = isTail ? sealed : block * BLOCK_ENTRIES;
+    const entry = entries[seq - before - 1];
     if (isErased(entry)) return 'erased';
     if (isHeld) return this.#hold(list, entry, mark);
     entry.body = { mark };
-    const { entity, scope } = list;
-    const stored = { entity, scope, block, entries };
-    const name = blockName(block);
-    await files.protect(() => writeJsonState(files, list.folder, name, stored));
+    const name = isTail ? ENTRY_HEAD : blockName(block);
+    const stored = isTail ? head : { entity, scope, block, entries };
+    await files.protect(() => writeJsonState(files, folder, name, stored));
     return 'erased';
   }
 
@@ -14419,7 +14419,7 @@ const replayEntries = async (log, validate, options) => {
     const page = await log.read({ ...reading, after: after - 1, limit: 1 });
     const entry = page.entries[0];
     if (entry?.seq !== after) throw missingEntry(after);
-    head = { seq: entry.seq, hash: entry.hash, period: entry.period };
+    head = headView(entry, '');
   }
   let seq = after;
   while (seq < last.seq) {
@@ -14433,7 +14433,7 @@ const replayEntries = async (log, validate, options) => {
       } catch (error) {
         return { valid: false, seq: entry.seq, error, head };
       }
-      head = { seq: entry.seq, hash: entry.hash, period: entry.period };
+      head = headView(entry, '');
       seq++;
     }
     if (page.entries.length === 0) throw missingEntry(seq + 1);
@@ -14516,20 +14516,17 @@ class EntryLog {
   }
 
   async head(options = {}) {
-    const list = this.#list;
-    return this.#read(options, (files) => files.head(list));
+    return this.#read(options, (files) => files.head(this.#list));
   }
 
   async read(options = {}) {
     const range = pageRange(options);
-    const list = this.#list;
-    return this.#read(options, (files) => files.read(list, range));
+    return this.#read(options, (files) => files.read(this.#list, range));
   }
 
   async find(operation, options = {}) {
     if (!isRecordId(operation)) throw new TypeError('Invalid entry operation');
-    const list = this.#list;
-    return this.#read(options, (files) => files.find(list, operation));
+    return this.#read(options, (files) => files.find(this.#list, operation));
   }
 
   // `mark` is the position of the later entry that asks for the erasure
@@ -14546,15 +14543,13 @@ class EntryLog {
 
   async restore(seq, options = {}) {
     checkSeq(seq);
-    const list = this.#list;
-    const restore = (files) => files.restore(list, seq);
+    const restore = (files) => files.restore(this.#list, seq);
     return this.#write('delete', options, restore);
   }
 
   async restoreUntil(seq, options = {}) {
     checkSeq(seq);
-    const list = this.#list;
-    return this.#read(options, (files) => files.restoreUntil(list, seq));
+    return this.#read(options, (files) => files.restoreUntil(this.#list, seq));
   }
 
   // A proof of the entry in the newest closed period, or by the record
@@ -14576,8 +14571,7 @@ class EntryLog {
 
   async verify(options = {}) {
     const settings = pathOptions(options);
-    const list = this.#list;
-    return this.#read(options, (files) => files.verify(list, settings));
+    return this.#read(options, (files) => files.verify(this.#list, settings));
   }
 }
 
@@ -14594,9 +14588,6 @@ const COPY_HEAD_FIELDS = [
   'indexed',
   'salt',
 ];
-const COPY_BLOCK_FIELDS = ['entity', 'scope', 'block', 'entries'];
-// The copy's own salt for its operation index on this storage
-const INDEX_SALT = /^[0-9a-f]{32}$/;
 const BITMAP_FIELDS = ['entity', 'scope', 'bitmap', 'mask'];
 // A bitmap marks which of 4,096 blocks (65,536 positions) hold entries, so
 // a scan or a drop skips a hole of any size in a few reads
@@ -14643,18 +14634,16 @@ const isEmptyMask = (mask) => mask.every((digit) => digit === 0);
 const isCopyHead = (head, list) =>
   isListFile(head, COPY_HEAD_FIELDS, list) &&
   head.copy === true &&
-  isNatural(head.seq) &&
-  head.seq >= 1 &&
+  isIntegerInRange(head.seq, 1) &&
   isDigest(head.hash) &&
   isNatural(head.period) &&
   isSortedList(head.bitmaps, isNatural) &&
   isNatural(head.indexed) &&
-  typeof head.salt === 'string' &&
-  INDEX_SALT.test(head.salt);
+  isSalt(head.salt);
 
 // Any positions of the block, ascending
 const isCopyBlock = (stored, list, block) => {
-  if (!isListFile(stored, COPY_BLOCK_FIELDS, list)) return false;
+  if (!isListFile(stored, BLOCK_FIELDS, list)) return false;
   const items = stored.entries;
   const isSize = Array.isArray(items) && items.length > 0;
   if (stored.block !== block || !isSize || items.length > BLOCK_ENTRIES) {
@@ -14697,8 +14686,7 @@ const incomingPage = (page) => {
   const copied = items.map((entry) => {
     if (entry.erased === undefined) return entryProofLink(entry);
     if (entry.erased) return entryView(entry, '', null, true);
-    checkContentSize(entry.content);
-    return entryView(entry, entry.salt, copyJson(entry.content), false);
+    return entryView(entry, entry.salt, copyContent(entry.content), false);
   });
   return { entries: copied, head: { seq, hash, period } };
 };
@@ -15099,18 +15087,13 @@ class CopyFiles {
     for (let i = 0; i < stored.length; i++) {
       views.push(await openEntry(this.#keys, list, stored[i]));
     }
-    const { entity, scope, node } = list;
     const runs = runsOf(views);
     for (let i = 0; i < runs.length; i++) {
       const top = runs[i].at(-1).seq;
       const above = top < head.seq ? top + 1 : 0;
       const after = above ? await this.#entryAt(list, above, blocks) : null;
       const hash = above ? after?.prev : head.hash;
-      const check = { hash, entity, scope, node };
-      const result = await verifyEntries(runs[i], check);
-      if (!result.valid) {
-        throw corruptedLog(list, `entry ${result.seq}: ${result.reason}`);
-      }
+      await checkedViews(list, runs[i], hash);
     }
     return views;
   }
@@ -15443,12 +15426,10 @@ class CopyFiles {
 // `write`, erasing, dropping and removing `delete`, everything else `read`
 class EntryCopy {
   #run = null;
-  #copies = null;
   #list = null;
 
-  constructor(run, copies, entity, scope, node) {
+  constructor(run, entity, scope, node) {
     this.#run = run;
-    this.#copies = copies;
     this.#list = entryList(entity, scope, node);
   }
 
@@ -15469,9 +15450,9 @@ class EntryCopy {
   // The grant is asked again in the record lock, before the write
   #write(right, options, operation) {
     const { signal, check } = listGrant(right, this.#list, options);
-    const write = () => {
+    const write = (files) => {
       check();
-      return operation();
+      return operation(files);
     };
     return this.#run.write(signal, write);
   }
@@ -15486,7 +15467,7 @@ class EntryCopy {
     if (typeof erasures !== 'boolean') throw new TypeError('Invalid erasures');
     const list = this.#list;
     const isErasing = erasures && !list.isLedger;
-    const store = () => this.#copies.store(list, checked, isErasing);
+    const store = (files) => files.store(list, checked, isErasing);
     return this.#write('write', options, store);
   }
 
@@ -15495,16 +15476,12 @@ class EntryCopy {
   }
 
   async head(options = {}) {
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#read(options, () => copies.head(list));
+    return this.#read(options, (files) => files.head(this.#list));
   }
 
   async read(options = {}) {
     const range = pageRange(options);
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#read(options, () => copies.read(list, range));
+    return this.#read(options, (files) => files.read(this.#list, range));
   }
 
   async scan(options = {}) {
@@ -15512,51 +15489,39 @@ class EntryCopy {
       throw new TypeError('Scan goes back from a position');
     }
     const range = pageRange({ before: options.before, limit: options.limit });
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#read(options, () => copies.scan(list, range));
+    return this.#read(options, (files) => files.scan(this.#list, range));
   }
 
   async find(operation, options = {}) {
     if (!isRecordId(operation)) throw new TypeError('Invalid entry operation');
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#read(options, () => copies.find(list, operation));
+    return this.#read(options, (files) => files.find(this.#list, operation));
   }
 
   async erase(seq, options = {}) {
     checkSeq(seq);
     const list = this.#list;
     if (list.isLedger) throw ledgerKept();
-    const copies = this.#copies;
-    return this.#write('delete', options, () => copies.erase(list, seq));
+    return this.#write('delete', options, (files) => files.erase(list, seq));
   }
 
   async drop(range, options = {}) {
     const checked = copyRange(range);
     const list = this.#list;
     if (list.isLedger) throw ledgerKept();
-    const copies = this.#copies;
-    return this.#write('delete', options, () => copies.drop(list, checked));
+    return this.#write('delete', options, (files) => files.drop(list, checked));
   }
 
   async verify(options = {}) {
     const settings = pathOptions(options);
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#read(options, () => copies.verify(list, settings));
+    return this.#read(options, (files) => files.verify(this.#list, settings));
   }
 
   async size(options = {}) {
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#read(options, () => copies.size(list));
+    return this.#read(options, (files) => files.size(this.#list));
   }
 
   async remove(options = {}) {
-    const list = this.#list;
-    const copies = this.#copies;
-    return this.#write('delete', options, () => copies.remove(list));
+    return this.#write('delete', options, (files) => files.remove(this.#list));
   }
 }
 
@@ -16955,6 +16920,13 @@ const binaryDropSealed = (files, descriptor) => {
   return files.tryLock(binaryRetentionKey(namespace, body), lockDescriptor);
 };
 
+const emptyCollection = () => ({
+  removed: [],
+  orphans: [],
+  busy: [],
+  invalid: [],
+});
+
 // Bytes in memory for all operations of a store. Reads and writes wait in a
 // queue each, and a part of the bytes is for reads alone. An operation is
 // admitted when its bytes fit or when its queue has none running, so each
@@ -17021,6 +16993,16 @@ class BinaryBudget {
     const queue = this.#queues[kind];
     const isFree = queue.waiting.length === 0 && bytes <= this.available(kind);
     return isFree ? this.#start(queue, bytes) : null;
+  }
+
+  // Runs the task while it holds the bytes
+  async run(kind, bytes, signal, task) {
+    const release = await this.acquire(kind, bytes, signal);
+    try {
+      return await task();
+    } finally {
+      release();
+    }
   }
 
   async acquire(kind, bytes, signal) {
@@ -17111,13 +17093,10 @@ class BinaryReader {
     }
   }
 
-  async #read(offset, length) {
-    const release = await this.#budget.acquire('read', length);
-    try {
-      return binaryComplete(await this.#source.read(offset, length), length);
-    } finally {
-      release();
-    }
+  #read(offset, length) {
+    const read = async () =>
+      binaryComplete(await this.#source.read(offset, length), length);
+    return this.#budget.run('read', length, undefined, read);
   }
 
   // The reader protects a lazy OPFS blob until it closes.
@@ -17323,18 +17302,9 @@ class BinaryDraft {
       if (start === end) return binaryProgress(receipt);
       signal?.throwIfAborted();
       if (receipt.manifest === null) {
-        const release = await this.#acquire(held, signal);
-        try {
-          return await this.#writePlain(
-            receipt,
-            bytes,
-            start,
-            overwrite,
-            signal,
-          );
-        } finally {
-          release();
-        }
+        return this.#hold(held, signal, () =>
+          this.#writePlain(receipt, bytes, start, overwrite, signal),
+        );
       }
       if (overwrite) {
         throw new TypeError('Manifest-bound binary cannot be overwritten');
@@ -17344,22 +17314,21 @@ class BinaryDraft {
         : await binaryVerifyWhole(receipt.manifest, bytes, start);
       const isWhole = whole !== null && whole[0] === start && whole[1] === end;
       const extra = isWhole ? 0 : Math.min(receipt.chunkSize, limit);
-      const release = await this.#acquire(held + extra, signal);
-      try {
-        return await this.#writeBound(receipt, bytes, start, whole, signal);
-      } catch (error) {
-        this.#context.hashed.delete(this.#key);
-        throw error;
-      } finally {
-        release();
-      }
+      return this.#hold(held + extra, signal, async () => {
+        try {
+          return await this.#writeBound(receipt, bytes, start, whole, signal);
+        } catch (error) {
+          this.#context.hashed.delete(this.#key);
+          throw error;
+        }
+      });
     };
     return this.#change(write, signal);
   }
 
-  #acquire(bytes, signal) {
+  #hold(bytes, signal, task) {
     const { limit } = this.#budget;
-    return this.#budget.acquire('write', Math.min(bytes, limit), signal);
+    return this.#budget.run('write', Math.min(bytes, limit), signal, task);
   }
 
   // Overwrite order: withdraw confirmation, write bytes, confirm again.
@@ -17604,18 +17573,19 @@ class BinaryDraft {
       throw new RangeError('Binary range is not confirmed');
     }
     if (length === 0) return new Uint8Array(0);
-    const release = await this.#budget.acquire('read', length);
-    try {
-      return await this.#readBody(offset, length);
-    } finally {
-      release();
-    }
+    return this.#readShared(offset, length);
   }
 
   async #readBody(offset, length) {
     const { binary } = this.#files;
     const bytes = await binary.read(this.#bodies, this.id, offset, length);
     return binaryComplete(bytes, length);
+  }
+
+  // Under the budget. A write that reads back holds its bytes already
+  #readShared(offset, length, signal) {
+    const read = () => this.#readBody(offset, length);
+    return this.#budget.run('read', length, signal, read);
   }
 
   stream(offset = 0, length = undefined, options = {}) {
@@ -17707,8 +17677,7 @@ class BinaryDraft {
     const seal = async () => {
       signal?.throwIfAborted();
       if (this.#reader !== null) {
-        const { namespace, hash, digest, size } = this.#reader;
-        const ref = { namespace, hash, digest, size };
+        const ref = this.#sealedRef();
         const read = (offset, length) => this.#reader.read(offset, length);
         await binaryAuthorize(authorize, ref, read);
         await published?.(ref);
@@ -17719,12 +17688,7 @@ class BinaryDraft {
       const receipt = await files.protect(freeze, { signal });
       const read = async (offset, length) => {
         binaryCheckRange(offset, length, receipt.size);
-        const release = await this.#budget.acquire('read', length, signal);
-        try {
-          return await this.#readBody(offset, length);
-        } finally {
-          release();
-        }
+        return this.#readShared(offset, length, signal);
       };
       await binaryAuthorize(authorize, binaryRefOf(receipt), read);
       const rechunk = (chunkSize) =>
@@ -17765,6 +17729,10 @@ class BinaryDraft {
       this.#release = null;
     };
     await this.#mutate(seal, signal);
+    return this.#sealedRef();
+  }
+
+  #sealedRef() {
     const { namespace, hash, digest, size } = this.#reader;
     return { namespace, hash, digest, size };
   }
@@ -18048,7 +18016,7 @@ class BinaryStore {
   }
 
   async #openDraft(options) {
-    const { namespace, id = createUuid(), size, signal, existing } = options;
+    const { namespace, id, size, signal, existing } = options;
     binaryFolder(namespace, 'pending');
     if (!isUuid(id)) throw new TypeError('Invalid binary id');
     const hasManifest = options.manifest !== undefined;
@@ -18189,14 +18157,13 @@ class BinaryStore {
       const count = end - start;
       checked++;
       bytes += count;
-      const release = await this.#budget.acquire('write', count, signal);
-      try {
+      const check = async () => {
         const chunk = await binaryTryRead(files, bodies, body, start, count);
         const hash = chunk === null ? null : await chunkHash(chunk);
-        if (hash !== chunks[index]) continue;
-      } finally {
-        release();
-      }
+        return hash === chunks[index];
+      };
+      const isSame = await this.#budget.run('write', count, signal, check);
+      if (!isSame) continue;
       ranges = binaryAddRange(ranges, start, end);
       if (fragments.length > 0) {
         fragments = binaryCutRange(fragments, start, end);
@@ -18219,13 +18186,12 @@ class BinaryStore {
   }
 
   async openPreview(reference, options = {}) {
-    const { namespace } = binaryPreviewReference(reference);
-    const open = () => this.#openHandle(() => this.#openPreview(reference));
-    return this.#entered(namespace, options, open, true);
+    const resource = binaryPreviewReference(reference);
+    const open = () => this.#openHandle(() => this.#openPreview(resource));
+    return this.#entered(resource.namespace, options, open, true);
   }
 
-  async #openPreview(reference) {
-    const resource = binaryPreviewReference(reference);
+  async #openPreview(resource) {
     const { namespace, id, size } = resource;
     const retain = await binaryHold(
       this.#files,
@@ -18255,15 +18221,14 @@ class BinaryStore {
     }
   }
 
-  async openSealed(ref, options = {}) {
-    const { namespace } = binaryReference(ref);
+  async openSealed(reference, options = {}) {
+    const ref = binaryReference(reference);
     const { remote } = options;
     const open = () => this.#openHandle(() => this.#openReader(ref), remote);
-    return this.#entered(namespace, options, open, true);
+    return this.#entered(ref.namespace, options, open, true);
   }
 
-  #openReader(value) {
-    const ref = binaryReference(value);
+  #openReader(ref) {
     const files = this.#files;
     const open = async () => {
       const found = await this.#find(ref);
@@ -18527,7 +18492,7 @@ class BinaryStore {
     signal?.throwIfAborted();
     const isSealed = selected?.size !== 0;
     if (!isSealed && !isDrafts) {
-      return { removed: [], orphans: [], busy: [], invalid: [] };
+      return emptyCollection();
     }
     if (isSealed && prepare) await prepare(namespace);
     const collect = async () => {
@@ -18550,7 +18515,7 @@ class BinaryStore {
             await this.#files.lock('records', 'shared', collect, options),
             signal,
           )
-        : { removed: [], orphans: [], busy: [], invalid: [] };
+        : emptyCollection();
       if (!isDrafts) return result;
       const drafts = await this.#sweepDrafts(namespace, draftsBefore, signal);
       return { ...result, drafts };
@@ -18578,7 +18543,7 @@ class BinaryStore {
       if (stem) drafts.add(stem);
     }
     const live = new Set(drafts);
-    const result = { removed: [], orphans: [], busy: [], invalid: [] };
+    const result = emptyCollection();
     for (let i = 0; i < descriptors.length; i++) {
       signal?.throwIfAborted();
       const name = descriptors[i];
@@ -18808,49 +18773,22 @@ const splitOf = (size) => {
   return k;
 };
 
-// A memo shared by proofs over the same leaves keeps each subtree root
-const subtreeRoot = async (leaves, start, end, memo) => {
+const subtreeRoot = async (leaves, start, end) => {
   if (end - start === 1) return leaves[start];
-  const key = `${start}:${end}`;
-  const known = memo?.get(key);
-  if (known !== undefined) return known;
   const middle = start + splitOf(end - start);
-  const left = await subtreeRoot(leaves, start, middle, memo);
-  const right = await subtreeRoot(leaves, middle, end, memo);
-  const root = await nodeHash(left, right);
-  memo?.set(key, root);
-  return root;
+  const left = await subtreeRoot(leaves, start, middle);
+  const right = await subtreeRoot(leaves, middle, end);
+  return nodeHash(left, right);
 };
 
-const merkleRoot = (leafHashes, memo) => {
+const merkleRoot = (leafHashes) => {
   if (leafHashes.length === 0) return Promise.resolve(MERKLE_EMPTY);
-  return subtreeRoot(leafHashes, 0, leafHashes.length, memo);
-};
-
-// RFC 9162 2.1.3.1: siblings ordered from the leaf to the root
-const inclusionProof = async (leafHashes, index, memo) => {
-  if (!isNatural(index) || index >= leafHashes.length) {
-    throw new RangeError(`Leaf index out of range: ${index}`);
-  }
-  const siblings = [];
-  let start = 0;
-  let end = leafHashes.length;
-  while (end - start > 1) {
-    const middle = start + splitOf(end - start);
-    const isLeft = index < middle;
-    const from = isLeft ? middle : start;
-    const to = isLeft ? end : middle;
-    siblings.push(await subtreeRoot(leafHashes, from, to, memo));
-    if (isLeft) end = middle;
-    else start = middle;
-  }
-  return siblings.toReversed();
+  return subtreeRoot(leafHashes, 0, leafHashes.length);
 };
 
 // RFC 9162 2.1.3.2
 const verifyInclusion = async ({ leaf, index, size, path, root }) => {
-  const isRange = Number.isSafeInteger(index) && Number.isSafeInteger(size);
-  if (!isRange || index < 0 || index >= size) return false;
+  if (!isNatural(index) || !isNatural(size) || index >= size) return false;
   if (!isDigest(leaf) || !isDigest(root) || !Array.isArray(path)) return false;
   let fn = index;
   let sn = size - 1;
@@ -18892,7 +18830,6 @@ const PERIOD_OPENINGS = 'openings.json';
 // The heads of the last openings, so an administrator can name the record
 // a restored disk went back to
 const MAX_OPENINGS = 16;
-const ED25519_BYTES = 32;
 const PERIOD_DOMAIN = 'gs:period:2';
 const PERIOD_GENESIS = 'gs:period:genesis:2';
 const KEY_LINK_DOMAIN = 'gs:node-key:1';
@@ -18988,14 +18925,12 @@ const recordBody = (record) => ({
 const isRecordBody = (value) =>
   hasExactKeys(value, RECORD_FIELDS) &&
   isRecordId(value.node) &&
-  isNatural(value.seq) &&
-  value.seq > 0 &&
+  isIntegerInRange(value.seq, 1) &&
   isNatural(value.start) &&
   isNatural(value.end) &&
   value.end > value.start &&
   isDigest(value.root) &&
-  isNatural(value.count) &&
-  value.count > 0 &&
+  isIntegerInRange(value.count, 1) &&
   isKeyVersion(value.signerVersion) &&
   isDigest(value.prev) &&
   isDigest(value.skip);
@@ -19021,11 +18956,9 @@ const pinFolder = (seq) => `${PERIOD_PINS}/${seq}`;
 const isPin = (value) =>
   hasExactKeys(value, PIN_FIELDS) &&
   isNatural(value.index) &&
-  isNatural(value.seq) &&
-  value.seq > 0 &&
+  isIntegerInRange(value.seq, 1) &&
   isDigest(value.hash) &&
-  Array.isArray(value.path) &&
-  value.path.every(isDigest);
+  isDigestList(value.path);
 
 // One kind of leaf: the newest entry of a list
 const listLeaf = (slot, hash) => leafHash(`list:${slot}`, hash);
@@ -19074,8 +19007,7 @@ const isEntryProof = (proof) =>
   proof.entries.length > 0 &&
   proof.entries.every(isEntryProofLink) &&
   isNatural(proof.index) &&
-  Array.isArray(proof.path) &&
-  proof.path.every(isDigest) &&
+  isDigestList(proof.path) &&
   isPeriodRecord(proof.record);
 
 const refusedProof = (reason) => ({
@@ -19145,17 +19077,14 @@ const comparison = (status, record, reason) => ({
   restart: null,
 });
 
-const isSignature = (value) => typeof value === 'string' && value !== '';
-
 const isNodeKey = (value) =>
   hasExactKeys(value, NODE_KEY_FIELDS) &&
   isKeyVersion(value.version) &&
-  isSignature(value.publicKey) &&
-  isNatural(value.first) &&
-  value.first > 0 &&
-  (value.endorsement === null || isSignature(value.endorsement)) &&
-  isSignature(value.proof) &&
-  (value.admin === null || isSignature(value.admin));
+  isMaterial(value.publicKey) &&
+  isIntegerInRange(value.first, 1) &&
+  (value.endorsement === null || isMaterial(value.endorsement)) &&
+  isMaterial(value.proof) &&
+  (value.admin === null || isMaterial(value.admin));
 
 // Versions in order, each from a later record than the one before
 const isNodeKeys = (value) => {
@@ -19201,44 +19130,11 @@ const nodeKeyLink = (history, version) => {
 const endorseNodeKey = (history, version, privateKey) =>
   signAs(privateKey, KEY_ADMIN_DOMAIN, nodeKeyLink(history, version));
 
-const exportedKey = async (key) =>
-  bytesToBase64url(await exportKey(key, 'spki'));
-
-// The form of a public key in base64url by its purpose: SPKI of a P-256
-// key, the 32 raw bytes of an Ed25519 one
-const importPublic = (text, purpose) => {
-  const bytes = cryptoFromBase64Url(text);
-  const isRaw = purpose !== 'ed25519' || bytes.length === ED25519_BYTES;
-  if (!isRaw) throw new TypeError('Invalid Ed25519 public key');
-  return importKey(bytes, purpose, 'public');
-};
-
-// A failed import gives null for an untrusted key in a node's history.
-const keyImporter = () => {
-  const imported = new Map();
-  return (text, purpose = 'sign') => {
-    const name = `${purpose}:${text}`;
-    let key = imported.get(name);
-    if (key === undefined) {
-      key = Promise.resolve()
-        .then(() => importPublic(text, purpose))
-        .catch(() => null);
-      imported.set(name, key);
-    }
-    return key;
-  };
-};
-
 const never = () => Infinity;
-
-const isSigned = (key, domain, value, signature) => {
-  if (key === null || signature === null) return false;
-  return verify(key, domain, value, signature).catch(() => false);
-};
 
 // A raw Ed25519 key names its kind: a key is never told by its length
 const isRawAdminKey = (value) =>
-  hasExactKeys(value, ['ed25519']) && isSignature(value.ed25519);
+  hasExactKeys(value, ['ed25519']) && isMaterial(value.ed25519);
 
 const isPublicSigning = (key) => {
   const { name, namedCurve } = key.algorithm;
@@ -19266,7 +19162,7 @@ const adminKeys = async (admin, keyOf = keyImporter()) => {
 
 // A signature counts when one of the present administrators made it
 const isAdminSigned = async (keys, domain, value, signature) => {
-  if (!isSignature(signature)) return false;
+  if (!isMaterial(signature)) return false;
   for (const key of keys) {
     const isMade = await verifyAs(key, domain, value, signature).catch(
       () => false,
@@ -19320,11 +19216,6 @@ const linkCheck = async (history, at, keyOf) => {
   return { link, isProven, isEndorsed };
 };
 
-const isTrustedKey = (value) =>
-  isPlainObject(value) &&
-  isKeyVersion(value.version) &&
-  isSignature(value.publicKey);
-
 // The key history of a node, checked from the administrator's public key
 // `admin` or from a version the reader kept, `trusted`. With `admin` a
 // version counts when the administrator signed its link and it proves its
@@ -19335,7 +19226,7 @@ const isTrustedKey = (value) =>
 // to the next version's
 const verifyNodeKeys = async (history, options = {}) => {
   const { trusted = null, seen = 0 } = options;
-  if (trusted !== null && !isTrustedKey(trusted)) {
+  if (trusted !== null && !isTrustedVersion(trusted)) {
     throw new TypeError('Invalid trusted key version');
   }
   if (!isNatural(seen)) throw new TypeError('Invalid seen key version');
@@ -19401,17 +19292,15 @@ const isRestart = (value) =>
   isNatural(value.seq) &&
   isDigest(value.hash) &&
   isReason(value.reason) &&
-  isNatural(value.at) &&
-  value.at > 0 &&
-  isSignature(value.signature);
+  isIntegerInRange(value.at, 1) &&
+  isMaterial(value.signature);
 
 const restartBody = (restart) => {
   const { node, seq, hash, reason, at } = restart;
   return { node, seq, hash, reason, at };
 };
 
-const isSameRestart = (a, b) =>
-  canonical(restartBody(a)) === canonical(restartBody(b));
+const isSameRestart = (a, b) => sameJson(restartBody(a), restartBody(b));
 
 // The administrator signs where the node resumes after a restore.
 const signRestart = async (body, privateKey) => {
@@ -19517,8 +19406,7 @@ const comparePeriodRecords = async (kept, path, options = {}) => {
 
 const isRecordReference = (value) =>
   hasExactKeys(value, REFERENCE_FIELDS) &&
-  isNatural(value.seq) &&
-  value.seq > 0 &&
+  isIntegerInRange(value.seq, 1) &&
   isDigest(value.hash);
 
 // A record another device checked, as `{ seq, hash }` in an entry it
@@ -19682,8 +19570,7 @@ const isMark = (value) =>
 // The newest record: its seq, the start of its period and its hash
 const isChainHead = (head) =>
   hasExactKeys(head, CHAIN_HEAD_FIELDS) &&
-  isNatural(head.seq) &&
-  head.seq > 0 &&
+  isIntegerInRange(head.seq, 1) &&
   isNatural(head.start) &&
   isDigest(head.hash);
 
@@ -19725,8 +19612,7 @@ const isLeafItem = (item) =>
   Array.isArray(item) &&
   item.length === 3 &&
   isDigest(item[0]) &&
-  isNatural(item[1]) &&
-  item[1] > 0 &&
+  isIntegerInRange(item[1], 1) &&
   isDigest(item[2]);
 
 const isTreePage = (page, height) =>
@@ -19962,7 +19848,7 @@ class ListTree {
   }
 
   // One write per page, side by side; new leaves extend a page from its
-  // end
+  // end. Returns the numbers of the changed pages, for `propagate`
   async setLeaves(updates) {
     const pageOf = (item) => Math.floor(item.index / TREE_FAN);
     const pages = Map.groupBy(updates, pageOf);
@@ -19979,6 +19865,7 @@ class ListTree {
       writes.push(() => this.#save(0, number, page));
     }
     await runAll(writes);
+    return [...pages.keys()];
   }
 
   async #layer(height, number) {
@@ -20128,7 +20015,6 @@ const blankCheck = (id) => ({
   period: -1,
   done: -1,
   updates: [],
-  touched: new Set(),
   prefix: 0,
   after: '',
   changes: -1,
@@ -20157,6 +20043,14 @@ const checkState = (run) => ({
   changes: run.changes,
   record: run.record,
 });
+
+// The replay is over, done or stopped by damage: the scan follows it
+const endReplay = async (run) => {
+  await run.scratch.clear(run.size);
+  run.heap = [];
+  run.next = null;
+  run.phase = 'stray';
+};
 
 const CHECK_FIELDS = Object.keys(checkState(blankCheck('')));
 
@@ -20825,14 +20719,14 @@ class PeriodChain {
           update.index = size++;
           joins.push(update);
         }
-        touched.add(Math.floor(update.index / TREE_FAN));
       }
       const join =
         ({ slot, index }) =>
         () =>
           tree.setIndex(slot, index);
       await runAll(joins.map(join));
-      await tree.setLeaves(updates);
+      const changed = await tree.setLeaves(updates);
+      for (const number of changed) touched.add(number);
     }
     // Without a record the newest one has the same tree and keeps the pins
     if (touched.size === 0) {
@@ -21141,7 +21035,7 @@ class PeriodChain {
     return this.#lock('shared', async () => {
       const newest = this.#state.head?.seq ?? 0;
       const top = to ?? newest;
-      if (!isNatural(from) || !isNatural(top) || from < 1 || top < from) {
+      if (!isIntegerInRange(from, 1) || !isIntegerInRange(top, from)) {
         throw new RangeError('Invalid period path');
       }
       if (top > newest) {
@@ -21188,14 +21082,23 @@ class PeriodChain {
     }
     const links = await openLinks(files, list.folder, this.#node);
     if (links === null) throw damagedPeriods(`list of pin ${slot}`);
-    const positions = entryPath(pin.seq, seq);
+    const { index, path } = pin;
+    const leaf = { index, seq: pin.seq, path: () => path };
+    return this.#checkedProof(list, links, leaf, seq, at);
+  }
+
+  // The links from the leaf's entry down to `seq`, the record and the path
+  // of the leaf under its root, given only once they verify
+  async #checkedProof(list, links, leaf, seq, at) {
+    const positions = entryPath(leaf.seq, seq);
     const entries = [];
     for (let i = 0; i < positions.length; i++) {
       entries.push(entryProofLink(await links.at(positions[i])));
     }
     const record = await this.#keptRecord(at);
+    const path = await leaf.path();
     const { entity, scope } = list;
-    const { index, path } = pin;
+    const { index } = leaf;
     const proof = { entity, scope, entries, index, path, record };
     const check = await verifyEntryProof(proof, { trusted: record });
     if (!check.valid) throw damagedPeriods(`proof of ${seq}: ${check.reason}`);
@@ -21228,18 +21131,9 @@ class PeriodChain {
       }
       throw notCovered(seq);
     }
-    const positions = entryPath(leaf.seq, seq);
-    const entries = [];
-    for (let i = 0; i < positions.length; i++) {
-      entries.push(entryProofLink(await links.at(positions[i])));
-    }
-    const record = await this.#keptRecord(head.seq);
-    const path = await this.#tree.path(index, size);
-    const { entity, scope } = list;
-    const proof = { entity, scope, entries, index, path, record };
-    const check = await verifyEntryProof(proof, { trusted: record });
-    if (!check.valid) throw damagedPeriods(`proof of ${seq}: ${check.reason}`);
-    return proof;
+    const path = () => this.#tree.path(index, size);
+    const start = { index, seq: leaf.seq, path };
+    return this.#checkedProof(list, links, start, seq, head.seq);
   }
 
   // The whole storage: every list in the tree is read in order and checked
@@ -21305,10 +21199,7 @@ class PeriodChain {
       const isRebuilt = await this.#rebuildCheck(run).catch(async (error) => {
         if (error?.code !== 'ECORRUPT') throw error;
         run.report.add(periodProblem(-1, error.message));
-        await run.scratch.clear(run.size);
-        run.heap = [];
-        run.next = null;
-        run.phase = 'stray';
+        await endReplay(run);
         return true;
       });
       if (!isRebuilt) {
@@ -21361,9 +21252,6 @@ class PeriodChain {
     };
     run.report.problems = stored.problems;
     run.report.count = stored.count;
-    for (let i = 0; i < run.updates.length; i++) {
-      run.touched.add(Math.floor(run.updates[i].index / TREE_FAN));
-    }
     if (run.phase === 'replay') run.phase = 'rebuild';
     return run;
   }
@@ -21388,10 +21276,16 @@ class PeriodChain {
     return true;
   }
 
-  async #cursorAfter(index, known) {
-    const { slot, seq, hash } = known;
+  // A tree leaf without its list is damage
+  async #leafLinks(index, slot) {
     const links = await openLinks(this.#files, listFolder(slot), this.#node);
     if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
+    return links;
+  }
+
+  async #cursorAfter(index, known) {
+    const { slot, seq, hash } = known;
+    const links = await this.#leafLinks(index, slot);
     const entry = await links.at(seq);
     const following = seq < links.head.seq ? await links.at(seq + 1) : null;
     const period = following === null ? Infinity : following.period;
@@ -21419,10 +21313,7 @@ class PeriodChain {
       if (error?.code !== 'ECORRUPT') throw error;
       report.add(periodProblem(-1, error.message));
     }
-    await run.scratch.clear(run.size);
-    run.heap = [];
-    run.next = null;
-    run.phase = 'stray';
+    await endReplay(run);
   }
 
   // A stored record, null when it is missing or damaged, which is reported
@@ -21538,16 +21429,10 @@ class PeriodChain {
 
   // A list joins the replay at its first period, in the order of leaves
   async #enter(index, previous, report) {
-    const leaf = await this.#tree.leaf(index);
-    const links = await openLinks(
-      this.#files,
-      listFolder(leaf.slot),
-      this.#node,
-    );
-    if (links === null) throw damagedPeriods(`list of tree leaf ${index}`);
+    const { slot } = await this.#tree.leaf(index);
+    const links = await this.#leafLinks(index, slot);
     const first = await links.at(1);
     const prev = await entryGenesis(links.list);
-    const { slot } = leaf;
     const period = first.period;
     const cursor = { index, slot, seq: 1, period, last: 0, prev };
     const isOrdered =
@@ -21563,14 +21448,7 @@ class PeriodChain {
   // Checks the entries of the list up to the end of `period`; the update
   // of its leaf, or null when it has no entry in the period
   async #advanceList(cursor, period, report) {
-    const links = await openLinks(
-      this.#files,
-      listFolder(cursor.slot),
-      this.#node,
-    );
-    if (links === null) {
-      throw damagedPeriods(`list of tree leaf ${cursor.index}`);
-    }
+    const links = await this.#leafLinks(cursor.index, cursor.slot);
     const { list, head } = links;
     const genesis = await entryGenesis(list);
     let entry = null;
@@ -21622,10 +21500,7 @@ class PeriodChain {
       budget.left--;
       const cursor = isJoining ? await this.#join(run) : heapPop(heap);
       const update = await this.#advanceList(cursor, period, report);
-      if (update !== null) {
-        run.updates.push(update);
-        run.touched.add(Math.floor(update.index / TREE_FAN));
-      }
+      if (update !== null) run.updates.push(update);
       if (cursor.period !== Infinity) heapPush(heap, cursor);
     }
   }
@@ -21642,15 +21517,14 @@ class PeriodChain {
 
   async #replayClose(run) {
     const { scratch, period, joined } = run;
-    await scratch.setLeaves(run.updates);
-    await scratch.propagate(run.touched, joined);
+    const changed = await scratch.setLeaves(run.updates);
+    await scratch.propagate(changed, joined);
     const root = await scratch.root(joined);
     const end = period + PERIOD_MS;
     await this.#replayRecord(run, { start: period, end, root, count: joined });
     run.done = period;
     run.period = -1;
     run.updates = [];
-    run.touched = new Set();
   }
 
   // Lists with entries in a closed period but without a leaf
@@ -21920,8 +21794,12 @@ class DataReader {
     return this.#active === 0;
   }
 
-  async #read(id) {
+  #checkOpen() {
     if (this.#closed) throw codedError('ECLOSED', 'Contract reader closed');
+  }
+
+  async #read(id) {
+    this.#checkOpen();
     if (!isRecordId(id)) throw new TypeError('Invalid contract record id');
     this.#signal?.throwIfAborted();
     const isKnown = this.#reads.has(id);
@@ -21934,13 +21812,9 @@ class DataReader {
       const signal = this.#signal ?? undefined;
       const record = await this.#storage.readRecord(id, { signal });
       this.#signal?.throwIfAborted();
-      if (this.#closed) {
-        throw codedError('ECLOSED', 'Contract reader closed');
-      }
+      this.#checkOpen();
       await checkContractRead(this.#access, record ?? { id }, record?.data);
-      if (this.#closed) {
-        throw codedError('ECLOSED', 'Contract reader closed');
-      }
+      this.#checkOpen();
       const revision = record?.revision ?? null;
       const previous = this.#reads.get(id);
       if (previous !== undefined && previous !== revision) {
@@ -22154,22 +22028,9 @@ class SmartContract {
   }
 }
 
-// The host approves a local procedure and target on this connection.
-// A record write grant alone never authorizes invocation. Storage is read
-// and written through `immediate` operations, bounded by the call signal
-const remoteContract = async (
-  storage,
-  method,
-  request,
-  authorize,
-  context,
-  access,
-  { immediate, signal },
-) => {
-  const invoke = method === 'invokeContract';
-  const keys = invoke
-    ? ['contract', 'target', 'expected', 'input']
-    : ['contract', 'target', 'invocation', 'revision'];
+const INVOKE_KEYS = ['contract', 'target', 'expected', 'input'];
+
+const checkRemoteRequest = (request, keys) => {
   if (
     !request ||
     typeof request !== 'object' ||
@@ -22179,22 +22040,20 @@ const remoteContract = async (
   ) {
     throw codedError('EPROTOCOL', 'Invalid contract request');
   }
-  if (invoke && request.expected !== undefined && !isDigest(request.expected)) {
-    throw codedError('EPROTOCOL', 'Invalid expected revision');
-  }
-  if (!invoke && (!isUuid(request.invocation) || !isDigest(request.revision))) {
-    throw codedError('EPROTOCOL', 'Invalid invocation identity');
-  }
+};
+
+// What a remote call may reach. The host approves a local procedure and
+// target on this connection: a record write grant alone never authorizes an
+// invocation. `scoped` is the grant with that approval, and `readable` gives
+// the target when both allow it. Storage is read and written through
+// `immediate` operations, bounded by the call signal
+const remoteScope = (operation, request, options) => {
+  const { authorize, context, access, immediate, signal } = options;
   const { target, contract } = request;
   const allow = async (meta) => {
     access.signal.throwIfAborted();
-    const subject = {
-      operation: invoke ? 'invoke' : 'evidence',
-      contract,
-      target,
-      entity: meta.entity,
-      scope: meta.scope,
-    };
+    const { entity, scope } = meta;
+    const subject = { operation, contract, target, entity, scope };
     const accepted = await authorize(subject, context, access);
     if (accepted !== true) {
       throw codedError('EACCESS', 'Contract access denied');
@@ -22234,31 +22093,43 @@ const remoteContract = async (
     await allow(record);
     return record;
   };
+  return { scoped, readable };
+};
+
+const remoteInvoke = async (storage, request, options) => {
+  checkRemoteRequest(request, INVOKE_KEYS);
+  if (request.expected !== undefined && !isDigest(request.expected)) {
+    throw codedError('EPROTOCOL', 'Invalid expected revision');
+  }
+  const { access, immediate, signal } = options;
+  const { target, contract } = request;
+  const { scoped, readable } = remoteScope('invoke', request, options);
   const record = await readable();
-  if (invoke) {
-    access.assert('write', record, record.data);
-    const program = await SmartContract.load(storage, contract, {
-      access: scoped,
-      [IMMEDIATE]: immediate,
-    });
-    const result = await program.execute(storage, {
-      ...request,
-      access: scoped,
-      signal,
-      [IMMEDIATE]: immediate,
-    });
-    const { invocation } = result.evidence;
-    return {
-      target,
-      contract,
-      invocation,
-      revision: result.revision,
-      entry: result.entry,
-    };
+  access.assert('write', record, record.data);
+  const operations = { access: scoped, [IMMEDIATE]: immediate };
+  const program = await SmartContract.load(storage, contract, operations);
+  const call = { ...request, ...operations, signal };
+  const { revision, entry, evidence } = await program.execute(storage, call);
+  const { invocation } = evidence;
+  return { target, contract, invocation, revision, entry };
+};
+
+const remoteEvidence = async (storage, request, options) => {
+  checkRemoteRequest(request, REFERENCE_KEYS);
+  if (!isUuid(request.invocation) || !isDigest(request.revision)) {
+    throw codedError('EPROTOCOL', 'Invalid invocation identity');
   }
-  if (record.revision !== request.revision && !access.allowHistory(record)) {
-    throw codedError('EACCESS', 'Historical evidence denied');
-  }
+  const { access, immediate } = options;
+  const { target, contract, revision } = request;
+  const { scoped, readable } = remoteScope('evidence', request, options);
+  // The target is asked again after the evidence was read
+  const checkTarget = async () => {
+    const record = await readable();
+    if (record.revision !== revision && !access.allowHistory(record)) {
+      throw codedError('EACCESS', 'Historical evidence denied');
+    }
+  };
+  await checkTarget();
   const receipt = await invocationEvidence(storage, request);
   if (!receipt) {
     throw codedError('EUNTRUSTED', 'Invocation evidence unavailable');
@@ -22273,10 +22144,7 @@ const remoteContract = async (
       await checkContractRead(scoped, seen ?? { id }, seen?.data);
     }
   }
-  const final = await readable();
-  if (final.revision !== request.revision && !access.allowHistory(final)) {
-    throw codedError('EACCESS', 'Historical evidence denied');
-  }
+  await checkTarget();
   limitedText(receipt, 'evidence');
   return receipt;
 };
@@ -22292,18 +22160,11 @@ const accessDenied = () => codedError('EACCESS', 'Globalstorage access denied');
 // Metacom names the calling connection client on servers and peer on peers
 const clientOf = (context) => context?.client ?? context?.peer ?? null;
 
-const isGrantValue = (value) => {
-  if (value === null) return true;
-  const type = typeof value;
-  if (type === 'number') return Number.isFinite(value);
-  return type === 'string' || type === 'boolean';
-};
-
 const checkFields = (fields) => {
   if (!isPlainObject(fields)) return false;
   const keys = Object.keys(fields);
   for (let i = 0; i < keys.length; i++) {
-    if (!isGrantValue(fields[keys[i]])) return false;
+    if (!isScalar(fields[keys[i]])) return false;
   }
   return true;
 };
@@ -22379,10 +22240,13 @@ const matchesFields = (fields, data) => {
 
 const grantsRight = (rule, operation) => rule[operation] === true;
 
+// Whether the rule grants the right on the record for some data
+const mayAllow = (rule, operation, resource) =>
+  grantsRight(rule, operation) && matchesRecord(rule, resource);
+
 // The caller names the category: a resource's own fields never select it
 const recordAllows = (rule, operation, resource, data) => {
-  if (!grantsRight(rule, operation)) return false;
-  if (!matchesRecord(rule, resource)) return false;
+  if (!mayAllow(rule, operation, resource)) return false;
   if (rule.fields === undefined) return true;
   return data !== undefined && matchesFields(rule.fields, data);
 };
@@ -22476,13 +22340,7 @@ const createAccess = (session) => {
   // that needs no data, never stricter than permit
   const mayPermit = (operation, resource) => {
     if (signal.aborted) return false;
-    for (let i = 0; i < rules.length; i++) {
-      const rule = rules[i];
-      if (grantsRight(rule, operation) && matchesRecord(rule, resource)) {
-        return true;
-      }
-    }
-    return false;
+    return anyRule(rules, mayAllow, operation, resource, undefined);
   };
   const permitBinary = (operation, ref) => {
     if (signal.aborted) return false;
@@ -22657,7 +22515,6 @@ const EDIT_LIST_IDS = 64;
 const EDIT_LIST_ENTRIES = 64;
 const EDIT_KNOWN_LIMIT = 1024;
 const EDIT_SCOPE_LENGTH = 1024;
-const EDIT_ENTITY_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const EDIT_ORIGINS = ['local', 'remote'];
 // `local`: a `local` collection, never sent; `pending`: the uplink has not
 // acknowledged the current base and expiry; `released`: released here, the
@@ -22725,10 +22582,10 @@ const invalidEditing = () => codedError('EPROTOCOL', 'Invalid editing request');
 const editBaseUnavailable = () =>
   goneError(codedError('ECONFLICT', 'Edit base is no longer available'));
 
-const isEditDuration = (value) => isIntegerInRange(value, 1, EDIT_MAX_DURATION);
+// A change of a session is told to the uplink again
+const unsentRemote = (isLocal) => (isLocal ? 'local' : 'pending');
 
-const isEditEntity = (value) =>
-  typeof value === 'string' && EDIT_ENTITY_NAME.test(value);
+const isEditDuration = (value) => isIntegerInRange(value, 1, EDIT_MAX_DURATION);
 
 const isEditScope = (value) =>
   typeof value === 'string' &&
@@ -22751,7 +22608,7 @@ const isEditEntry = (entry) => {
     isUuid(entry.session) &&
     EDIT_ORIGINS.includes(entry.origin) &&
     isRecordId(entry.id) &&
-    isEditEntity(entry.entity) &&
+    isEntityName(entry.entity) &&
     isEditScope(entry.scope) &&
     isReplicaLabel(entry.replica);
   if (!isShaped || !isEditBase(entry.base)) return false;
@@ -22830,7 +22687,7 @@ const viewEntry = (entry) => {
 const byReservation = (a, b) =>
   Number(b.reserve) - Number(a.reserve) ||
   a.started - b.started ||
-  (a.session < b.session ? -1 : Number(a.session > b.session));
+  compareText(a.session, b.session);
 
 const freezeEntry = (entry) => {
   const base = entry.base === null ? null : Object.freeze(entry.base.slice());
@@ -22872,7 +22729,7 @@ const checkRequest = (request) => {
 const checkRegisterRequest = (request) => {
   const isTarget =
     isRecordId(request.id) &&
-    isEditEntity(request.entity) &&
+    isEntityName(request.entity) &&
     isEditScope(request.scope) &&
     isEditBase(request.base);
   if (!isTarget || typeof request.reserve !== 'boolean') {
@@ -23346,7 +23203,7 @@ class EditRegistry {
     const reserve = options.reserve ?? false;
     const isTarget =
       isRecordId(id) &&
-      isEditEntity(entity) &&
+      isEntityName(entity) &&
       isEditScope(scope) &&
       isEditBase(base) &&
       typeof local === 'boolean';
@@ -23370,7 +23227,7 @@ class EditRegistry {
         expires: now + duration,
         duration,
         reserve,
-        remote: local ? 'local' : 'pending',
+        remote: unsentRemote(local),
       });
     });
     this.#notify(entry);
@@ -23431,11 +23288,16 @@ class EditRegistry {
     else await this.#register(entry, signal);
   }
 
+  // Resolves early when the signal aborts, whatever the uplink does
+  #ask(request, signal) {
+    const send = this.#send;
+    return untilAborted(send(request, { signal }), signal);
+  }
+
   // Sends the current base and expiry; a failure leaves the session pending
   async #register(entry, signal) {
-    const send = this.#send;
     const remaining = entry.expires - this.#now();
-    if (!send || remaining <= 0) return;
+    if (!this.#send || remaining <= 0) return;
     this.#attempted.add(entry.session);
     const request = {
       op: 'register',
@@ -23448,7 +23310,7 @@ class EditRegistry {
       reserve: entry.reserve,
     };
     try {
-      const reply = await untilAborted(send(request, { signal }), signal);
+      const reply = await this.#ask(request, signal);
       const others = parseRegisterReply(reply);
       const isCurrent = await this.#acknowledge(entry);
       if (isCurrent) this.remember(entry.id, others);
@@ -23487,7 +23349,7 @@ class EditRegistry {
     if (requested !== undefined) checkEditDuration(requested);
     const { previous, entry } = await this.#update(session, (current, now) => {
       const duration = requested ?? current.duration;
-      const remote = current.remote === 'local' ? 'local' : 'pending';
+      const remote = unsentRemote(current.remote === 'local');
       return { expires: now + duration, duration, remote };
     });
     this.#notify(entry);
@@ -23499,12 +23361,11 @@ class EditRegistry {
 
   // An uplink that no longer knows the session gets it registered again
   async #renewRemote(entry, signal) {
-    const send = this.#send;
-    if (!send) return;
+    if (!this.#send) return;
     const { session, duration } = entry;
     const request = { op: 'renew', session, duration };
     try {
-      const reply = await untilAborted(send(request, { signal }), signal);
+      const reply = await this.#ask(request, signal);
       const isReply =
         hasExactKeys(reply, ['expires']) && isNatural(reply.expires);
       if (isReply) await this.#acknowledge(entry);
@@ -23523,12 +23384,11 @@ class EditRegistry {
     const entry = await this.#locked(async () => {
       const current = this.sessionOf(session);
       if (!current || current.id !== id) throw unknownEditSession();
-      const isLocal = current.remote === 'local';
       const advanced = this.#put({
         ...current,
         base: base === null ? null : base.slice(),
         expires: this.#now() + current.duration,
-        remote: isLocal ? 'local' : 'pending',
+        remote: unsentRemote(current.remote === 'local'),
       });
       try {
         await this.#write(advanced);
@@ -23552,8 +23412,7 @@ class EditRegistry {
       const current = this.sessionOf(session);
       const isBehind = current?.id === id && !sameJson(current.base, base);
       if (!isBehind) return false;
-      const isLocal = current.remote === 'local';
-      const remote = isLocal ? 'local' : 'pending';
+      const remote = unsentRemote(current.remote === 'local');
       await this.#store({ ...current, base: base.slice(), remote });
       return true;
     });
@@ -23577,11 +23436,10 @@ class EditRegistry {
   }
 
   async #sendRelease(entry, signal) {
-    const send = this.#send;
-    if (!send) return;
+    if (!this.#send) return;
     const request = { op: 'release', session: entry.session };
     try {
-      await untilAborted(send(request, { signal }), signal);
+      await this.#ask(request, signal);
       await this.#locked(async () => {
         const current = this.#entries.get(entry.session);
         if (current?.remote === 'released') await this.#erase(current);
@@ -23609,11 +23467,12 @@ class EditRegistry {
 
   // Asks the uplink for the registrations of these records
   async refresh(ids, signal) {
-    const send = this.#send;
-    if (!send) throw codedError('ENOTCONN', 'No uplink for edit sessions');
+    if (!this.#send) {
+      throw codedError('ENOTCONN', 'No uplink for edit sessions');
+    }
     const request = { op: 'list', ids: Array.from(new Set(ids)) };
     checkListRequest(request);
-    const reply = await untilAborted(send(request, { signal }), signal);
+    const reply = await this.#ask(request, signal);
     const found = parseListReply(reply, request.ids);
     for (let i = 0; i < request.ids.length; i++) {
       const id = request.ids[i];
@@ -24162,11 +24021,9 @@ const checkPageLimit = (limit = CONFLICT_PAGE) => {
   return limit;
 };
 
-// Files `<slot>.json` of a folder in slot order after `cursor`; `load`
+// Files `<slot>.json` of a folder in slot order after `after`; `load`
 // gives an item or null for one that is gone or damaged
-const slotPage = async (files, folder, query, load) => {
-  const after = checkPageCursor(query.cursor);
-  const size = checkPageLimit(query.limit);
+const readSlots = async (files, folder, after, size, load) => {
   const names = await files.list(folder);
   const slots = [];
   for (let i = 0; i < names.length; i++) {
@@ -24179,8 +24036,13 @@ const slotPage = async (files, folder, query, load) => {
     const item = await load(`${chosen[i]}.json`);
     if (item) items.push(item);
   }
-  const isFull = chosen.length === size && slots.length > size;
-  return { items, cursor: isFull ? chosen[size - 1] : null };
+  return { items, cursor: slots.length > size ? chosen.at(-1) : null };
+};
+
+const slotPage = async (files, folder, query, load) => {
+  const after = checkPageCursor(query.cursor);
+  const size = checkPageLimit(query.limit);
+  return readSlots(files, folder, after, size, load);
 };
 
 const matchesConflictQuery = (meta, query) =>
@@ -24256,13 +24118,8 @@ class ConflictAnnotations {
   }
 
   async #load(name) {
-    let annotation;
-    try {
-      annotation = await readJsonState(this.#files, CONFLICTS_FOLDER, name);
-    } catch (error) {
-      if (error?.code !== 'ECORRUPT') throw error;
-      annotation = null;
-    }
+    const files = this.#files;
+    const annotation = await readJsonOrNull(files, CONFLICTS_FOLDER, name);
     if (annotation === undefined || isAnnotation(annotation)) {
       return annotation ?? null;
     }
@@ -24429,23 +24286,17 @@ class RefusedRecords {
   // A step of a session's retry, from one listing: up to `count` entries
   // in name order after the name `after`, the ids of those of `source`
   // and `direction` among them, and the name the next step goes on from,
-  // null at the end
+  // null at the end. `after` comes from the state of the session, and a
+  // damaged one is a text like any other, no error
   async step({ source, direction, after, count }) {
-    const names = await this.#files.list(REFUSED_FOLDER);
-    const slots = [];
-    for (let i = 0; i < names.length; i++) {
-      const slot = jsonStem(names[i]);
-      if (isDigest(slot) && slot > after) slots.push(slot);
-    }
-    const chosen = slots.sort().slice(0, count);
-    const ids = [];
-    for (let i = 0; i < chosen.length; i++) {
-      const entry = await this.#load(`${chosen[i]}.json`);
+    const load = async (name) => {
+      const entry = await this.#load(name);
       const isOwn = entry?.source === source && entry.direction === direction;
-      if (isOwn) ids.push(entry.id);
-    }
-    const cursor = slots.length > count ? chosen.at(-1) : null;
-    return { ids, cursor };
+      return isOwn ? entry.id : null;
+    };
+    const files = this.#files;
+    const page = await readSlots(files, REFUSED_FOLDER, after, count, load);
+    return { ids: page.items, cursor: page.cursor };
   }
 
   // Entries in name order, filtered by `entity`, `scope`, `source` and
@@ -24678,7 +24529,7 @@ class ReplicaProgress {
     for (const name of names.sort()) {
       if (this.#entries.size === MAX_PROGRESS) break;
       if (name === MARKS_FILE) continue;
-      const key = name.endsWith('.json') ? name.slice(0, -5) : '';
+      const key = jsonStem(name);
       const kind = kindOfKey(key);
       if (kind === null) continue;
       let entry = await readJsonOrNull(files, PROGRESS_FOLDER, name);
@@ -24865,7 +24716,7 @@ class ReplicaProgress {
       const live = this.isLive(entry, now);
       items.push({ key, kind, replica, seq, acked, live });
     }
-    return items.sort((a, b) => (a.key < b.key ? -1 : 1));
+    return items.sort((a, b) => compareText(a.key, b.key));
   }
 
   // Pending writes end before the storage closes its files
@@ -24881,8 +24732,6 @@ const FRONTIER_FILE = 'frontier.json';
 // A record time further ahead of this device is refused, so one forged
 // stamp cannot move the clock of the store towards its limit
 const MAX_AHEAD_MS = 86400000;
-
-const isDigestList = (value) => Array.isArray(value) && value.every(isDigest);
 
 const checkTime = (time) => {
   if (time <= Date.now() + MAX_AHEAD_MS) return;
@@ -24938,6 +24787,18 @@ const planOf = (command, entity, before, state, isDeleted) => {
   };
 };
 
+// The plan of a write that leaves `heads` and adds `nodes`, with the data the
+// record shows then: the `state` of a sole head. Competing heads show none and
+// are no deletion
+const versionPlan = (command, entity, before, { heads, nodes, state }) => {
+  const shown = heads.length === 1 ? state : null;
+  const isDeleted = shown?.present === false;
+  const plan = planOf(command, entity, before, null, isDeleted);
+  plan.heads = heads;
+  plan.nodes = nodes;
+  return { plan, data: shown?.present ? shown.value : null };
+};
+
 // Local changes and imports publish under the same records lock. The
 // frontier describes one in-flight write. Only the record file decides
 // whether to finish that write or undo its new revision files on recovery.
@@ -24949,10 +24810,11 @@ class Publication {
   #invoked;
   #clock = 0;
   #lists = new Set();
+  // The commit that failed between its own writes, with its error
+  #interrupted = null;
   replica = '';
   sequence = 0;
   eviction = 0;
-  interrupted = null;
 
   // `changed(meta)` puts a committed write into its change list; a repeat
   // for the same write changes nothing. `invoked(evidence, meta)` writes
@@ -24980,7 +24842,7 @@ class Publication {
   }
 
   get failure() {
-    return this.interrupted?.error;
+    return this.#interrupted?.error;
   }
 
   // A copy restored from a backup writes under a new replica id: the old
@@ -24989,11 +24851,7 @@ class Publication {
     const files = this.#files;
     const meta = await readJsonState(files, STATE_FOLDER, 'meta.json');
     if (meta !== undefined) {
-      if (
-        !Number.isSafeInteger(meta?.format) ||
-        meta.format < 1 ||
-        !isUuid(meta.replica)
-      ) {
+      if (!isIntegerInRange(meta?.format, 1) || !isUuid(meta.replica)) {
         throw codedError('ECORRUPT', 'Invalid storage metadata');
       }
       if (meta.format !== RECORD_FORMAT) {
@@ -25034,12 +24892,21 @@ class Publication {
     return { edit, swept };
   }
 
-  async reload() {
+  // Ends an interrupted commit: `apply` gets what the files say of it and
+  // brings the rest of the storage there. A failure leaves the commit
+  // interrupted, with its own metadata, for the next try: recovery may move
+  // the sequence before the journal is repaired
+  async resume(apply) {
+    const { meta } = this.#interrupted;
     this.#records.forget();
     const { record, edit, kept } = await this.#recover();
     await this.#dropLists(kept);
     await this.#files.protect(() => this.journal.reload(this.sequence));
-    return { record, edit };
+    const isCommitted = this.sequence === meta.seq;
+    const found = { meta: record?.meta ?? meta, record, edit, isCommitted };
+    const result = await apply(found);
+    this.#interrupted = null;
+    return result;
   }
 
   // Only the frontier record is read: generation comes from the frontier.
@@ -25059,8 +24926,7 @@ class Publication {
       !isRecordId(frontier.id) ||
       !isDigest(frontier.revision) ||
       (frontier.previous !== null && !isDigest(frontier.previous)) ||
-      !Number.isSafeInteger(frontier.seq) ||
-      frontier.seq < 1 ||
+      !isIntegerInRange(frontier.seq, 1) ||
       !isNatural(frontier.eviction) ||
       frontier.eviction >= frontier.seq ||
       !isDigestList(frontier.nodes) ||
@@ -25271,7 +25137,7 @@ class Publication {
     const interrupt = (cause) => {
       const message = 'Commit interrupted, verify the persisted revision';
       const error = codedError('ERECOVER', message, { cause });
-      this.interrupted = { meta, error };
+      this.#interrupted = { meta, error };
       throw cause;
     };
     const step = async () => {
@@ -25519,6 +25385,25 @@ const decodeMessage = async (key, context, payload) => {
     throw codedError('ECIPHER', 'Expected cipher');
   }
   return openText(key, payload, context);
+};
+
+// The names two calls give their directions instead of the method
+const CALL_DIRECTIONS = {
+  revisionNodes: ['revision-request', 'revision-response'],
+  importPage: ['push', 'ack'],
+};
+
+// The contexts that authenticate a sealed call, equal on both sides
+const callContexts = (unit, method, token, nonce) => {
+  const names = CALL_DIRECTIONS[method];
+  if (names === undefined) {
+    const tag = [unit, method, token, nonce];
+    return { request: [...tag, 'request'], reply: [...tag, 'reply'] };
+  }
+  return {
+    request: [unit, names[0], token, nonce],
+    reply: [unit, names[1], token, nonce],
+  };
 };
 
 // A sealed reply carries the fresh value of its request in its context,
@@ -25819,7 +25704,7 @@ const selectionMatcher = (selection) => {
 async function* selectedInventory(records, ids, after) {
   const slots = Array.from(new Set(ids), (id) => [recordSlot(id), id]);
   const pending = slots.filter(([slot]) => slot > after);
-  pending.sort(([a], [b]) => Number(a > b) - Number(a < b));
+  pending.sort(([a], [b]) => compareText(a, b));
   for (const [slot, id] of pending) {
     const header = await records.header(id);
     yield header ?? { slot, meta: null, text: undefined };
@@ -26338,7 +26223,7 @@ const readRevisionNodes = async (storage, offer, cursor, options) => {
       return readPage(snapshot);
     });
   }
-  for (let attempt = 0; attempt < 8; attempt++) {
+  for (let attempt = 0; attempt < FILTER_ATTEMPTS; attempt++) {
     const snapshot = await internal.observe(() =>
       revisionSnapshot(internal, offer, access),
     );
@@ -26447,16 +26332,28 @@ const checkReceivedState = (message, limit) => {
   if (jsonCost(message.state) > limit) throw stateLimit();
 };
 
-const receivedPlan = (entity, message, before, state, deleted, access) => {
-  const { id, scope, proof } = message;
-  const options = {
-    scope,
-    entity: entity.name,
-    proof,
-    signal: access.signal,
-    origin: 'remote',
+// The position of the storage that an import is checked at and that has to
+// stand at its commit. A grant's validator may read other records and its
+// decision is serialized against every write, so it keeps the store-wide
+// fence: every commit, and for versioned records, which alone read nodes, the
+// compactions, which make no commit. Schema validators, resolvers and proofs
+// see this record alone, watched meanwhile: its commits, removals of its nodes
+// and evictions
+const importPosition = (internals, access, message) => {
+  if (access.hasValidator === false) {
+    return () => internals.records.position(message.id);
+  }
+  const isVersioned = message.strategy === 'versioned';
+  return async () => {
+    const commits = [internals.sequence()];
+    const parts = isVersioned ? commits.concat(internals.history()) : commits;
+    return canonical(parts);
   };
-  return planOf({ id, options }, entity, before, state, deleted);
+};
+
+const receivedCommand = (message, signal) => {
+  const { id, entity, scope, proof } = message;
+  return { id, options: { scope, entity, proof, signal, origin: 'remote' } };
 };
 
 // A received copy of the stored state changes nothing unless it adds a proof
@@ -26478,7 +26375,7 @@ const receiveMutable = async (internals, entity, message, before, access) => {
     throw codedError('EPROTOCOL', 'Invalid delta');
   }
   checkTime(latestTime(message.state));
-  const state = before?.state ?? emptyMutable();
+  const state = before?.state ?? emptyMap();
   const previous = mutableData(state);
   const identity = {
     id: message.id,
@@ -26509,7 +26406,8 @@ const receiveMutable = async (internals, entity, message, before, access) => {
   await access.validate(meta, data, previous);
   if (next === state && isCurrent(before, entity, message)) return false;
 
-  const plan = receivedPlan(entity, message, before, next, !isLive, access);
+  const command = receivedCommand(message, access.signal);
+  const plan = planOf(command, entity, before, next, !isLive);
   plan.stateBytes = internals.stateBytes;
   const delta = diff(state, next);
   await internals.commit(plan, { kind: 'delta', delta }, previous, data);
@@ -26522,13 +26420,14 @@ const receiveImmutable = async (internals, entity, message, before, access) => {
   access.assert('write', meta, value);
   await access.validate(meta, value, before?.state ?? null);
   if (before) {
-    if (canonical(before.state) !== canonical(value)) {
+    if (!sameJson(before.state, value)) {
       throw codedError('EIMMUTABLE', 'Immutable record differs');
     }
     if (isCurrent(before, entity, message)) return false;
   }
   validateData(entity, value, null);
-  const plan = receivedPlan(entity, message, before, value, false, access);
+  const command = receivedCommand(message, access.signal);
+  const plan = planOf(command, entity, before, value, false);
   await internals.commit(
     plan,
     { kind: 'record' },
@@ -26570,8 +26469,6 @@ const invalidVersions = () => versionError('Invalid version offer');
 
 const unknownLocalVersion = () =>
   versionError('Version clock names an unknown local version');
-
-const sameHeads = (a, b) => canonical(a) === canonical(b);
 
 const sameDot = (a, b) =>
   a !== null && b !== null && a[0] === b[0] && a[1] === b[1];
@@ -26694,7 +26591,7 @@ const checkHeadDots = (version, local) => {
 };
 
 const byDepthThenId = (a, b) =>
-  b.depth - a.depth || (a.hash < b.hash ? -1 : Number(a.hash > b.hash));
+  b.depth - a.depth || compareText(a.hash, b.hash);
 
 // Step 7: the maximal stored versions causally before `version`, by a walk
 // from the local heads that stops at each one it finds. The walks of one
@@ -26856,9 +26753,9 @@ const receiveVersions = async (
   checkPeerDots(offered, local, access.replica);
   const result = versionResult(entity, message, local, offered);
   let { heads } = result;
-  const isOffered = sameHeads(heads, message.heads);
+  const isOffered = sameJson(heads, message.heads);
   if (message.proof && !entity.authority && !isOffered) {
-    if (sameHeads(heads, previous)) return false;
+    if (sameJson(heads, previous)) return false;
     throw codedError('EACCESS', 'Signed versions are concurrent');
   }
   const pending = new Map();
@@ -26904,19 +26801,17 @@ const receiveVersions = async (
     }
   }
   const addsProof = Boolean(message.proof) && !before?.meta.proof;
-  if (sameHeads(heads, previous) && !addsProof) return false;
+  if (sameJson(heads, previous) && !addsProof) return false;
   const stateOf = (hash) => states.get(hash) ?? reconstruct(hash, load);
   if (heads.length > 1) await checkHeadsCost(message, heads, load, stateOf);
   const current = heads.length === 1 ? await stateOf(heads[0]) : null;
   const prior =
     previous.length === 1 ? await reconstruct(previous[0], stored) : null;
-  const plan = receivedPlan(entity, message, before, null, false, access);
-  plan.heads = heads;
-  plan.deleted = current?.present === false;
-  plan.nodes = Array.from(pending);
+  const command = receivedCommand(message, access.signal);
+  const version = { heads, nodes: Array.from(pending), state: current };
+  const { plan, data } = versionPlan(command, entity, before, version);
   plan.origins = origins;
   plan.stale = options.recovery === true;
-  const data = current?.present ? current.value : null;
   const entry = { kind: 'revision', heads };
   await internals.commit(plan, entry, prior?.value ?? null, data);
   return true;
@@ -26986,8 +26881,7 @@ class RevisionImport {
       const cuts = new Set(await records.boundaries(id));
       const removals = records.removals(id);
       const isIntact =
-        removals === this.removals &&
-        canonical([...cuts]) === canonical([...this.oldCuts]);
+        removals === this.removals && sameJson([...cuts], [...this.oldCuts]);
       this.before = before;
       this.entity = entity;
       this.previous = before?.meta.heads ?? [];
@@ -27028,6 +26922,11 @@ class RevisionImport {
     return isRemoved ? staleImport : error;
   }
 
+  // A read of a node that is gone, as one of these changes
+  missed(error) {
+    return error?.code === 'ECONFLICT' ? this.changed(error) : error;
+  }
+
   guard(lock, operation) {
     return lock(async () => {
       this.signal.throwIfAborted();
@@ -27037,7 +26936,7 @@ class RevisionImport {
       const cuts = await records.boundaries(id);
       if (
         this.before?.meta.checksum !== row?.meta.checksum ||
-        canonical([...this.oldCuts]) !== canonical(cuts) ||
+        !sameJson([...this.oldCuts], cuts) ||
         records.removals(id) !== this.removals
       ) {
         throw staleImport;
@@ -27205,7 +27104,7 @@ class RevisionImport {
       heads,
       options,
     ).catch((error) => {
-      throw error?.code === 'ECONFLICT' ? this.changed(error) : error;
+      throw this.missed(error);
     });
     if (!merged || heads.includes(merged.hash)) return null;
     try {
@@ -27268,7 +27167,7 @@ class RevisionImport {
   }
 
   async publish() {
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < STALE_ATTEMPTS; attempt++) {
       try {
         return await this.apply();
       } catch (error) {
@@ -27289,16 +27188,11 @@ class RevisionImport {
       await this.guard(internal.observe, () => {});
       return false;
     }
-    const external =
+    // The record is watched since the import began
+    const position = importPosition(internal, this.access, message);
+    const isExternal =
       this.access.hasValidator !== false || internal.hasValidator;
-    // A grant's validator may read other records, so it keeps the
-    // store-wide fence; a schema validator sees this record alone, watched
-    // since the import began
-    const isGranted = this.access.hasValidator !== false;
-    const position = isGranted
-      ? async () => canonical([internal.sequence(), internal.history()])
-      : () => internal.records.position(message.id);
-    const validation = external
+    const validation = isExternal
       ? await this.guard(internal.observe, position)
       : null;
     const checkValidation = async () => {
@@ -27311,7 +27205,7 @@ class RevisionImport {
     const offered = new Set(advertised);
     const headsToKeep = new Set([...advertised, ...this.previous]);
     const cuts = await this.keptCuts().catch((error) => {
-      throw error?.code === 'ECONFLICT' ? this.changed(error) : error;
+      throw this.missed(error);
     });
     // Revisions the peer knows to be below its heads, by what it sent. It
     // cannot see that one head descends from another through a parent it has
@@ -27417,7 +27311,7 @@ class RevisionImport {
       throw codedError('EPROTOCOL', 'Revision deletion state mismatch');
     }
     let heads = [...headsToKeep].sort();
-    if (sameHeads(heads, this.previous) && !addsProof) {
+    if (sameJson(heads, this.previous) && !addsProof) {
       await this.guard(internal.observe, checkValidation);
       return false;
     }
@@ -27435,13 +27329,9 @@ class RevisionImport {
     if (heads.length === 1 && heads[0] !== currentHash) {
       current = (await rebuild(heads[0])).state;
     }
-    const plan = receivedPlan(entity, message, before, null, false, {
-      ...this.access,
-      signal: this.signal,
-    });
-    plan.heads = heads;
-    plan.deleted = heads.length === 1 && current?.present === false;
-    plan.nodes = additions;
+    const command = receivedCommand(message, this.signal);
+    const version = { heads, nodes: additions, state: current };
+    const { plan, data } = versionPlan(command, entity, before, version);
     plan.origins = origins;
     plan.stale = this.recovery === true;
     plan.staged = { stage: this.stage, hashes: checked };
@@ -27449,12 +27339,10 @@ class RevisionImport {
     const saved = await this.savedCuts(cuts, checked, reached);
     const boundaries = [...saved].sort();
     const previousBoundaries = [...this.oldCuts].sort();
-    if (canonical(boundaries) !== canonical(previousBoundaries)) {
+    if (!sameJson(boundaries, previousBoundaries)) {
       Object.assign(plan, { boundaries, previousBoundaries });
     }
     const entry = { kind: 'revision', heads };
-    const value = current?.value ?? null;
-    const data = heads.length === 1 ? value : null;
     await this.guard(internal.write, async () => {
       await checkValidation();
       await internal.commit(plan, entry, null, data);
@@ -27623,23 +27511,8 @@ const prepareImport = async (storage, message, access, signal, options) => {
     internals.hasValidator ||
     internals.hasResolver(message.entity);
   const isFenced = external || Boolean(message.proof);
-  // A grant's validator may read other records and its decision is
-  // serialized against every write, so it keeps the store-wide fence.
-  // Compaction removes nodes without a new generation; only versioned
-  // imports read nodes, so other records are not fenced by retention
-  const isVersioned = message.strategy === 'versioned';
-  const storePosition = () =>
-    canonical(
-      isVersioned
-        ? [internals.sequence(), internals.history()]
-        : [internals.sequence()],
-    );
-  // Schema validators, resolvers and proofs see this record alone: its
-  // commits, removals of its nodes and evictions fence them
   const isLocal = isFenced && access.hasValidator === false;
-  const position = isLocal
-    ? () => internals.records.position(message.id)
-    : async () => storePosition();
+  const position = importPosition(internals, access, message);
   if (isLocal) internals.records.watch(message.id);
   try {
     const fence = isFenced ? await internals.observe(position) : null;
@@ -27938,7 +27811,11 @@ const RECORD_ROUTES = [
   'importPage',
   'editing',
 ];
-const CONTRACT_ROUTES = ['invokeContract', 'contractEvidence'];
+const CONTRACT_CALLS = {
+  invokeContract: remoteInvoke,
+  contractEvidence: remoteEvidence,
+};
+const CONTRACT_ROUTES = Object.keys(CONTRACT_CALLS);
 
 const MAX_TIMER = 2 ** 31 - 1;
 const MAX_COUNT = Number.MAX_SAFE_INTEGER;
@@ -28071,8 +27948,7 @@ const editingPeer = (storage, access) => {
 // that this service cannot serve are an error, not a silent omission.
 // The caller's object is read once: only the returned entries are used
 const checkRoutes = (methods, options) => {
-  const isObject = methods && typeof methods === 'object';
-  if (!isObject || Array.isArray(methods)) {
+  if (!isHashObject(methods)) {
     throw new TypeError('Storage routes are required');
   }
   const names = Object.keys(methods);
@@ -28237,6 +28113,21 @@ const registerStorage = (host, storage, options = {}) => {
       }
     };
 
+  // Opens the request of a sealed call for `serve` and seals its reply.
+  // `check` runs last: sealing yields, so what the reply may hold can change
+  const answerSealed =
+    (method, serve, check = null) =>
+    async (args, context, access, signal) => {
+      const { cipher, token } = access;
+      const nonce = requestNonce(args);
+      const contexts = callContexts(unit, method, token, nonce);
+      const request = await decodeRequest(access, contexts.request, args);
+      const result = await serve(request, context, access, signal);
+      const reply = await encodeMessage(cipher, contexts.reply, result);
+      check?.(result);
+      return reply;
+    };
+
   // A check that a commit made stale is never dropped: the record stays
   // pending for the client and is checked again from the current state
   // until it is allowed (the client is woken and its pull reads
@@ -28366,9 +28257,7 @@ const registerStorage = (host, storage, options = {}) => {
     const resource = { id, entity, scope };
     for (const entry of clients.values()) {
       const { editing } = entry;
-      editing.delete(id);
-      editing.set(id, resource);
-      trimOldest(editing, MAX_PENDING_WAKES);
+      remember(editing, id, resource, MAX_PENDING_WAKES);
       if (entry.telling) continue;
       entry.telling = true;
       Promise.resolve().then(() => settleEditing(entry));
@@ -28379,21 +28268,20 @@ const registerStorage = (host, storage, options = {}) => {
   if (typeof options.authorizeContract === 'function') {
     for (const name of CONTRACT_ROUTES) {
       contractRoutes[name] = route(async (args, context, access, signal) => {
-        const tag = [unit, name, access.token, requestNonce(args)];
+        const { cipher, token } = access;
+        const contexts = callContexts(unit, name, token, requestNonce(args));
         try {
-          const sent = [...tag, 'request'];
-          const request = await decodeRequest(access, sent, args);
-          const result = await remoteContract(
-            storage,
-            name,
-            request,
-            options.authorizeContract,
+          const request = await decodeRequest(access, contexts.request, args);
+          const result = await CONTRACT_CALLS[name](storage, request, {
+            authorize: options.authorizeContract,
             context,
             access,
-            { immediate: storage[SYNC_STORAGE].immediate, signal },
-          );
+            immediate: storage[SYNC_STORAGE].immediate,
+            signal,
+          });
           signal.throwIfAborted();
-          return encodeMessage(access.cipher, [...tag, 'reply'], result);
+          // Not awaited: a reply that fails to seal is not the contract's
+          return encodeMessage(cipher, contexts.reply, result);
         } catch (error) {
           const code = REMOTE_STATUS[error.code] ? error.code : 'ECONTRACT';
           throw codedError(code, 'Contract request did not complete');
@@ -28530,6 +28418,32 @@ const registerStorage = (host, storage, options = {}) => {
       return share(access.token, finish);
     }),
   };
+  const serveNodes = (input, context, access, signal) => {
+    const { offer, cursor, known, floor } = input;
+    const grant = { ...access, signal };
+    const query = { access: grant, known, floor };
+    return readRevisionNodes(storage, offer, cursor, query);
+  };
+  const servePush = async (message, context, access, signal) => {
+    const internal = storage[SYNC_STORAGE];
+    // The rest of a page is applied, and the pusher lists what is named
+    const refused = [];
+    const refuse = (record, error) => {
+      if (!isRecordId(record?.id)) throw error;
+      refused.push({ id: record.id, ...publicRefusal(error.code) });
+    };
+    let progress = null;
+    if (Array.isArray(message)) {
+      await importPage(storage, message, { access, signal, refuse });
+    } else {
+      const client = clientOf(context);
+      progress = await revisions.exchange(message, access, client);
+      const code = progress.refused;
+      if (code) progress = { ...progress, refused: publicRefusal(code) };
+    }
+    const ack = await internal.observe(() => internal.journal.cursor());
+    return { ack, progress, refused };
+  };
   const recordRoutes = {
     boundary: route(async (_args, context, access) => {
       watch(clientOf(context), access);
@@ -28537,15 +28451,13 @@ const registerStorage = (host, storage, options = {}) => {
       const cursor = await internals.journal.cursor();
       return { replica: storage.replica, ...cursor };
     }),
-    confirmed: route(async (args, context, access, signal) => {
-      const tag = [unit, 'confirmed', access.token, requestNonce(args)];
-      const sent = [...tag, 'request'];
-      const request = await decodeRequest(access, sent, args);
-      const { id, revision } = request ?? {};
-      const grant = { ...access, signal };
-      const isCurrent = await currentRead(storage, id, revision, grant);
-      return encodeMessage(access.cipher, [...tag, 'reply'], isCurrent);
-    }),
+    confirmed: route(
+      answerSealed('confirmed', (request, context, access, signal) => {
+        const { id, revision } = request ?? {};
+        const grant = { ...access, signal };
+        return currentRead(storage, id, revision, grant);
+      }),
+    ),
     exportPage: route(async (args, context, access, signal) => {
       const { cursor, selection, limit, snapshots } = args;
       const request = pullRequest(args, access.cipher);
@@ -28561,62 +28473,19 @@ const registerStorage = (host, storage, options = {}) => {
       checkPage(page);
       return reply;
     }),
-    revisionNodes: route(async (args, context, access, signal) => {
-      const { cipher, token } = access;
-      const nonce = requestNonce(args);
-      const sent = [unit, 'revision-request', token, nonce];
-      const input = await decodeRequest(access, sent, args);
-      const { offer, cursor, known, floor } = input;
-      const page = await readRevisionNodes(storage, offer, cursor, {
-        access: { ...access, signal },
-        known,
-        floor,
-      });
-      const tag = [unit, 'revision-response', token, nonce];
-      const reply = await encodeMessage(cipher, tag, page);
-      checkPage(page);
-      return reply;
-    }),
-    importPage: route(async (args, context, access, signal) => {
-      const nonce = requestNonce(args);
-      const sent = [unit, 'push', access.token, nonce];
-      const message = await decodeRequest(access, sent, args);
-      const internal = storage[SYNC_STORAGE];
-      // The rest of a page is applied, and the pusher lists what is named
-      const refused = [];
-      const refuse = (record, error) => {
-        if (!isRecordId(record?.id)) throw error;
-        refused.push({ id: record.id, ...publicRefusal(error.code) });
-      };
-      let progress = null;
-      if (Array.isArray(message)) {
-        await importPage(storage, message, { access, signal, refuse });
-      } else {
-        const client = clientOf(context);
-        progress = await revisions.exchange(message, access, client);
-        const code = progress.refused;
-        if (code) progress = { ...progress, refused: publicRefusal(code) };
-      }
-      const ack = await internal.observe(() => internal.journal.cursor());
-      const tag = [unit, 'ack', access.token, nonce];
-      return encodeMessage(access.cipher, tag, {
-        ack,
-        progress,
-        refused,
-      });
-    }),
+    revisionNodes: route(answerSealed('revisionNodes', serveNodes, checkPage)),
+    importPage: route(answerSealed('importPage', servePush)),
     // Advisory registrations (D11.5, D11.6): never a lock on any write
-    editing: route(async (args, context, access, signal) => {
-      const tag = [unit, 'editing', access.token, requestNonce(args)];
-      const sent = [...tag, 'request'];
-      const request = await decodeRequest(access, sent, args);
-      signal.throwIfAborted();
-      const registry = storage[SYNC_STORAGE].edits();
-      const peer = editingPeer(storage, access);
-      const reply = await editingRoute(registry, request, peer);
-      signal.throwIfAborted();
-      return encodeMessage(access.cipher, [...tag, 'reply'], reply);
-    }),
+    editing: route(
+      answerSealed('editing', async (request, context, access, signal) => {
+        signal.throwIfAborted();
+        const registry = storage[SYNC_STORAGE].edits();
+        const peer = editingPeer(storage, access);
+        const reply = await editingRoute(registry, request, peer);
+        signal.throwIfAborted();
+        return reply;
+      }),
+    ),
   };
   const table = Object.assign(
     Object.create(null),
@@ -28810,6 +28679,20 @@ class SyncSession {
     return this.#remote[method]({ ...params, token }, { signal, ...options });
   }
 
+  // A call whose request and reply the key of the grant seals. `check` runs
+  // right before the call and `accept` before its reply is opened
+  async #sealedCall(method, request, options = {}) {
+    const { signal, check, accept } = options;
+    const { key, token } = this.#options;
+    const nonce = createUuid();
+    const contexts = callContexts(this.#unit, method, token, nonce);
+    const envelope = await encodeRequest(key, contexts.request, request);
+    check?.();
+    const reply = await this.#call(method, { envelope, nonce }, signal);
+    accept?.();
+    return decodeMessage(key, contexts.reply, reply);
+  }
+
   async #loadState() {
     const name = this.#options.peer ?? this.#connection.url ?? 'uplink';
     this.#file = await peerFile([
@@ -28907,17 +28790,13 @@ class SyncSession {
   // A route failure keeps its status; a lost session is ENOTFOUND, which
   // the registry answers with a new registration
   async #editingCall(request, signal) {
-    const combined = anySignal(this.signal, signal);
-    const { key, token } = this.#options;
-    const nonce = createUuid();
-    const tag = [this.#unit, 'editing', token, nonce];
-    const envelope = await encodeRequest(key, [...tag, 'request'], request);
-    const call = this.#call('editing', { envelope, nonce }, combined);
-    const reply = await call.catch((error) => {
+    const options = { signal: anySignal(this.signal, signal) };
+    try {
+      return await this.#sealedCall('editing', request, options);
+    } catch (error) {
       if (error?.code !== REMOTE_STATUS.ENOTFOUND) throw error;
       throw codedError('ENOTFOUND', 'Edit session not found');
-    });
-    return decodeMessage(key, [...tag, 'reply'], reply);
+    }
   }
 
   async #refreshEditing(id) {
@@ -29144,18 +29023,9 @@ class SyncSession {
     }
   }
 
-  async #revisionNodes(offer, cursor, request) {
-    const { key, token } = this.#options;
-    const unit = this.#unit;
-    const nonce = createUuid();
-    const envelope = await encodeRequest(
-      key,
-      [unit, 'revision-request', token, nonce],
-      { offer, cursor, ...request },
-    );
-    const result = await this.#call('revisionNodes', { envelope, nonce });
-    const tag = [unit, 'revision-response', token, nonce];
-    return decodeMessage(key, tag, result);
+  #revisionNodes(offer, cursor, request) {
+    const message = { offer, cursor, ...request };
+    return this.#sealedCall('revisionNodes', message);
   }
 
   async #pullPage(cursor, selection) {
@@ -29309,19 +29179,9 @@ class SyncSession {
 
   // The page's key session is checked after the transport encryption,
   // which yields, so a lock during it sends nothing
-  async #sendPage(message, check = () => {}) {
-    const { key, token } = this.#options;
-    const unit = this.#unit;
-    const nonce = createUuid();
-    const tag = [unit, 'push', token, nonce];
-    const envelope = await encodeRequest(key, tag, message);
-    check();
-    const response = await this.#call('importPage', { envelope, nonce });
-    const { ack, progress, refused } = await decodeMessage(
-      key,
-      [unit, 'ack', token, nonce],
-      response,
-    );
+  async #sendPage(message, check) {
+    const response = await this.#sealedCall('importPage', message, { check });
+    const { ack, progress, refused } = response;
     const { remote } = this.#state;
     if (
       !Number.isSafeInteger(ack?.seq) ||
@@ -29450,14 +29310,8 @@ class SyncSession {
     if (!isRecordId(id) || !isDigest(revision) || !this.#selects(meta)) {
       return false;
     }
-    const { key, token } = this.#options;
-    const nonce = createUuid();
-    const tag = [this.#unit, 'confirmed', token, nonce];
-    const sent = [...tag, 'request'];
-    const envelope = await encodeRequest(key, sent, { id, revision });
-    const reply = await this.#call('confirmed', { envelope, nonce });
-    const confirmed = await decodeMessage(key, [...tag, 'reply'], reply);
-    return confirmed === true;
+    const isCurrent = await this.#sealedCall('confirmed', { id, revision });
+    return isCurrent === true;
   }
 
   // Close waits for every tracked task
@@ -29475,15 +29329,10 @@ class SyncSession {
       throw codedError('EDETACHED', 'Inactive uplink');
     }
     if (typeof this.#remote?.[method] !== 'function') throw accessDenied();
-    const { token, key, access } = this.#options;
-    const unit = this.#unit;
-    access.signal.throwIfAborted();
-    const nonce = createUuid();
-    const tag = [unit, method, token, nonce];
-    const envelope = await encodeRequest(key, [...tag, 'request'], request);
-    const result = await this.#call(method, { envelope, nonce });
-    access.signal.throwIfAborted();
-    return decodeMessage(key, [...tag, 'reply'], result);
+    const { signal } = this.#options.access;
+    signal.throwIfAborted();
+    const accept = () => signal.throwIfAborted();
+    return this.#sealedCall(method, request, { accept });
   }
 
   download(reference, options) {
@@ -29694,17 +29543,21 @@ class Synchronization {
     return { status: session.status, reason: session.reason };
   }
 
-  // The acknowledged progress of known replicas, live or absent (D11.3)
-  replicas() {
+  #opened() {
     const internal = this.#storage[SYNC_STORAGE];
     internal.assertOpen();
+    return internal;
+  }
+
+  // The acknowledged progress of known replicas, live or absent (D11.3)
+  replicas() {
+    const internal = this.#opened();
     return internal.progress.list();
   }
 
   // Drops a replica's entry: retention stops keeping history for it
   forget(key) {
-    const internal = this.#storage[SYNC_STORAGE];
-    internal.assertOpen();
+    const internal = this.#opened();
     if (typeof key !== 'string') {
       return Promise.reject(new TypeError('Invalid replica key'));
     }
@@ -29715,16 +29568,14 @@ class Synchronization {
   // `{ items, cursor }` by `entity`, `scope`, `source`, `direction`,
   // `cursor` and `limit`
   refused(query = {}) {
-    const internal = this.#storage[SYNC_STORAGE];
-    internal.assertOpen();
+    const internal = this.#opened();
     return new RefusedRecords(internal.files).list(query);
   }
 
   // The record stays as this replica has it, or absent. A dismissed push
   // refusal no longer keeps the record's history from retention
   dismiss(id, direction) {
-    const internal = this.#storage[SYNC_STORAGE];
-    internal.assertOpen();
+    const internal = this.#opened();
     if (!isRecordId(id)) {
       return Promise.reject(new TypeError('Invalid record id'));
     }
@@ -29880,8 +29731,7 @@ class Synchronization {
 
 // An edit on the frontier can settle a registration after a crash.
 const isFrontierEdit = (edit) =>
-  isPlainObject(edit) &&
-  Object.keys(edit).length === 2 &&
+  hasExactKeys(edit, ['session', 'base']) &&
   isUuid(edit.session) &&
   isSortedDigests(edit.base, 16);
 
@@ -30063,12 +29913,17 @@ const checkCommandData = ({ op, data }) => {
   }
 };
 
+// The caller's expected values are not checked: `canonical` refuses one
+// that is no JSON
 const matchesExpected = (data, expected) => {
   const keys = Object.keys(expected);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    const path = key.split('.');
-    if (!sameJson(readField(data, path), expected[key])) return false;
+    const value = readField(data, key.split('.'));
+    const wanted = expected[key];
+    if (value === wanted) continue;
+    if (value === undefined || wanted === undefined) return false;
+    if (canonical(value) !== canonical(wanted)) return false;
   }
   return true;
 };
@@ -30150,10 +30005,8 @@ const matchesTarget = (meta, entity, command) => {
 
 const mutableChanges = (command, current) => {
   const { op, data } = command;
-  if (op === 'increment') return { [data.field]: undefined };
   if (op === 'swap') return data.changes;
   if (op === 'update') return data;
-  if (op !== 'set' && op !== 'insert') return {};
   // Own fields only: a removed `toString` is not Object.prototype's, and a
   // `__proto__` field stays a field, which the write then refuses
   const result = Object.create(null);
@@ -30192,15 +30045,14 @@ const fieldsDelta = (command, entity, state, current, stamp) => {
   }
   // change() rejects non-JSON with a TypeError and copies what it keeps
   const changes = mutableChanges(command, current);
-  let delta = {};
+  const deltas = [];
   const keys = Object.keys(changes);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     const kind = fieldKind(entity, state, key, 'lww');
-    const part = change(state, ['fields', key], kind, changes[key], stamp);
-    delta = merge(delta, part);
+    deltas.push(change(state, ['fields', key], kind, changes[key], stamp));
   }
-  return delta;
+  return mergeAll(deltas);
 };
 
 // A deletion retires every creation it is later than, fields it never saw
@@ -30256,7 +30108,6 @@ class Storage {
   #sync = null;
   #internals = null;
   #schema = null;
-  #history = 0;
   #opening = null;
   #ownsFiles = false;
   #closing = null;
@@ -30290,22 +30141,10 @@ class Storage {
     scan: (filter, observe) => this.#scanRecords(filter, observe),
     since: (epoch, seq) => this.#publication.journal.since(epoch, seq),
   };
-  // Entry logs share the record lock: appends serialize with record
-  // writes, and reads wait for them
+  // Lists of entries reach their files here, copies theirs
+  #copyRun = Object.freeze(this.#listRun(() => this.#copies));
   #logRun = Object.freeze({
-    read: (signal, operation, isProtected) => {
-      const read = (session) =>
-        this.#observe(async () => {
-          const value = await operation(this.#entries);
-          if (isProtected) this.#checkSession(session);
-          return value;
-        });
-      return this.#entry(signal, read);
-    },
-    write: (signal, operation) => {
-      const write = () => this.#write(() => operation(this.#entries));
-      return this.#entry(signal, write);
-    },
+    ...this.#listRun(() => this.#entries),
     // Without the record lock: a close takes it inside the periods lock
     prove: async (signal, list, seq, record) => {
       this.#assertOpen();
@@ -30563,35 +30402,32 @@ class Storage {
     }
   }
 
+  // The indexes take a write that turns out committed, and its watchers hear
+  // of it once the storage works again
   async #resumeInterrupted() {
     const publication = this.#publication;
-    const { meta: missed } = publication.interrupted;
-    const { record, edit } = await publication.reload();
-    await this.#settleEdit(edit);
-    // Recover may set the sequence before a journal repair fails. Keep the
-    // intended sequence and eviction metadata through retries.
-    const committed = publication.sequence === missed.seq;
-    const meta = record?.meta ?? missed;
-    let data = null;
-    // Recovery holds no key: an encrypted record's private index is built
-    // again on its next use, and its watchers learn of the commit as meta
-    const isSealed = Boolean(record) && !Object.hasOwn(record, 'state');
-    const session = this.#keys.session;
-    if (committed) {
-      const { entity } = meta;
+    const settled = await publication.resume(async (found) => {
+      const { meta, record, edit, isCommitted } = found;
+      await this.#settleEdit(edit);
+      if (!isCommitted) return null;
+      const session = this.#keys.session;
+      let data = null;
+      // Recovery holds no key: an encrypted record's private index is built
+      // again on its next use, and its watchers learn of the commit as meta
+      const isSealed = Boolean(record) && !Object.hasOwn(record, 'state');
       if (isSealed) {
-        this.#privateIndexes.get(entity)?.invalidate();
+        this.#privateIndexes.get(meta.entity)?.invalidate();
       } else if (record && !meta.deleted && !isConflicted(meta)) {
         data = await this.#materialize(record);
       }
       await this.#files.protect(() => this.#applyIndexes(meta, data, session));
-    }
-    publication.interrupted = null;
-    if (committed) {
-      const isMetaOnly = isSealed || !this.#isCurrent(session, meta.entity);
-      this.#notify(meta, null, data, 'recovery', isMetaOnly);
-      this.#emit('recover', { generation: publication.sequence });
-    }
+      return { meta, data, isSealed, session };
+    });
+    if (settled === null) return;
+    const { meta, data, isSealed, session } = settled;
+    const isMetaOnly = isSealed || !this.#isCurrent(session, meta.entity);
+    this.#notify(meta, null, data, 'recovery', isMetaOnly);
+    this.#emit('recover', { generation: publication.sequence });
   }
 
   #createCollections() {
@@ -30650,6 +30486,26 @@ class Storage {
     return new Collection(this, name);
   }
 
+  // Lists share the record lock: appends serialize with record writes, and
+  // reads wait for them. The files come with the constructor, after the run
+  #listRun(filesOf) {
+    return {
+      read: (signal, operation, isProtected) => {
+        const read = (session) =>
+          this.#observe(async () => {
+            const value = await operation(filesOf());
+            if (isProtected) this.#checkSession(session);
+            return value;
+          });
+        return this.#entry(signal, read);
+      },
+      write: (signal, operation) => {
+        const write = () => this.#write(() => operation(filesOf()));
+        return this.#entry(signal, write);
+      },
+    };
+  }
+
   #logEntity(name) {
     this.#assertOpen();
     const entity = this.entity(name);
@@ -30675,9 +30531,7 @@ class Storage {
   // A copy of a list that `node` orders, kept from the pages it gives
   entryCopy(name, scope = undefined, node = '') {
     const entity = this.#logEntity(name);
-    const run = this.#logRun;
-    const copies = this.#copies;
-    return new EntryCopy(run, copies, entity, scope ?? entity.scope, node);
+    return new EntryCopy(this.#copyRun, entity, scope ?? entity.scope, node);
   }
 
   // The writes of synchronized records in a scope, as the storage keeps
@@ -30704,9 +30558,7 @@ class Storage {
     const { id, revision, seq, scope } = meta;
     const item = { operation: String(seq), content: { id, revision } };
     const list = changeList(scope, this.#listNode());
-    const part = { list, batches: [[item]] };
-    const [outcome] = await this.#entries.appendLists([part]);
-    if (outcome.error !== null) throw outcome.error;
+    await this.#entries.appendOne(list, [item]);
   }
 
   // Up to `limit` entries of a change list after the position `after`
@@ -31074,7 +30926,7 @@ class Storage {
         ) {
           throw schemaError('Local projection identity conflicts');
         }
-        const state = before?.state ?? emptyMutable();
+        const state = before?.state ?? emptyMap();
         const stamp = this.#stamp(state);
         const next = merge(state, joinMutable(state, fields, stamp));
         if (next === state) return before.meta.revision;
@@ -31166,9 +31018,8 @@ class Storage {
           true,
         );
         plan.sync = 'local';
-        plan.origin = 'evict';
         if (hasVersions(entity)) plan.counter = await this.#ownCounter(meta);
-        await this.#commit(plan, { kind: 'evict' }, null, null);
+        await this.#commitEviction(plan);
         return true;
       });
     return this.#entry(options.signal, write);
@@ -31328,7 +31179,7 @@ class Storage {
     }
     const data = copyJson(command.data);
     if (before) {
-      if (canonical(before.state) !== canonical(data)) {
+      if (!sameJson(before.state, data)) {
         throw codedError('ECONFLICT', `Immutable record ${command.id} differs`);
       }
       if (!forcesCommit(command, before)) return before.meta.revision;
@@ -31341,7 +31192,7 @@ class Storage {
   }
 
   async #applyMutable(command, entity, before) {
-    const state = before?.state ?? emptyMutable();
+    const state = before?.state ?? emptyMap();
     const current = mutableData(state);
     if (
       command.op === 'swap' &&
@@ -31415,32 +31266,38 @@ class Storage {
         if (isUnchanged(command, before, parents, current, data)) {
           return before.meta.revision;
         }
-        const identity = this.#records.identityOf({
-          id,
-          entity: entity.name,
-          scope: scopeOf(command, entity, before),
-        });
-        const created = await this.#createVersion(identity, entity, before, {
-          parents,
+        const version = { parents, state, load };
+        const created = await this.#createVersion(
+          command,
+          entity,
+          before,
+          version,
+        );
+        if (created.heads === null) return pastRevision(command, before);
+        const written = versionPlan(command, entity, before, {
+          heads: created.heads,
+          nodes: [[created.hash, created.node]],
           state,
-          load,
         });
-        if (created.isPast) return pastRevision(command, before);
-        const plan = planOf(command, entity, before, null, !state.present);
-        plan.heads = created.heads;
-        plan.nodes = [[created.hash, created.node]];
         const entry = { kind: 'revision', revision: created.hash };
-        return this.#commit(plan, entry, current, data);
+        return this.#commit(written.plan, entry, current, written.data);
       },
     );
   }
 
-  // A new version of the record on `parents`, with the heads that follow
-  async #createVersion(identity, entity, before, version) {
+  // A new version of the record on `parents`, with the heads that follow, null
+  // when they are past it already
+  async #createVersion(command, entity, before, version) {
     const { parents, state, load } = version;
-    const heads = before?.meta.heads ?? [];
+    const identity = this.#records.identityOf({
+      id: command.id,
+      entity: entity.name,
+      scope: scopeOf(command, entity, before),
+    });
+    const { id } = identity;
+    const current = before?.meta.heads ?? [];
     const clock = hasVersions(entity)
-      ? await this.#versionClock(identity.id, parents, heads, load)
+      ? await this.#versionClock(id, parents, current, load)
       : null;
     const created = await createRevision(
       identity,
@@ -31451,10 +31308,18 @@ class Storage {
       revisionConfig(entity),
       clock,
     );
-    const isPast = await this.#isPast(before?.meta, created);
-    const after = isPast ? heads : await headsAfter(heads, created, load);
-    if (!isPast) await this.#checkFollowed(identity.id, after, created);
-    return { ...created, heads: after, isPast };
+    const heads = await this.#headsWith(before?.meta, created, load);
+    if (heads !== null) await this.#checkFollowed(id, heads, created);
+    return { ...created, identity, heads };
+  }
+
+  // The heads of the record with a new version, or null when they already
+  // follow it. A reconciled version may be in the past of a head and still not
+  // be stored: then it is not among the heads
+  async #headsWith(meta, created, load) {
+    const isPast = await this.#isPast(meta, created);
+    if (isPast) return null;
+    return headsAfter(meta?.heads ?? [], created, load);
   }
 
   // A received keyframe can name as its cut a revision that is made here only
@@ -31493,24 +31358,15 @@ class Storage {
       await this.#advanceEdit(command, before.meta.heads);
       return before.meta.revision;
     }
-    const identity = this.#records.identityOf({
-      id: command.id,
-      entity: entity.name,
-      scope: scopeOf(command, entity, before),
-    });
-    const created = await this.#createVersion(
-      identity,
-      entity,
-      before,
-      version,
-    );
-    if (created.isPast) {
+    const created = await this.#createVersion(command, entity, before, version);
+    if (created.heads === null) {
       const revision = pastRevision(command, before);
       await this.#advanceEdit(command, [created.hash]);
       return revision;
     }
     const load = (hash) =>
       hash === created.hash ? created.node : version.load(hash);
+    const { identity } = created;
     const edited = { command, entity, before, identity, created, load };
     edited.current = current;
     const planned = await this.#branchPlan(edited);
@@ -31577,26 +31433,26 @@ class Storage {
     let heads = created.heads;
     const nodes = [[created.hash, created.node]];
     if (decision) {
-      const merged = await this.#reconciledNode(identity, entity, decision, {
-        load,
-        schema: null,
-      });
+      const options = { load };
+      const merged = await this.#reconciledNode(
+        identity,
+        entity,
+        decision,
+        options,
+      );
       nodes.push([merged.hash, merged.node]);
       heads = [merged.hash];
     }
-    let final = decision?.state ?? null;
+    let state = decision?.state ?? null;
     if (!decision && heads.length === 1) {
-      final = await reconstruct(heads[0], load);
+      state = await reconstruct(heads[0], load);
     }
-    const isDeleted = final?.present === false;
-    const plan = planOf(command, entity, before, null, isDeleted);
-    plan.heads = heads;
-    plan.nodes = nodes;
+    const version = { heads, nodes, state };
+    const { plan, data } = versionPlan(command, entity, before, version);
     plan.origins = { [created.hash]: 'local' };
     const isSole = heads.length === 1;
     const advanced = isSole ? heads : [created.hash];
     plan.edit = { session: command.options.edit, base: advanced };
-    const data = final?.present ? final.value : null;
     const entry = decision
       ? { kind: 'revision', heads }
       : { kind: 'revision', revision: created.hash };
@@ -31617,7 +31473,7 @@ class Storage {
   // dot, and anything else takes this replica's next dot from the heads
   // and the persisted counter, read under the records lock
   async #reconciledNode(identity, entity, decision, options) {
-    const { load } = options;
+    const { load, schema: known = null } = options;
     const { parents } = decision;
     const nodes = [];
     for (let i = 0; i < parents.length; i++) {
@@ -31625,10 +31481,7 @@ class Storage {
       if (!node) throw historyChanged();
       nodes.push(node);
     }
-    let schema = options.schema;
-    if (schema === null) {
-      schema = Math.max(...nodes.map((node) => node.schema));
-    }
+    const schema = known ?? Math.max(...nodes.map((node) => node.schema));
     let clock = null;
     if (hasVersions(entity)) {
       const clocks = nodes.map((node) => node.clock.seen);
@@ -31683,16 +31536,34 @@ class Storage {
     return nextClock(parentClocks, headClocks, this.replica, issued);
   }
 
+  // The commit, the indexes over it, and the mark of its sequence
+  async #publish(write, data, session) {
+    const { meta } = write.envelope;
+    const index = () => this.#applyIndexes(meta, data, session);
+    await this.#publication.commit(write, index);
+    await this.#markSequence(meta.seq);
+  }
+
+  // An eviction takes the record away: nothing is prepared, sealed or signed
+  async #commitEviction(plan) {
+    const session = this.#keys.session;
+    const { meta: before } = plan.before;
+    plan.signal?.throwIfAborted();
+    const seq = this.#publication.sequence + 1;
+    const meta = { ...before, seq, deleted: true, sync: 'local' };
+    const entry = { kind: 'evict' };
+    const write = { plan, envelope: { meta }, entry, nodes: null };
+    await this.#publish(write, null, session);
+    if (isConflicted(before)) await this.#clearConflict(meta.id);
+    this.#notify(meta, null, null, 'evict');
+  }
+
+  // A write or a change of the policy
   async #commit(plan, entry, previous, data) {
     const session = this.#keys.session;
     const { id, entity, before } = plan;
-    const isEvict = plan.mode === 'evict';
     const isVersioned = entity.strategy === 'versioned';
-    const isConflict = isVersioned && plan.heads.length > 1 && !isEvict;
-    if (isConflict) {
-      plan.deleted = false;
-      data = null;
-    }
+    const isConflict = isVersioned && plan.heads.length > 1;
     plan.signal?.throwIfAborted();
     const seq = this.#publication.sequence + 1;
     const fields = {
@@ -31706,58 +31577,46 @@ class Storage {
       heads: plan.heads,
       sync: plan.sync,
     };
-    const localPolicy = plan.mode !== 'write';
-    if (localPolicy && before?.meta.proof) fields.proof = before.meta.proof;
-    const prepared = isEvict
-      ? null
-      : await this.#records.prepareRevision(fields, plan.state);
-    if (prepared) fields.revision = prepared.revision;
+    const { revision, text } = await this.#records.prepareRevision(
+      fields,
+      plan.state,
+    );
+    fields.revision = revision;
     // One that is over the limit by local writes may still shrink
-    const size = textCost(prepared?.text ?? '');
+    const size = textCost(text);
     if (size > plan.stateBytes && size > jsonCost(before?.state ?? null)) {
       throw stateLimit();
     }
-    // Writes sign or verify their proof below; a policy change keeps the
+    // A write is signed or its proof verified; a policy change keeps the
     // previous proof, which must still cover the rewritten fields
-    if (localPolicy && !isEvict) await this.#verifyProof({ meta: fields });
-    if (
-      !localPolicy &&
-      (entity.sign ||
-        entity.authority ||
-        plan.sign ||
-        plan.proof ||
-        before?.meta.proof)
-    ) {
-      const proof = await recordProof(
-        fields,
-        entity,
-        before?.meta,
-        plan,
-        this.#auth,
-        this.#keys,
-      );
-      if (proof) fields.proof = proof;
-    }
+    const isWrite = plan.mode === 'write';
+    const proof = isWrite
+      ? await recordProof(
+          fields,
+          entity,
+          before?.meta,
+          plan,
+          this.#auth,
+          this.#keys,
+        )
+      : before.meta.proof;
+    if (proof) fields.proof = proof;
+    if (!isWrite) await this.#verifyProof({ meta: fields });
     // An unchanged write returns before encrypting and checksumming
     if (
-      !localPolicy &&
+      isWrite &&
       !plan.evidence &&
       before &&
       Boolean(before.meta.proof) === Boolean(fields.proof) &&
-      before.meta.revision === fields.revision
+      before.meta.revision === revision
     ) {
-      return before.meta.revision;
+      return revision;
     }
-    const envelope = isEvict
-      ? {
-          meta: {
-            ...before.meta,
-            seq,
-            deleted: true,
-            sync: 'local',
-          },
-        }
-      : await this.#records.createEnvelope(fields, plan.state, prepared.text);
+    const envelope = await this.#records.createEnvelope(
+      fields,
+      plan.state,
+      text,
+    );
     if (data !== null) await this.#checkUnique(entity, id, data, plan.scope);
     const nodes = await this.#publication.prepareNodes(plan, fields);
     // Annotated before the commit that leaves competing heads: a crash can
@@ -31765,12 +31624,10 @@ class Storage {
     const annotation = isConflict
       ? await this.#annotateConflict(plan, before?.meta ?? fields)
       : null;
-    const index = () => this.#applyIndexes(envelope.meta, data, session);
-    await this.#publication.commit({ plan, envelope, entry, nodes }, index);
-    await this.#markSequence(seq);
-    const wasConflict = (before?.meta.heads?.length ?? 0) > 1;
+    await this.#publish({ plan, envelope, entry, nodes }, data, session);
+    const wasConflict = before !== null && isConflicted(before.meta);
     if (wasConflict && !isConflict) await this.#clearConflict(id);
-    const isRetained = isVersioned && !isEvict && entity.retention !== 'full';
+    const isRetained = isVersioned && entity.retention !== 'full';
     if (isRetained && !plan.retainLater) await this.#retainNow(id);
     const isMetaOnly = !this.#isCurrent(session, entity.name);
     this.#notify(envelope.meta, previous, data, plan.origin, isMetaOnly);
@@ -31912,10 +31769,7 @@ class Storage {
     return bases.filter((hash) => reached.has(hash));
   }
 
-  // Writes a compaction inside one boundary. Boundaries come first, so
-  // every node to remove is already below a cut; removals then go parents
-  // first, so a cut short leaves a chain still reachable from a cut, which
-  // the next plan over the history `beyond` cuts removes. A revision import
+  // The part of a compaction plan that changes something. A revision import
   // staging bodies meanwhile sees the removals and restarts
   async #compactNodes(id, history, plan) {
     const { remove, boundaries } = plan;
@@ -31934,16 +31788,10 @@ class Storage {
     const isComplete = history.missing.size === 0;
     const isPruned = isComplete && !sameMembers(pruned, history.cuts);
     if (remove.length === 0 && !isPruned) return 0;
-    this.#history++;
-    await this.#files.protect(async () => {
-      const records = this.#records;
-      if (remove.length > 0 && isUnion) {
-        await records.saveBoundaries(id, boundaries);
-      }
-      for (let i = remove.length - 1; i >= 0; i--) {
-        await records.removeNode(id, remove[i]);
-      }
-      if (isPruned) await records.saveBoundaries(id, pruned);
+    await this.#records.compactNodes(id, {
+      boundaries: remove.length > 0 && isUnion ? boundaries : null,
+      remove,
+      pruned: isPruned ? pruned : null,
     });
     return remove.length;
   }
@@ -32140,27 +31988,27 @@ class Storage {
         if (result.node.schema !== entity.version) {
           throw schemaError('Merge needs current schema versions');
         }
-        const isPast = await this.#isPast(meta, result);
-        if (isPast) {
+        const heads = await this.#headsWith(meta, result, load);
+        if (heads === null) {
           pastRevision(command, before);
           return { hash: result.hash };
         }
-        const heads = await headsAfter(meta.heads, result, load);
-        // A reconciled version that a head already follows is not a new head
-        const isNewHead = heads.includes(result.hash);
-        if (!isNewHead) return { hash: null, reason: 'stale' };
+        if (!heads.includes(result.hash)) {
+          return { hash: null, reason: 'stale' };
+        }
         await this.#checkFollowed(id, heads, result);
-        const plan = planOf(command, entity, before, null, false);
-        plan.heads = heads;
-        plan.nodes = [[result.hash, result.node]];
         const merged = await reconstruct(result.hash, (hash) =>
           hash === result.hash ? result.node : load(hash),
         );
         if (!merged) throw codedError('ECONFLICT', 'Unresolved merged head');
-        plan.deleted = !merged.present;
+        const { plan, data } = versionPlan(command, entity, before, {
+          heads,
+          nodes: [[result.hash, result.node]],
+          state: merged,
+        });
         const entry = { kind: 'revision', revision: result.hash };
-        const data = merged.value ?? null;
-        return this.#stageValidation(id, entity, data, null, async () => {
+        const value = merged.value ?? null;
+        return this.#stageValidation(id, entity, value, null, async () => {
           await this.#commit(plan, entry, null, data);
           return { hash: result.hash };
         });
@@ -32325,10 +32173,11 @@ class Storage {
     // Staging takes null for a deletion, which only an absent state is
     if (state.present) validateData(entity, state.value);
     const command = commandOf('resolve', id, null, { signal: options.signal });
-    const plan = planOf(command, entity, before, null, !state.present);
-    plan.heads = [node.hash];
-    plan.nodes = [[node.hash, node.node]];
-    const data = state.present ? state.value : null;
+    const { plan, data } = versionPlan(command, entity, before, {
+      heads: [node.hash],
+      nodes: [[node.hash, node.node]],
+      state,
+    });
     const entry = { kind: 'revision', revision: node.hash };
     return this.#stageValidation(id, entity, data, null, async () => {
       await this.#commit(plan, entry, null, data);
@@ -32997,10 +32846,9 @@ class Storage {
   }
 
   async #appendSystem(list, operation, content) {
-    const part = { list, batches: [appendItems({ operation, content })] };
-    const [outcome] = await this.#entries.appendLists([part]);
-    if (outcome.error !== null) throw outcome.error;
-    return outcome.results[0].entries[0];
+    const items = appendItems({ operation, content });
+    const { entries } = await this.#entries.appendOne(list, items);
+    return entries[0];
   }
 
   // Internal access for the synchronization module
@@ -33016,15 +32864,14 @@ class Storage {
       observe: (operation) => this.#observe(operation),
       replica: () => this.#publication.replica,
       sequence: () => this.#publication.sequence,
-      history: () => this.#history,
+      history: () => this.#records.compactions,
       eviction: () => this.#publication.eviction,
       entities: this.#entities,
       stateBytes: this.#stateBytes,
       commit: (plan, entry, previous, data) =>
         this.#commit(plan, entry, previous, data),
       retainLater: (id) => this.#retainLater(id),
-      materialize: (envelope, revision) =>
-        this.#materialize(envelope, revision),
+      materialize: (envelope) => this.#materialize(envelope),
       emit: (name, event) => this.#emit(name, event),
       hasValidator: this.#validate !== null,
       validateData: (entity, data, before) =>
@@ -33046,10 +32893,7 @@ class Storage {
         return reconcile(policy, record, conflictGraph(entity, load), options);
       },
       reconciledNode: (identity, entity, decision, options) =>
-        this.#reconciledNode(identity, entity, decision, {
-          ...options,
-          schema: null,
-        }),
+        this.#reconciledNode(identity, entity, decision, options),
       hasResolver: (name) => isPlainObject(this.#policies.get(name)),
     });
     return this.#internals;
@@ -33149,7 +32993,7 @@ const open = async (options = {}) => {
   return storage.open();
 };
 
-// owner.js
+// root-owner.js
 
 const OWNER_DISCOVERY_TIMEOUT = 5000;
 const OWNER_REQUEST_TIMEOUT = 60_000;
@@ -33185,19 +33029,10 @@ const checkExecutors = (executors, target) => {
   }
 };
 
-const connectMessage = (path, page, client) => ({
-  protocol: IO_PROTOCOL,
-  type: 'connect',
-  path,
-  page,
-  client,
-});
+const connectMessage = (path, page, client) =>
+  ioMessage({ type: 'connect', path, page, client });
 
-const detachMessage = (path) => ({
-  protocol: IO_PROTOCOL,
-  type: 'detach',
-  path,
-});
+const detachMessage = (path) => ioMessage({ type: 'detach', path });
 
 // A tab owner cannot receive ports from other tabs, so it starts its own
 const spawnExecutors = (path, view, executors) => {
@@ -33855,11 +33690,11 @@ const serveIo = (platform) => {
       } finally {
         root.gate.leave();
       }
-      port.postMessage({ protocol: IO_PROTOCOL, type: 'done', id });
+      port.postMessage(ioMessage({ type: 'done', id }));
     } catch (error) {
       const failed = { type: 'failed', id, error: errorRecord(error), bytes };
       const transfer = bytes ? [bytes.buffer] : [];
-      port.postMessage({ protocol: IO_PROTOCOL, ...failed }, transfer);
+      port.postMessage(ioMessage(failed), transfer);
     } finally {
       settle(connection);
     }
@@ -33871,7 +33706,7 @@ const serveIo = (platform) => {
       connection.idle = Promise.withResolvers();
       await connection.idle.promise;
     }
-    connection.port.postMessage({ protocol: IO_PROTOCOL, type: 'bye' });
+    connection.port.postMessage(ioMessage({ type: 'bye' }));
     connection.port.close();
     connection.root.connections.delete(connection);
     await connection.liveness.release();
@@ -33885,7 +33720,7 @@ const serveIo = (platform) => {
   const forget = (tag) => {
     for (const key of Array.from(folders.keys())) {
       const folder = key.slice(key.indexOf(':') + 1);
-      if (folder === tag || folder.startsWith(`${tag}/`)) folders.delete(key);
+      if (matchesTag(folder, tag)) folders.delete(key);
     }
   };
 
@@ -33927,7 +33762,7 @@ const serveIo = (platform) => {
     if (connection.retiring !== null) return;
     const capacity = EXECUTOR_CAPACITY;
     const hello = { type: 'hello', executor: id, capacity, sync: isSync, page };
-    port.postMessage({ protocol: IO_PROTOCOL, ...hello });
+    port.postMessage(ioMessage(hello));
   };
 
   const detach = (path) => {

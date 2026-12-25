@@ -3,12 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, registerStorage, generateKeys } = require('..');
+const { open, Permissions, generateKeys } = require('..');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { binaryIdentity } = require('../lib/binary.js');
 const { logicalRevision } = require('../lib/records.js');
 const { revisionId, versionId } = require('../lib/revisions.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { createUnlockKey, shareDataKey } = require('./utils/keys.js');
 const { isPending, isSettled } = require('./utils/owner.js');
 
@@ -24,12 +24,7 @@ const schema = {
 const binary = { encryption: { secret: 'media' }, chunkSize: 4 };
 
 const serve = (storage) => {
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), storage, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage);
   const socket = new Connection(units);
   socket.open();
   const load = () => socket.load('globalstorage');

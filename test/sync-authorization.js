@@ -6,6 +6,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { Emitter } = require('metautil');
 const { open, createMemoryFiles, Permissions } = require('..');
 const { recordSlot } = require('../lib/records.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const staticGrant = Permissions.local(rules);
@@ -149,11 +150,7 @@ test('import validation fences stale writes', async (t) => {
   const importPage = (records) =>
     receiver.sync.importPage(records, {
       access: grant,
-      revisionNodes: (offer, cursor, request) =>
-        source.sync.revisionNodes(offer, cursor, {
-          access: staticGrant,
-          ...request,
-        }),
+      revisionNodes: nodesFrom(source, staticGrant),
     });
   const waiting = importPage(mutable);
   await entered.promise;

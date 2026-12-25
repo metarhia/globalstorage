@@ -3,12 +3,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { open, Permissions, registerStorage } = require('..');
+const { open, Permissions } = require('..');
 const { createMemoryFiles } = require('../lib/fsi-memory.js');
 const { codedError } = require('../lib/format.js');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { installStorageBrowser, openOwner } = require('./utils/owner.js');
-const { leaseDbName } = require('../lib/ownership.js');
+const { leaseDbName } = require('../lib/root-ownership.js');
 
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
 
@@ -35,12 +35,7 @@ const fakeOwner = () => {
 
 const serve = async (t) => {
   const remote = await open({ memory: true });
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), remote, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(remote);
   const socket = new Connection(units);
   socket.open();
   t.after(async () => {

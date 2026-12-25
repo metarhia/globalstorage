@@ -6,19 +6,13 @@ const { open, Permissions, registerStorage, generateKeys } = require('..');
 const {
   Connection,
   until,
-  createHost,
-  ROUTES,
+  serveStorage,
   BINARY_ROUTES,
 } = require('./utils/metacom.js');
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
 
 const serve = (db) => {
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), db, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(db);
   const connect = () => {
     const socket = new Connection(units);
     const token = permissions.grant(rules);

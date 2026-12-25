@@ -10,21 +10,14 @@ const { entryList, entryProofLink } = require('../lib/entries.js');
 const { generateKeys, periodHash, verifyEntryProof } = require('..');
 const { sign } = require('../lib/crypto.js');
 const { leafHash } = require('../lib/merkle.js');
-const { crashed, crashable } = require('./utils/crash.js');
-const { fill, listFolder } = require('./utils/entries.js');
+const { crashable, eachCut } = require('./utils/crash.js');
+const { openMemory, fill, listFolder } = require('./utils/entries.js');
+const { generator } = require('./utils/random.js');
 
 const schema = { entities: { Message: { strategy: 'log' } } };
 const secret = { entities: { Message: { strategy: 'log', encrypt: 'data' } } };
 
-const openMemory = async (t, options = {}) => {
-  const storage = await open({
-    files: createMemoryFiles(),
-    schema,
-    ...options,
-  });
-  t.after(() => storage.close());
-  return storage;
-};
+const openStorage = (t, options = {}) => openMemory(t, { schema, ...options });
 
 // The node method of the README: a page with the skip paths that link it
 // to the head and to the head the device knows
@@ -61,7 +54,7 @@ const held = async (copy) => {
 };
 
 const source = async (t, count, options = {}) => {
-  const storage = await openMemory(t, options);
+  const storage = await openStorage(t, options);
   if (options.schema === secret) {
     await storage.keys.loadOrCreate('data', 'data');
   }
@@ -72,7 +65,7 @@ const source = async (t, count, options = {}) => {
 
 test('a device loads the newest page, catches up, fills holes', async (t) => {
   const log = await source(t, 300);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const empty = await copy.read();
   assert.deepEqual(empty.entries, []);
@@ -122,7 +115,7 @@ const headOf = (entry) => ({
 test('links join a copy and content comes later', async (t) => {
   const log = await source(t, 40, { schema: secret });
   const disk = await crashable();
-  const device = await openMemory(t, { files: disk.files, schema: secret });
+  const device = await openStorage(t, { files: disk.files, schema: secret });
   await device.keys.loadOrCreate('data', 'data');
   const copy = device.entryCopy('Message', 'room');
   const page = await log.read();
@@ -137,7 +130,7 @@ test('links join a copy and content comes later', async (t) => {
     added: 1,
     erased: 0,
   });
-  const again = await openMemory(t, {
+  const again = await openStorage(t, {
     files: (await crashable(disk.disk)).files,
     schema: secret,
   });
@@ -179,7 +172,7 @@ test('only an erasure can erase a link or its content', async (t) => {
   const { head, entries } = await log.read();
   const [one, two, three, four, five] = entries;
   const links = (await log.verify({ links: true })).entries.reverse();
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const store = (items, erasures = true) =>
     copy.store({ head, entries: items }, { erasures });
@@ -198,7 +191,7 @@ test('only an erasure can erase a link or its content', async (t) => {
 
 test('a copy drops links without counting them as entries', async (t) => {
   const log = await source(t, 4);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const path = await log.verify({ links: true });
   const head = await log.head();
@@ -213,7 +206,7 @@ test('a copy refuses stale, rewritten, forged, unlinked pages', async (t) => {
   const log = await source(t, 120);
   const fork = await source(t, 100);
   await fill(fork, 100, 20, 'other');
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const page = await serve(log, { limit: 40 });
   await copy.store(page);
@@ -226,7 +219,7 @@ test('a copy refuses stale, rewritten, forged, unlinked pages', async (t) => {
   await assert.rejects(copy.store(rewritten), { code: 'EREWRITTEN' });
   const lower = await serve(fork, { before: 81, limit: 30 });
   await assert.rejects(copy.store(lower), { code: 'EREWRITTEN' });
-  const forkDevice = await openMemory(t);
+  const forkDevice = await openStorage(t);
   const forked = forkDevice.entryCopy('Message', 'room');
   await forked.store(await serve(fork, { limit: 30 }));
   await fill(log, 120, 30);
@@ -305,7 +298,7 @@ test('one head cannot name two entries at one position', async (t) => {
   assert.equal(both.seq, 3);
   assert.equal((await verifyEntries([e7, e6, other], options)).valid, true);
   assert.equal((await verifyEntries([e7, e6, e5, e4], options)).valid, true);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room', 'node-1');
   await copy.store({ entries: [e7, e6], head: headOf7 });
   const below = { entries: [e5, e4, e3], head: headOf7 };
@@ -314,11 +307,11 @@ test('one head cannot name two entries at one position', async (t) => {
     message: /links to 3 differ/,
   });
   const whole = { entries: [e7, e6, e5, e4, e3], head: headOf7 };
-  const second = await openMemory(t);
+  const second = await openStorage(t);
   const together = second.entryCopy('Message', 'room', 'node-1');
   await assert.rejects(together.store(whole), { code: 'EREWRITTEN' });
   // A copy that holds entry 3 from an earlier head refuses a skip past it
-  const third = await openMemory(t);
+  const third = await openStorage(t);
   const earlier = third.entryCopy('Message', 'room', 'node-1');
   const headOf5 = { seq: 5, hash: e5.hash, period: 0 };
   await earlier.store({ entries: entries.slice(0, 5), head: headOf5 });
@@ -391,7 +384,7 @@ test('a record proves one entry at a position', async () => {
 
 test('erased entries erase a copy only when the caller says so', async (t) => {
   const log = await source(t, 64);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   await copy.store(await serve(log, { after: 0, limit: 64 }));
   await log.erase(10, { mark: 64 });
@@ -409,7 +402,7 @@ test('erased entries erase a copy only when the caller says so', async (t) => {
   const restored = await copy.store(await serve(log, { after: 0, limit: 64 }));
   assert.equal(restored.erased, 0);
   const content = (await log.read({ after: 0, limit: 64 })).entries;
-  const device2 = await openMemory(t);
+  const device2 = await openStorage(t);
   const other = device2.entryCopy('Message', 'room');
   const sent = { entries: content, head: page.head };
   const linked = await other.store(sent, { erasures: false });
@@ -438,7 +431,7 @@ test('scan and drop cross holes and bitmap borders', async (t) => {
   const border = 4096 * 16;
   const count = border + 200;
   const log = await source(t, count);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   await copy.store(await serve(log, { limit: 100 }));
   await copy.store(await serve(log, { before: border + 5, limit: 10 }));
@@ -545,15 +538,6 @@ test('copies work on OPFS files', async (t) => {
   assert.equal(await copy.drop({ first: 1, last: 50 }), 50);
   assert.equal(await copy.remove(), true);
 });
-
-// A seeded generator, so a failing run repeats
-const generator = (seed) => {
-  let state = seed;
-  return (limit) => {
-    state = (state * 48271) % 2147483647;
-    return Math.floor((state / 2147483647) * limit);
-  };
-};
 
 // What the copy should hold after a store, as the documentation says
 const expectStore = (model, page, erasures) => {
@@ -680,40 +664,23 @@ test('a copy matches a model of pages, drops and erasures', async (t) => {
 
 // Runs `operation` on a copy cut after each of its writes, and checks
 // that the copy then reads whole and the operation repeated completes it
-const checkCuts = async (seed, operation, check) => {
-  const complete = await crashable(seed);
-  const reference = await open({ files: complete.files, schema });
-  complete.crashAfter();
-  await operation(reference.entryCopy('Message', 'room'));
-  const steps = complete.changes.slice();
-  const expected = await held(reference.entryCopy('Message', 'room'));
-  await reference.close();
-  assert.ok(steps.length > 0);
-  for (let count = 0; count < steps.length; count++) {
-    const context = `crash after ${steps.slice(0, count).join(', ')}`;
-    const run = await crashable(seed);
-    const crashing = await open({ files: run.files, schema });
-    run.crashAfter(count);
-    const copy = crashing.entryCopy('Message', 'room');
-    await assert.rejects(operation(copy), crashed, context);
-    await crashing.close().catch(() => {});
-    const { files } = await crashable(run.disk);
-    const storage = await open({ files, schema });
-    try {
-      const reopened = storage.entryCopy('Message', 'room');
-      const found = await held(reopened);
-      for (const entry of found) {
-        const op = await reopened.find(entry[1]);
-        assert.deepEqual(op && shape(op), entry, context);
-      }
-      await check(reopened, found, context);
-      await operation(reopened);
-      assert.deepEqual(await held(reopened), expected, context);
-    } finally {
-      await storage.close();
+const checkCuts = (seed, operation, check) => {
+  const start = (files) => open({ files, schema });
+  const copyOf = (storage) => storage.entryCopy('Message', 'room');
+  const run = (storage) => operation(copyOf(storage));
+  const read = (storage) => held(copyOf(storage));
+  const complete = async (storage, { context, expected }) => {
+    const reopened = copyOf(storage);
+    const found = await held(reopened);
+    for (const entry of found) {
+      const op = await reopened.find(entry[1]);
+      assert.deepEqual(op && shape(op), entry, context);
     }
-  }
-  return steps;
+    await check(reopened, found, context);
+    await operation(reopened);
+    assert.deepEqual(await held(reopened), expected, context);
+  };
+  return eachCut(seed, { start, operation: run, read, check: complete });
 };
 
 const seededCopy = async (t, log, pages) => {
@@ -792,8 +759,8 @@ test('a crash at every write of a remove leaves an empty copy', async (t) => {
 });
 
 test('operations of two entries cannot be exchanged', async (t) => {
-  const node = await openMemory(t);
-  const device = await openMemory(t);
+  const node = await openStorage(t);
+  const device = await openStorage(t);
   const log = node.entryLog('Message', 'room');
   await log.append([
     { operation: 'op-1', content: { text: 'pay 1' } },
@@ -815,7 +782,7 @@ test('operations of two entries cannot be exchanged', async (t) => {
 });
 
 test('a page dropped and stored again keeps the index size', async (t) => {
-  const node = await openMemory(t);
+  const node = await openStorage(t);
   const files = createMemoryFiles();
   const device = await open({ files, schema });
   t.after(() => device.close());
@@ -844,8 +811,8 @@ test('a page dropped and stored again keeps the index size', async (t) => {
 });
 
 test('content over 512 KiB fails an append and a store', async (t) => {
-  const node = await openMemory(t);
-  const device = await openMemory(t);
+  const node = await openStorage(t);
+  const device = await openStorage(t);
   const log = node.entryLog('Message', 'room');
   const limit = 512 * 1024;
   // Canonical JSON of a string adds its quotes; two bytes a letter here
@@ -871,7 +838,7 @@ test('large contents end a page early in every direction', async (t) => {
   for (let i = 0; i < count; i++) {
     await log.append({ operation: `op-${i}`, content: { text } });
   }
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const seqs = (page) => page.entries.map((entry) => entry.seq);
   const range = (first, last) =>
@@ -901,7 +868,7 @@ test('large contents end a page early in every direction', async (t) => {
 
 test('an entry nobody names is untrusted, not a rewrite', async (t) => {
   const log = await source(t, 3);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const { entries, head } = await log.read();
   await copy.store({ entries, head });
@@ -929,7 +896,7 @@ test('an entry nobody names is untrusted, not a rewrite', async (t) => {
 
 test('next leads through a list and a copy to the end', async (t) => {
   const log = await source(t, 0);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room');
   const start = await log.read();
   assert.deepEqual([start.entries, start.next], [[], null]);

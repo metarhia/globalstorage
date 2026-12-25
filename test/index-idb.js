@@ -9,6 +9,7 @@ const { MemoryIndex, encodeKey } = require('../lib/indexes.js');
 const { recordSlot } = require('../lib/records.js');
 const { compoundId, createUuid } = require('../lib/format.js');
 const { createFakeIndexedDb } = require('./utils/fake-idb.js');
+const { bySlot } = require('./utils/layout.js');
 
 const KIND = 'Item.kind';
 const TEXT = 'Item.$text';
@@ -66,9 +67,6 @@ const scopeOf = (n) => (n % 3 === 0 ? 'left' : 'right');
 async function* recordsOf(ids) {
   for (let n = 0; n < ids.length; n++) yield [ids[n], keysOf(n), scopeOf(n)];
 }
-
-const bySlot = (a, b) =>
-  Number(recordSlot(a) > recordSlot(b)) - Number(recordSlot(a) < recordSlot(b));
 
 const prepare = async (t, ids = IDS) => {
   install(t);
@@ -207,6 +205,7 @@ test('IndexedDB scans more than one batch in slot order', async (t) => {
   const { idb, memory } = await prepare(t, ids);
   await same(idb, memory, KIND, { prefix: [], range: { gte: '' } });
   await same(idb, memory, TEXT, { tokens: ['alpha'], mode: 'or' });
+  await same(idb, memory, TEXT, { tokens: ['alpha', 'beta'], mode: 'and' });
 });
 
 test('IndexedDB changes follow apply and removal', async (t) => {

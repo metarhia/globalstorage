@@ -1,5 +1,7 @@
 'use strict';
 
+const assert = require('node:assert/strict');
+
 const { createMemoryFiles } = require('../..');
 
 const crashed = new Error('crashed');
@@ -55,4 +57,35 @@ const crashable = async (seed = new Map()) => {
   return { files: wrapped, disk, crashAfter, changes, moves };
 };
 
-module.exports = { crashed, crashable };
+// Runs `operation` on files that hold `seed`, whole and then stopped after
+// each of its changes. Every time, `check` gets what `start` opens on the
+// durable state, with what `read` found after the whole run as `expected`.
+// Returns the changes of the whole run
+const eachCut = async (seed, { start, operation, read = () => {}, check }) => {
+  const complete = await crashable(seed);
+  const reference = await start(complete.files);
+  complete.crashAfter();
+  await operation(reference);
+  const steps = complete.changes.slice();
+  const expected = await read(reference);
+  await reference.close();
+  assert.ok(steps.length > 0);
+  for (let count = 0; count < steps.length; count++) {
+    const context = `crash after ${steps.slice(0, count).join(', ')}`;
+    const run = await crashable(seed);
+    const crashing = await start(run.files);
+    run.crashAfter(count);
+    await assert.rejects(operation(crashing), crashed, context);
+    await crashing.close().catch(() => {});
+    const { files, disk } = await crashable(run.disk);
+    const reopened = await start(files);
+    try {
+      await check(reopened, { context, expected, disk });
+    } finally {
+      await reopened.close();
+    }
+  }
+  return steps;
+};
+
+module.exports = { crashed, crashable, eachCut };

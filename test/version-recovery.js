@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const { open, Permissions, generateKeys } = require('..');
 const { nodeFolder } = require('./utils/layout.js');
-const { crashed, crashable } = require('./utils/crash.js');
+const { crashable, eachCut } = require('./utils/crash.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const access = Permissions.local(rules);
@@ -37,29 +37,9 @@ const checkEdits = async (db, id, context) => {
 
 // Cuts `operation` on a database opened on `seed` after each of its writes,
 // then hands a reopened database and its disk to `check`
-const checkCuts = async (options, seed, operation, check) => {
-  const complete = await crashable(seed);
-  const reference = await open({ ...options, files: complete.files });
-  complete.crashAfter();
-  await operation(reference);
-  const steps = complete.changes.slice();
-  await reference.close();
-  assert.ok(steps.length > 0);
-  for (let count = 0; count < steps.length; count++) {
-    const context = `crash after ${steps.slice(0, count).join(', ')}`;
-    const run = await crashable(seed);
-    const crashing = await open({ ...options, files: run.files });
-    run.crashAfter(count);
-    await assert.rejects(operation(crashing), crashed, context);
-    await crashing.close().catch(() => {});
-    const { files, disk } = await crashable(run.disk);
-    const db = await open({ ...options, files });
-    try {
-      await check(db, context, disk);
-    } finally {
-      await db.close();
-    }
-  }
+const checkCuts = (options, seed, operation, check) => {
+  const start = (files) => open({ ...options, files });
+  return eachCut(seed, { start, operation, check });
 };
 
 // The receiver is set up on crashable files, then an import of `offer` is
@@ -67,40 +47,23 @@ const checkCuts = async (options, seed, operation, check) => {
 // and must end where an uninterrupted import ends, a merge with the same dot
 const checkTornImports = async (options, prepare) => {
   const initial = await crashable();
-  const receiver = await open({ ...options, files: initial.files });
+  const start = (files) => open({ ...options, files });
+  const receiver = await start(initial.files);
   const offer = await prepare(receiver);
   await receiver.close();
-  const seed = initial.disk;
-  const complete = await crashable(seed);
-  const reference = await open({ ...options, files: complete.files });
-  complete.crashAfter();
-  await importAll(reference, offer);
-  const steps = complete.changes.slice();
   const [{ id }] = offer;
-  const expected = await reference.metadata(id);
-  const value = await reference.get(id);
-  await reference.close();
+  const operation = (db) => importAll(db, offer);
+  const read = async (db) => {
+    const { heads, revision } = await db.metadata(id);
+    return { heads, revision, value: await db.get(id) };
+  };
+  const check = async (db, { context, expected }) => {
+    await operation(db);
+    assert.deepEqual(await read(db), expected, context);
+    if (!options.signer) await checkEdits(db, id, context);
+  };
+  const steps = await eachCut(initial.disk, { start, operation, read, check });
   assert.ok(steps.some((entry) => entry.startsWith('revisions/')));
-  for (let count = 0; count < steps.length; count++) {
-    const context = `crash after ${steps.slice(0, count).join(', ')}`;
-    const run = await crashable(seed);
-    const crashing = await open({ ...options, files: run.files });
-    run.crashAfter(count);
-    await assert.rejects(importAll(crashing, offer), crashed, context);
-    await crashing.close().catch(() => {});
-    const { files } = await crashable(run.disk);
-    const db = await open({ ...options, files });
-    try {
-      await importAll(db, offer);
-      const meta = await db.metadata(id);
-      assert.deepEqual(await db.get(id), value, context);
-      assert.deepEqual(meta.heads, expected.heads, context);
-      assert.equal(meta.revision, expected.revision, context);
-      if (!options.signer) await checkEdits(db, id, context);
-    } finally {
-      await db.close();
-    }
-  }
 };
 
 const draft = { strategy: 'versioned', sync: 'snapshot' };
@@ -168,8 +131,8 @@ test('a cut local edit burns no dot', async () => {
   const id = await db.insert({ n: 1 }, { entity });
   await db.close();
   const edit = (target) => target.update(id, { n: 2 });
-  await checkCuts({ schema }, initial.disk, edit, async (reopened, context) => {
-    await checkEdits(reopened, id, context);
+  await checkCuts({ schema }, initial.disk, edit, async (reopened, at) => {
+    await checkEdits(reopened, id, at.context);
   });
 });
 
@@ -190,7 +153,7 @@ test('a cut eviction burns no dot', async (t) => {
     { schema },
     initial.disk,
     evict,
-    async (reopened, context) => {
+    async (reopened, { context }) => {
       await importAll(reopened, await exportAll(peer));
       assert.deepEqual(await reopened.get(id), { n: 2 }, context);
       await checkEdits(reopened, id, context);
@@ -222,7 +185,7 @@ test('a cut commit leaves no node it added', async () => {
     { schema: logs },
     initial.disk,
     edit,
-    async (db, at, disk) => {
+    async (db, { context: at, disk }) => {
       const { order } = await db.describeHistory(id);
       assert.deepEqual(storedNodes(disk, id), order.toSorted(), at);
       await edit(db);
@@ -247,11 +210,12 @@ test('a cut commit keeps a node that was stored before it', async () => {
   await reference.close();
   const entry = `${nodeFolder(id)}/${head}.json`;
   const seed = new Map(initial.disk).set(entry, complete.disk.get(entry));
-  await checkCuts({ schema: logs }, seed, edit, async (db, at, disk) => {
+  const check = async (db, { context: at, disk }) => {
     assert.equal(disk.has(entry), true, at);
     await edit(db);
     assert.deepEqual(await db.heads(id), [head], at);
     assert.deepEqual(await db.get(id), { n: 2 }, at);
     assert.equal((await db.validate()).valid, true, at);
-  });
+  };
+  await checkCuts({ schema: logs }, seed, edit, check);
 });

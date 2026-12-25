@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const { open, generateKeys, verifyEntryProof, Permissions } = require('..');
 const { recordSlot, logicalRevision } = require('../lib/records.js');
 const { crashable } = require('./utils/crash.js');
+const { prng } = require('./utils/random.js');
 
 const FIVE = 300000;
 const HOUR = 3600000;
@@ -257,17 +258,6 @@ const NOTES = {
 const NOTE = { entity: 'note' };
 const ID = 'n1';
 const access = Permissions.local([{ read: true, write: true, delete: true }]);
-
-// A deterministic generator, so that a failing run can be found again
-const prng = (seed) => {
-  let state = seed;
-  return () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-};
 
 const shuffled = (items, random) => {
   const list = items.slice();

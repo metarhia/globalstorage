@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 
 const { open, createMemoryFiles, generateKeys } = require('..');
 const { verifyEntries, verifyEntryProof } = require('..');
+const { openMemory } = require('./utils/entries.js');
 
 const schema = {
   entities: {
@@ -13,15 +14,7 @@ const schema = {
   },
 };
 
-const openMemory = async (t, options = {}) => {
-  const storage = await open({
-    files: createMemoryFiles(),
-    schema,
-    ...options,
-  });
-  t.after(() => storage.close());
-  return storage;
-};
+const openStorage = (t, options = {}) => openMemory(t, { schema, ...options });
 
 const pay = (operation, amount) => ({ operation, content: { amount } });
 
@@ -45,7 +38,7 @@ const balances = () => {
 };
 
 test('validate needs a head even on a list without a ledger', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   const item = { operation: 'm1', content: 'hi' };
   const validate = () => assert.fail('Validation ran without a head');
@@ -57,7 +50,7 @@ test('validate needs a head even on a list without a ledger', async (t) => {
 });
 
 test('validate cannot change the head the author named', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Message', 'room');
   const item = { operation: 'm1', content: 'hi' };
   const head = await log.head();
@@ -72,7 +65,7 @@ test('validate cannot change the head the author named', async (t) => {
 });
 
 test('a ledger append names the head it was made against', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Payment', 'account-1');
   await assert.rejects(log.append(pay('p1', 10)), {
     name: 'TypeError',
@@ -127,7 +120,7 @@ test('a ledger append names the head it was made against', async (t) => {
 // Up to 16 events of an account go in at once against one head, checked
 // as one batch and stored all or none
 test('a ledger batch is checked and stored as one', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Payment', 'account-1');
   const start = await log.head();
   const seen = [];
@@ -170,7 +163,7 @@ test('a ledger batch is checked and stored as one', async (t) => {
 });
 
 test('validate runs before the append lock and on replay', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Payment', 'account-1');
   const node = balances();
   const append = async (item, head) => {
@@ -222,7 +215,7 @@ test('validate runs before the append lock and on replay', async (t) => {
   assert.deepEqual(again.entries, quick.entries);
   assert.equal(again.appended, 0);
   // A reader replays the copy it keeps with the same check
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Payment', 'account-1');
   await copy.store(await log.read());
   const reader = balances();
@@ -248,7 +241,7 @@ test('validate runs before the append lock and on replay', async (t) => {
 });
 
 test('a ledger keeps its entries, in copies too', async (t) => {
-  const storage = await openMemory(t);
+  const storage = await openStorage(t);
   const log = storage.entryLog('Payment', 'account-1');
   let head = await log.head();
   for (let i = 1; i <= 3; i++) {
@@ -258,7 +251,7 @@ test('a ledger keeps its entries, in copies too', async (t) => {
     code: 'EINVALID',
     message: 'A ledger keeps its entries',
   });
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Payment', 'account-1');
   const page = await log.read();
   // `erased` is outside the hash: a ledger copy keeps the content anyway
@@ -288,18 +281,18 @@ test('a list is named by the node that orders it', async (t) => {
   const keys = await generateKeys('sign');
   const signer = { keyId: 'node', ...keys };
   const periods = { node: 'node-1' };
-  const storage = await openMemory(t, { signer, periods });
+  const storage = await openStorage(t, { signer, periods });
   const log = storage.entryLog('Message', 'room');
   for (let i = 1; i <= 3; i++) {
     await log.append({ operation: `m${i}`, content: i });
   }
   const page = await log.read();
-  const plain = await openMemory(t);
+  const plain = await openStorage(t);
   const other = plain.entryLog('Message', 'room');
   await other.append({ operation: 'm1', content: 1 });
   const [own] = (await other.read()).entries;
   assert.notEqual(own.prev, page.entries[0].prev);
-  const device = await openMemory(t);
+  const device = await openStorage(t);
   const copy = device.entryCopy('Message', 'room', 'node-1');
   assert.equal((await copy.store(page)).added, 3);
   const unnamed = device.entryCopy('Message', 'room');
@@ -318,7 +311,7 @@ test('a ledger is proven by the record of each period', async (t) => {
   const now = () => clock.time;
   const periods = { node: 'node-1' };
   const options = { signer, periods, now, elapsed: now };
-  const storage = await openMemory(t, options);
+  const storage = await openStorage(t, options);
   await storage.periods.advance();
   const log = storage.entryLog('Payment', 'account-1');
   const step = 5 * 60000;

@@ -3,8 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { setImmediate: tick } = require('node:timers/promises');
-const { open, createMemoryFiles, Permissions, registerStorage } = require('..');
-const { Connection, createHost, ROUTES } = require('./utils/metacom.js');
+const { open, createMemoryFiles, Permissions } = require('..');
+const { Connection, serveStorage } = require('./utils/metacom.js');
 const { manifestKey } = require('../lib/sync-transfer.js');
 
 const namespace = 'media';
@@ -178,12 +178,7 @@ test('a reusing seal keeps an encrypted body', async (t) => {
 // calls the routes of its own grant directly
 const serve = async (t) => {
   const { storage, files } = await openMemory(t);
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), storage, {
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage);
   t.after(() => service.close());
   const connect = () => {
     const connection = new Connection(units);
@@ -346,13 +341,7 @@ test('a grant resumes its own draft and no other', async (t) => {
 // A service whose clients name streams that never move a byte
 const serveBinaries = async (t, options = {}) => {
   const { storage } = await openMemory(t, { binary: options.binary });
-  const units = {};
-  const permissions = new Permissions();
-  const service = registerStorage(createHost(units), storage, {
-    ...options,
-    permissions,
-    methods: ROUTES,
-  });
+  const { units, permissions, service } = serveStorage(storage, { ...options });
   t.after(() => service.close());
   const connect = async () => {
     const connection = new Connection(units);

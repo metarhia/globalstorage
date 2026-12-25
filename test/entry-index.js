@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 
 const { createMemoryFiles } = require('..');
 const entryIndex = require('../lib/entry-index.js');
+const { generator } = require('./utils/random.js');
 const { bucketCount, operationBucket, OperationIndex } = entryIndex;
 
 const list = { entity: 'Message', scope: 'room', folder: 'entries/xx/list' };
@@ -20,14 +21,6 @@ const rebuilder = (model, counter) => (bucket, buckets) => {
     }
   }
   return found;
-};
-
-const generator = (seed) => {
-  let state = seed;
-  return (limit) => {
-    state = (state * 48271) % 2147483647;
-    return Math.floor((state / 2147483647) * limit);
-  };
 };
 
 const bucketNames = async (files) =>

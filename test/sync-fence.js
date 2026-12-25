@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const { open, Permissions } = require('..');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { exportSnapshot, canReadSnapshot } = require('../lib/sync-export.js');
+const { nodesFrom } = require('./utils/pages.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 
@@ -83,8 +84,7 @@ const plain = Permissions.local(rules);
 // Every record of `from` into `to`, imported with `access`
 const move = async (from, to, access = plain) => {
   const page = await from.sync.exportPage(null, { access: plain });
-  const revisionNodes = (offer, cursor, request) =>
-    from.sync.revisionNodes(offer, cursor, { access: plain, ...request });
+  const revisionNodes = nodesFrom(from, plain);
   await to.sync.importPage(page.records, { access, revisionNodes });
 };
 
