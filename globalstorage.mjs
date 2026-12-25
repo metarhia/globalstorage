@@ -4387,24 +4387,29 @@ async function* replayWalk(walk, step, count) {
   yield* replayWalk(walk, step, half);
 }
 
-// Runs a walk until `step` returns null, then yields parents before children.
-// Within one block each step runs once. Beyond that, replay takes
+// Runs a walk until `step` returns null, then yields the steps that `isWanted`
+// accepts, parents before children. While these fit in one block each step
+// runs once, however long the walk is. Beyond that, replay takes
 // O(n log(1 + n/B)) steps and holds O(B + F log(1 + n/B)) entries for
 // n steps, block size B, and maximum frontier F.
-async function* reverseWalk(walk, step) {
+async function* reverseWalk(walk, step, isWanted = () => true) {
   const start = walk.save();
   const steps = [];
   let count = 0;
+  let wanted = 0;
   for (let result = await step(); result !== null; result = await step()) {
-    if (count++ < REVISION_BLOCK) steps.push(result);
+    count++;
+    if (isWanted(result) && wanted++ < REVISION_BLOCK) steps.push(result);
   }
-  if (count <= REVISION_BLOCK) {
+  if (wanted <= REVISION_BLOCK) {
     yield* steps.reverse();
     return;
   }
   steps.length = 0;
   walk.restore(start);
-  yield* replayWalk(walk, step, count);
+  for await (const result of replayWalk(walk, step, count)) {
+    if (isWanted(result)) yield result;
+  }
 }
 
 const loadRevision = async (load, hash) => {
@@ -6062,11 +6067,16 @@ class RecordFiles {
   }
 
   async readStagedNode(stage, id, hash, record) {
+    const entry = await this.#readStagedEntry(stage, id, hash, record);
+    return entry?.node ?? null;
+  }
+
+  async #readStagedEntry(stage, id, hash, record) {
     if (!isRecordId(id) || !isDigest(hash)) return null;
     const name = stagedName(stage, hash);
     const text = await this.#files.read(STAGING_FOLDER, name);
     if (text === undefined) return null;
-    return (await this.#openNode(id, hash, text, record)).node;
+    return this.#openNode(id, hash, text, record);
   }
 
   // The list names the nodes a publication moves, before any move: a
@@ -6119,7 +6129,8 @@ class RecordFiles {
     return this.#files.remove(STAGING_FOLDER, stagedList(stage));
   }
 
-  // Every staged file but the list an interrupted publication still needs.
+  // Every staged file but the list an interrupted publication still needs,
+  // with the temporary files of writes a crash cut short, which `list` hides.
   // Best effort: a file that stays is reported and swept by the next open,
   // but a replaced owner or closed files stop it
   async sweepStaging(stage) {
@@ -6133,10 +6144,10 @@ class RecordFiles {
         return [];
       }
     };
-    const names = await attempt(() => this.#files.list(STAGING_FOLDER));
+    const entries = await attempt(() => this.#files.measure(STAGING_FOLDER));
     const kept = stage === null ? null : stagedList(stage);
-    for (const name of names) {
-      if (name === kept) continue;
+    for (const { name, kind } of entries) {
+      if (kind !== 'file' || name === kept) continue;
       await attempt(() => this.#files.remove(STAGING_FOLDER, name));
     }
     return failures;
@@ -6260,23 +6271,29 @@ class RecordFiles {
   // With `beyond`, the order also holds the stored nodes below the cuts: a
   // compaction cut short, or a base an import cut, leaves them, and only a
   // plan that sees them can keep or remove them. Their absent parents are
-  // not missing, since no head needs them
+  // not missing, since no head needs them. With `staged`, the history is as it
+  // will be once an import published those bodies with their boundaries
   async history(id, options = {}) {
+    const { beyond = false, staged = null } = options;
     const meta = (await this.read(id))?.meta;
-    const cuts = new Set(await this.boundaries(id));
+    const stored = await this.boundaries(id);
+    const cuts = new Set(staged?.boundaries ?? stored);
+    const fresh = new Set(staged?.hashes);
     const times = new Map();
     const read = memoLoad(async (hash) => {
-      const entry = await this.readNodeEntry(id, hash, meta);
+      const entry = fresh.has(hash)
+        ? await this.#readStagedEntry(staged.stage, id, hash, meta)
+        : await this.readNodeEntry(id, hash, meta);
       if (entry) times.set(hash, entry.time);
       return entry?.node ?? null;
     });
     const order = [];
-    const visit = ({ hash, node, unlinked }, beyond = false) => {
+    const visit = ({ hash, node, unlinked }, isBeyond = false) => {
       const { kind, depth } = node;
       const parents = unlinked === null ? node.parents : [];
       const clock = node.clock ?? null;
       const time = times.get(hash) ?? null;
-      const local = { unlinked, clock, time, beyond };
+      const local = { unlinked, clock, time, beyond: isBeyond };
       order.push({ hash, kind, parents, depth, ...local });
     };
     const walk = new RevisionWalk(read, cuts);
@@ -6286,7 +6303,7 @@ class RecordFiles {
       visit(step);
       for (const parent of step.missing) missing.add(parent);
     }
-    if (!options.beyond || cuts.size === 0) return { order, missing, cuts };
+    if (!beyond || cuts.size === 0) return { order, missing, cuts };
     const listed = new Set(order.map(({ hash }) => hash));
     const below = new RevisionWalk(read);
     await below.pushAll(cuts);
@@ -26927,6 +26944,13 @@ class RevisionImport {
     return error?.code === 'ECONFLICT' ? this.changed(error) : error;
   }
 
+  // A node the walk has seen or the import has staged
+  async held(hash) {
+    const node = await this.read(hash);
+    if (!node) throw this.changed(historyChanged());
+    return node;
+  }
+
   guard(lock, operation) {
     return lock(async () => {
       this.signal.throwIfAborted();
@@ -27182,7 +27206,7 @@ class RevisionImport {
 
   async apply() {
     const { internal, message, before, entity } = this;
-    const { heads: advertised } = message;
+    const { id, heads: advertised } = message;
     const addsProof = message.proof && !before?.meta.proof;
     if (this.arrived.size === 0 && !addsProof) {
       await this.guard(internal.observe, () => {});
@@ -27217,14 +27241,14 @@ class RevisionImport {
     let floor = Infinity;
     for (const hash of this.previous) {
       if (!this.oldCuts.has(hash) || cuts.has(hash)) continue;
-      floor = Math.min(floor, (await this.read(hash)).depth);
+      floor = Math.min(floor, (await this.held(hash)).depth);
     }
     // A keyframe does not lead to a parent that contradicts its depth. The one
     // the peer called cut there and sent all the same is then published, or
     // known to be held, only when the walk goes down to it another way
     for (const hash of this.cuts) {
       if (!this.arrived.has(hash)) continue;
-      floor = Math.min(floor, (await this.read(hash)).depth);
+      floor = Math.min(floor, (await this.held(hash)).depth);
     }
     const walk = new RevisionWalk(this.read, cuts);
     if ((await walk.pushAll(advertised, ADVERTISED)).length > 0) {
@@ -27239,7 +27263,10 @@ class RevisionImport {
       const top = await this.read(walk.top.hash);
       const isNew = top && this.arrived.has(cutOf(top, this.oldCuts));
       const reach = isNew ? ADVERTISED : walk.top.flags;
-      const { hash, flags, node, missing, unlinked } = await walk.next(reach);
+      const next = await walk.next(reach).catch((error) => {
+        throw this.missed(error);
+      });
+      const { hash, flags, node, missing, unlinked } = next;
       if (missing.length > 0) {
         throw this.changed(codedError('EPROTOCOL', 'Missing revision base'));
       }
@@ -27282,12 +27309,13 @@ class RevisionImport {
     };
     let current = null;
     let currentHash = null;
-    // Only staged nodes whose rebuilt states were checked are published
+    // Only staged nodes whose rebuilt states were checked are published. The
+    // local revisions the walk passes on its way need no second pass
+    const isAdvertised = ({ flags }) => flags === ADVERTISED;
     const checked = [];
-    for await (const { hash, flags } of reverseWalk(walk, step)) {
-      if (flags !== ADVERTISED) continue;
+    for await (const { hash } of reverseWalk(walk, step, isAdvertised)) {
       if (this.staged.has(hash)) checked.push(hash);
-      const { schema } = await this.read(hash);
+      const { schema } = await this.held(hash);
       if (
         schema < 1 ||
         schema > entity.version ||
@@ -27311,13 +27339,39 @@ class RevisionImport {
       throw codedError('EPROTOCOL', 'Revision deletion state mismatch');
     }
     let heads = [...headsToKeep].sort();
-    if (sameJson(heads, this.previous) && !addsProof) {
-      await this.guard(internal.observe, checkValidation);
-      return false;
+    const saved = await this.savedCuts(cuts, checked, reached);
+    const boundaries = [...saved].sort();
+    const staged = { stage: this.stage, hashes: checked };
+    // Revisions that came below a stored keyframe change no head and are
+    // published all the same when the record keeps them: the history is whole
+    // only with them. An offered proof covers the offered heads alone
+    const isKept = sameJson(heads, this.previous);
+    const isSame = isKept && !(addsProof && sameJson(heads, advertised));
+    if (isSame) {
+      const isAdded = await this.guard(internal.observe, async () => {
+        await checkValidation();
+        // The walk has passed what the local heads reach: `checked` is new
+        if (checked.length === 0) return false;
+        return internal.keepsStaged(id, { ...staged, boundaries });
+      });
+      if (!isAdded) return false;
+    }
+    // The commit gives the record the current schema, which only a head of
+    // that schema may bring: the value of another waits for its upgrade. The
+    // refusal lets a later exchange ask for the record again
+    let isCurrent = false;
+    for (const hash of heads) {
+      const { schema } = await this.held(hash);
+      if (schema === entity.version) isCurrent = true;
+    }
+    if (!isCurrent) {
+      throw codedError('ESCHEMA', 'Explicit schema upgrade required');
     }
     const additions = [];
     const origins = importOrigins(heads, this.previous);
-    if (heads.length === 2 && !message.proof && !entity.authority) {
+    // Signed heads that stay are not joined: nobody here signs the result
+    const isJoinable = !message.proof && !(isKept && before?.meta.proof);
+    if (heads.length === 2 && isJoinable && !entity.authority) {
       const merged = await this.reconcile(heads);
       if (merged) {
         additions.push([merged.hash, merged.node]);
@@ -27332,12 +27386,13 @@ class RevisionImport {
     const command = receivedCommand(message, this.signal);
     const version = { heads, nodes: additions, state: current };
     const { plan, data } = versionPlan(command, entity, before, version);
+    // Heads that stay keep their proof: the offered one covers other heads
+    const isOwn = isKept && additions.length === 0;
+    if (isOwn && !sameJson(heads, advertised)) plan.proof = before?.meta.proof;
     plan.origins = origins;
     plan.stale = this.recovery === true;
-    plan.staged = { stage: this.stage, hashes: checked };
+    plan.staged = staged;
     plan.retainLater = true;
-    const saved = await this.savedCuts(cuts, checked, reached);
-    const boundaries = [...saved].sort();
     const previousBoundaries = [...this.oldCuts].sort();
     if (!sameJson(boundaries, previousBoundaries)) {
       Object.assign(plan, { boundaries, previousBoundaries });
@@ -27348,7 +27403,7 @@ class RevisionImport {
       await internal.commit(plan, entry, null, data);
       this.published = true;
     });
-    await internal.retainLater(message.id);
+    await internal.retainLater(id);
     return true;
   }
 }
@@ -31602,10 +31657,13 @@ class Storage {
       : before.meta.proof;
     if (proof) fields.proof = proof;
     if (!isWrite) await this.#verifyProof({ meta: fields });
-    // An unchanged write returns before encrypting and checksumming
+    // An unchanged write returns before encrypting and checksumming. An
+    // import that only adds history below the heads is no such write
+    const addsHistory = plan.staged?.hashes.length > 0;
     if (
       isWrite &&
       !plan.evidence &&
+      !addsHistory &&
       before &&
       Boolean(before.meta.proof) === Boolean(fields.proof) &&
       before.meta.revision === revision
@@ -31748,13 +31806,31 @@ class Storage {
       if (error?.code === 'ELOCKED') return null;
       throw error;
     }
-    const plan = retentionPlan(history, meta.heads, {
+    const plan = this.#retentionOf(entity, meta, history);
+    return this.#compactNodes(id, history, plan);
+  }
+
+  #retentionOf(entity, { id, heads }, history) {
+    return retentionPlan(history, heads, {
       policy: entity.retention,
       bounds: entity.bounds ?? undefined,
       keep: this.#editBases(id, history),
       now: Date.now(),
     });
-    return this.#compactNodes(id, history, plan);
+  }
+
+  // Whether the history keeps any of the revisions an import has staged below
+  // heads that stay. When the retention would cut each of them again, the same
+  // offer could come again and again, every time with a commit that changes
+  // nothing. A record that is not settled yet only waits for that retention
+  async #keepsStaged(id, staged) {
+    const meta = await this.#records.meta(id);
+    const entity = this.entity(meta.entity);
+    if (entity.retention === 'full') return true;
+    const history = await this.#records.history(id, { beyond: true, staged });
+    const { remove } = this.#retentionOf(entity, meta, history);
+    const removed = new Set(remove);
+    return staged.hashes.some((hash) => !removed.has(hash));
   }
 
   // Bases of unexpired edit sessions, local and remote, that the history
@@ -32871,6 +32947,7 @@ class Storage {
       commit: (plan, entry, previous, data) =>
         this.#commit(plan, entry, previous, data),
       retainLater: (id) => this.#retainLater(id),
+      keepsStaged: (id, staged) => this.#keepsStaged(id, staged),
       materialize: (envelope) => this.#materialize(envelope),
       emit: (name, event) => this.#emit(name, event),
       hasValidator: this.#validate !== null,

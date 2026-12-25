@@ -11,6 +11,8 @@ const { nodeFolder } = require('./utils/layout.js');
 const { crashable } = require('./utils/crash.js');
 const { SYNC_STORAGE } = require('../lib/sync.js');
 const { nodesFrom } = require('./utils/pages.js');
+const { recordProof } = require('../lib/record-auth.js');
+const { keySigner } = require('../lib/keys.js');
 
 const rules = [{ read: true, write: true, delete: true }];
 const schema = { entities: { Document: { strategy: 'versioned' } } };
@@ -439,7 +441,8 @@ const keyframes = new Map();
 const cutKeyframe = async (offer, parent, depth, count, cut = parent) => {
   const data = { present: true, value: { count } };
   const parents = [parent];
-  const node = { kind: 'snapshot', schema: 1, parents, depth, data };
+  const { schema } = offer;
+  const node = { kind: 'snapshot', schema, parents, depth, data };
   const hash = await revisionId(offer, node);
   const message = { ...offer, heads: [hash] };
   message.revision = await logicalRevision(message);
@@ -455,6 +458,13 @@ const cutKeyframe = async (offer, parent, depth, count, cut = parent) => {
     return { nodes, cursor: null, depth: null };
   };
   return { hash, message, revisionNodes };
+};
+
+// The proof a peer has beside an offer, made by a signer both trust
+const proofOf = (message, signer) => {
+  const plan = { origin: 'local' };
+  const options = { signer: keySigner(signer) };
+  return recordProof(message, { sign: 'required' }, null, plan, options);
 };
 
 test('a received cut leaves the stored history in place', async (t) => {
@@ -1115,6 +1125,342 @@ test('a head sent again below a keyframe keeps its history', async (t) => {
     await db.retain();
     assert.equal((await db.describeHistory(id)).order.length, 9);
   }
+});
+
+// A record of four revisions with two heads: another child of the fourth, and
+// a keyframe whose parent, the fifth, only the twin holds
+const awaited = async (db, twin) => {
+  const { id, offer } = await gapped(db);
+  await moveAll(db, twin);
+  await twin.update(id, { count: 4 });
+  const [next] = await twin.heads(id);
+  const other = await cutKeyframe(offer, offer.heads[0], 4, 77, null);
+  await receiveNext(db, other);
+  const above = await cutKeyframe(offer, next, 5, 5);
+  await receiveNext(db, above);
+  return { id, next, above, heads: [other.hash, above.hash].sort() };
+};
+
+test('a revision received below a keyframe is stored', async (t) => {
+  for (const retention of ['full', 'bounded']) {
+    const bounds = retention === 'bounded' ? { count: 100 } : undefined;
+    const Document = { strategy: 'versioned', retention, bounds };
+    const options = { memory: true, schema: { entities: { Document } } };
+    const db = await open(options);
+    const alone = await open(options);
+    const twin = (await setup()).storage;
+    const fresh = (await setup()).storage;
+    const all = [db, alone, twin, fresh];
+    t.after(() => Promise.all(all.map((each) => each.close())));
+    const { id, next, above, heads } = await awaited(db, twin);
+    assert.equal((await db.merge(id, ...heads)).reason, 'missing');
+    // The revision arrives and changes no head
+    await moveAll(twin, db);
+    assert.deepEqual(await db.heads(id), heads);
+    const { order, incomplete } = await db.describeHistory(id);
+    assert.equal(order.length, 7, retention);
+    assert.ok(order.includes(next));
+    assert.equal(incomplete, false);
+    // The heads have their base now, and the history travels whole
+    assert.equal((await db.merge(id, ...heads)).reason, 'conflict');
+    await moveAll(db, fresh);
+    assert.deepEqual((await fresh.describeHistory(id)).order, order);
+    await db.retain();
+    assert.equal((await db.describeHistory(id)).order.length, 7);
+    // A replica that took the keyframe alone gets all that is below it
+    await receiveNext(alone, above);
+    await moveAll(twin, alone);
+    assert.deepEqual(await alone.heads(id), [above.hash]);
+    assert.equal((await alone.describeHistory(id)).order.length, 6);
+    assert.deepEqual(await alone.get(id), { count: 5 });
+  }
+});
+
+test('history below a keyframe upgrades no record', async (t) => {
+  const schemaOf = (version) => ({
+    entities: { Document: { strategy: 'versioned', version } },
+  });
+  const raw = createMemoryFiles();
+  const files = { ...raw, close: async () => {} };
+  const source = (await setup()).storage;
+  const { id, offer } = await gapped(source);
+  await source.close();
+  // A keyframe of the first schema on a revision that claims the second
+  const [parent] = offer.heads;
+  const next = await cutKeyframe({ ...offer, schema: 2 }, parent, 4, 4);
+  const above = await cutKeyframe(offer, next.hash, 5, 5);
+  const first = await open({ files, schema: schemaOf(1) });
+  await receiveNext(first, above);
+  await first.close();
+  const db = await open({ files: { ...raw }, schema: schemaOf(2) });
+  t.after(() => db.close());
+  const refused = { code: 'ESCHEMA', message: /upgrade required/ };
+  await assert.rejects(receiveNext(db, next), refused);
+  assert.equal((await db.metadata(id)).schema, 1);
+  await assert.rejects(db.update(id, { count: 6 }), { code: 'ESCHEMA' });
+  const transform = (data) => data;
+  await db.upgrade('Document', { from: 1, to: 2, transform });
+  await receiveNext(db, next);
+  const { order } = await db.describeHistory(id);
+  assert.equal(order.length, 3);
+  assert.ok(order.includes(next.hash));
+});
+
+// Every way a revision comes below heads of the first schema: with a proof,
+// and beside the parent that it replaces as a head
+test('no import gives an old value the new schema', async (t) => {
+  const keys = await generateKeys('sign');
+  const signer = { keyId: 'alice', ...keys };
+  const resolveSigner = () => keys.publicKey;
+  const schemaOf = (version) => ({
+    entities: { Document: { strategy: 'versioned', version } },
+  });
+  const source = (await setup()).storage;
+  const { id, offer } = await gapped(source);
+  await source.close();
+  const parent = await cutKeyframe(offer, 'f'.repeat(64), 3, 3);
+  const next = await cutKeyframe({ ...offer, schema: 2 }, parent.hash, 4, 4);
+  const above = await cutKeyframe(offer, next.hash, 5, 5);
+  for (const isBeside of [false, true]) {
+    for (const isSigned of [false, true]) {
+      const raw = createMemoryFiles();
+      const files = { ...raw, close: async () => {} };
+      const options = { signer, resolveSigner };
+      const first = await open({ ...options, files, schema: schemaOf(1) });
+      if (isBeside) await receiveNext(first, parent);
+      await receiveNext(first, above);
+      const heads = await first.heads(id);
+      assert.equal(heads.length, isBeside ? 2 : 1);
+      await first.close();
+      const db = await open({ ...options, files: raw, schema: schemaOf(2) });
+      t.after(() => db.close());
+      const message = { ...next.message };
+      if (isSigned) message.proof = await proofOf(message, signer);
+      const { seq } = await db.metadata(id);
+      await assert.rejects(receiveNext(db, { ...next, message }), {
+        code: 'ESCHEMA',
+      });
+      const meta = await db.metadata(id);
+      assert.deepEqual([meta.schema, meta.seq], [1, seq]);
+      assert.deepEqual(meta.heads, heads);
+      if (isBeside) continue;
+      const transform = ({ count }) => ({ count, isNew: true });
+      const step = { from: 1, to: 2, transform };
+      assert.equal(await db.upgrade('Document', step), 1);
+      assert.deepEqual(await db.get(id), { count: 5, isNew: true });
+    }
+  }
+});
+
+test('a revision that waited for an upgrade is asked for again', async (t) => {
+  const schemaOf = (version) => ({
+    entities: { Document: { strategy: 'versioned', version } },
+  });
+  const seed = (await setup()).storage;
+  const { id, offer } = await gapped(seed);
+  await seed.close();
+  const root = await cutKeyframe({ ...offer, schema: 2 }, 'f'.repeat(64), 4, 4);
+  const above = await cutKeyframe(offer, root.hash, 5, 5);
+  const raw = createMemoryFiles();
+  const files = { ...raw, close: async () => {} };
+  const first = await open({ files, schema: schemaOf(1) });
+  await receiveNext(first, above);
+  await first.close();
+  const db = await open({ files: raw, schema: schemaOf(2) });
+  const peer = await open({ memory: true, schema: schemaOf(2) });
+  await receiveNext(peer, root);
+  const { units, permissions, service } = serveStorage(peer);
+  t.after(async () => {
+    await service.close();
+    await Promise.all([db.close(), peer.close()]);
+  });
+  // The receiver may only read there, so the source never changes
+  const reading = [{ read: true }];
+  const access = Permissions.local(rules);
+  const exchange = async () => {
+    const socket = new Connection(units);
+    const token = permissions.grant(reading);
+    socket.open();
+    await db.sync.attach(socket, { access, token, mode: 'manual' });
+    await db.sync.sync().catch(() => {});
+    await db.sync.detach();
+  };
+  await exchange();
+  const { items } = await db.sync.refused({ direction: 'pull' });
+  assert.deepEqual(
+    items.map((item) => item.id),
+    [id],
+  );
+  assert.deepEqual((await db.describeHistory(id)).order, [above.hash]);
+  const transform = (data) => data;
+  await db.upgrade('Document', { from: 1, to: 2, transform });
+  await exchange();
+  const { order } = await db.describeHistory(id);
+  assert.ok(order.includes(root.hash));
+  const left = await db.sync.refused({ direction: 'pull' });
+  assert.deepEqual(left.items, []);
+});
+
+// What the storage holds and tells of one record
+const stateOf = async (db, id) => {
+  const { heads, revision, seq, proof } = await db.metadata(id);
+  const { order } = await db.describeHistory(id);
+  const cuts = await db[SYNC_STORAGE].records.boundaries(id);
+  return { heads, revision, seq, proof, order, cuts };
+};
+
+test('an offer sent again below a keyframe commits nothing', async (t) => {
+  const keys = await generateKeys('sign');
+  const signer = { keyId: 'alice', ...keys };
+  const policies = [
+    { retention: 'full' },
+    { retention: 'compact' },
+    { retention: 'bounded', bounds: { count: 1 } },
+    { retention: 'bounded', bounds: { count: 2 } },
+    { retention: 'bounded', bounds: { count: 100 } },
+    { retention: 'bounded', bounds: { age: 3600000 } },
+  ];
+  for (const isSigned of [false, true]) {
+    for (const policy of policies) {
+      for (const isCompeting of [false, true]) {
+        const label = JSON.stringify([isSigned, policy, isCompeting]);
+        const Document = { strategy: 'versioned', ...policy };
+        if (isSigned) Document.sign = 'required';
+        const options = { memory: true, schema: { entities: { Document } } };
+        if (isSigned) options.signer = signer;
+        const db = await open(options);
+        t.after(() => db.close());
+        const source = (await setup()).storage;
+        const { id, offer } = await gapped(source);
+        await source.close();
+        const proved = async (made) => {
+          if (!isSigned) return made;
+          const proof = await proofOf(made.message, signer);
+          return { ...made, message: { ...made.message, proof } };
+        };
+        const low = await cutKeyframe(offer, 'f'.repeat(64), 3, 3);
+        const next = await cutKeyframe(offer, low.hash, 4, 4, null);
+        const above = await cutKeyframe(offer, next.hash, 5, 5);
+        const beside = await cutKeyframe(offer, 'e'.repeat(64), 9, 9);
+        await receiveNext(db, await proved(above));
+        if (isCompeting) {
+          const heads = [above.hash, beside.hash].sort();
+          const message = { ...offer, heads };
+          message.revision = await logicalRevision(message);
+          const made = [above, beside].map(({ hash }) => keyframes.get(hash));
+          made.sort((a, b) => b.node.depth - a.node.depth);
+          const revisionNodes = async (offered, cursor, { known }) => ({
+            nodes: made.filter(({ hash }) => !known.includes(hash)),
+            cursor: null,
+            depth: null,
+          });
+          await receiveNext(db, await proved({ message, revisionNodes }));
+        }
+        const before = await stateOf(db, id);
+        assert.equal(before.heads.length, isCompeting ? 2 : 1, label);
+        const events = [];
+        db.on('change', () => events.push('change'));
+        db.on('conflict', () => events.push('conflict'));
+        const older = await proved(next);
+        await receiveNext(db, older);
+        const once = await stateOf(db, id);
+        const { count = 100 } = policy.bounds ?? {};
+        const levels = policy.retention === 'compact' ? 1 : count;
+        const isStored = levels > 1;
+        assert.equal(once.order.includes(next.hash), isStored, label);
+        assert.equal(once.order.includes(low.hash), levels > 2, label);
+        assert.deepEqual(once.heads, before.heads, label);
+        assert.deepEqual(once.proof, before.proof, label);
+        assert.equal(once.seq, before.seq + (isStored ? 1 : 0), label);
+        if (!isStored) assert.deepEqual(once, before, label);
+        const expected = isCompeting ? ['change', 'conflict'] : ['change'];
+        assert.deepEqual(events, isStored ? expected : [], label);
+        // Also when the peer ignores that the revisions are held already
+        const { hash } = next;
+        const nodes = [hash, low.hash].map((name) => keyframes.get(name));
+        const page = { nodes, cursor: null, depth: null };
+        const rude = { ...older, revisionNodes: async () => page };
+        for (const again of [older, rude, older, rude]) {
+          await receiveNext(db, again).catch(({ code }) => {
+            assert.equal(code, 'EPROTOCOL', `${label} ${hash}`);
+          });
+          await db.retain();
+          assert.deepEqual(await stateOf(db, id), once, label);
+        }
+        assert.equal(events.length, isStored ? expected.length : 0, label);
+        assert.equal((await db.validate()).valid, true, label);
+      }
+    }
+  }
+});
+
+test('a revision below a keyframe comes whole or not at all', async (t) => {
+  const first = await crashable();
+  const db = await open({ files: first.files, schema });
+  const twin = (await setup()).storage;
+  t.after(() => twin.close());
+  const { id, next, heads } = await awaited(db, twin);
+  const seed = new Map(first.disk);
+  first.crashAfter();
+  await moveAll(twin, db);
+  const steps = first.changes.length;
+  await db.close();
+  assert.ok(steps > 4);
+  for (let step = 0; step < steps; step++) {
+    const run = await crashable(seed);
+    const storage = await open({ files: run.files, schema });
+    run.crashAfter(step);
+    await moveAll(twin, storage).catch(() => {});
+    run.crashAfter();
+    await storage.close().catch(() => {});
+    const { files } = await crashable(run.disk);
+    const reopened = await open({ files, schema });
+    t.after(() => reopened.close());
+    const stored = async () => {
+      const { order, incomplete } = await reopened.describeHistory(id);
+      assert.equal(incomplete, false, `step ${step}`);
+      assert.deepEqual(await reopened.heads(id), heads, `step ${step}`);
+      const names = await files.list(nodeFolder(id));
+      const kept = names.filter((name) => /^[0-9a-f]{64}\./.test(name));
+      const expected = order.map((hash) => `${hash}.json`).sort();
+      assert.deepEqual(kept.sort(), expected, `step ${step}`);
+      return order;
+    };
+    const order = await stored();
+    assert.equal(order.length, order.includes(next) ? 7 : 6, `step ${step}`);
+    await moveAll(twin, reopened);
+    assert.equal((await stored()).length, 7, `step ${step}`);
+  }
+});
+
+test('history received below a signed keyframe keeps its proof', async (t) => {
+  const keys = await generateKeys('sign');
+  const signer = { keyId: 'alice', ...keys };
+  const access = Permissions.local(rules);
+  const open$ = (retention) => {
+    const Document = { strategy: 'versioned', sign: 'required', retention };
+    return open({ memory: true, signer, schema: { entities: { Document } } });
+  };
+  const source = await open$('full');
+  const compact = await open$('compact');
+  const db = await open$('full');
+  t.after(() => Promise.all([source, compact, db].map((each) => each.close())));
+  const id = await source.insert({ count: 0 }, { entity: 'Document' });
+  for (let count = 1; count < 4; count++) await source.update(id, { count });
+  await moveAll(source, compact);
+  await compact.set(id, { text: 'x'.repeat(300) });
+  await compact.compact(id);
+  await moveAll(compact, db);
+  const { proof } = await db.metadata(id);
+  assert.equal((await db.describeHistory(id)).order.length, 1);
+  // The offer is signed for another head: nothing of it is refused
+  const { records } = await source.sync.exportPage(null, { access });
+  const revisionNodes = nodesFrom(source, access);
+  const refuse = (record, error) => assert.fail(error);
+  await db.sync.importPage(records, { access, revisionNodes, refuse });
+  assert.equal((await db.describeHistory(id)).order.length, 5);
+  assert.deepEqual((await db.metadata(id)).proof, proof);
+  assert.equal((await db.validate()).valid, true);
 });
 
 test('a change made again on older parents is no new head', async (t) => {

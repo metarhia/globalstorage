@@ -10,6 +10,7 @@ const { open, createMemoryFiles, Permissions } = require('..');
 const { logicalRevision } = require('../lib/records.js');
 const { revisionId } = require('../lib/revisions.js');
 const { isDigest } = require('../lib/format.js');
+const { TEMP_PREFIX } = require('../lib/fsi-common.js');
 const { nodeFolder } = require('./utils/layout.js');
 const { useTemp } = require('./utils/temp.js');
 const { openFiles } = require('../lib/fsi-node.js');
@@ -468,9 +469,10 @@ test('an interrupted publication is repaired from its list', async (t) => {
   assert.deepEqual((await storedNodes(raw, id)).sort(), order.toSorted());
 });
 
-// A linear history of keyframes the exporter serves page by page
-const chainOffer = async (t, count, valueOf, isDelta = false) => {
-  const { offer } = await source(t, 0);
+// A linear history of keyframes the exporter serves page by page, of a new
+// record or of the one that `like` offers
+const chainOffer = async (t, count, valueOf, isDelta = false, like = null) => {
+  const { offer } = like === null ? await source(t, 0) : like;
   const identity = { id: offer.id, entity: offer.entity, scope: offer.scope };
   const items = [];
   let parent = null;
@@ -536,6 +538,64 @@ const checkImported = async (t, count, valueOf) => {
 
 test('a history past 16384 revisions imports with its page', async (t) => {
   await checkImported(t, 16500, (depth) => depth);
+});
+
+test('a compaction during a long publication starts it again', async (t) => {
+  // Two histories of one record without a common revision: the walk of the
+  // second passes the first and is longer than two blocks
+  const length = 4200;
+  const held = await chainOffer(t, length, (depth) => depth);
+  const side = await chainOffer(t, length, (depth) => -1 - depth, false, held);
+  const { db, files } = await receiver(t);
+  const { id } = held.offer;
+  await db.sync.importPage([held.offer], { access, ...held });
+  // The deepest states are checked first, with half of the walk to come
+  let compaction = null;
+  const validate = async () => {
+    compaction ??= db.compact(id);
+    await compaction;
+    return true;
+  };
+  const grant = Permissions.local(rules, { validate });
+  await db.sync.importPage([side.offer], { access: grant, ...side });
+  assert.equal((await compaction).removed, length - 1);
+  const heads = [held.offer.heads[0], side.offer.heads[0]].sort();
+  assert.deepEqual(await db.heads(id), heads);
+  assert.equal((await storedNodes(files, id)).length, length + 1);
+  assert.deepEqual(await stagedNames(files), []);
+});
+
+test('a change on an old revision passes a long history once', async (t) => {
+  const length = 4200;
+  const long = await chainOffer(t, length, (depth) => depth);
+  const raw = createMemoryFiles();
+  let reads = 0;
+  const files = {
+    ...raw,
+    read(folder, name) {
+      if (folder.startsWith('revisions/')) reads++;
+      return raw.read(folder, name);
+    },
+  };
+  const db = await open({ files, schema });
+  const peer = await open({ memory: true, schema });
+  t.after(() => Promise.all([db.close(), peer.close()]));
+  const { offer } = long;
+  await db.sync.importPage([offer], { access, ...long });
+  // A device that has seen the first revision alone makes a change
+  const page = await long.revisionNodes(offer, String(length - 1));
+  const old = { ...offer, heads: [page.nodes[0].hash] };
+  old.revision = await logicalRevision(old);
+  await peer.sync.importPage([old], { access, revisionNodes: () => page });
+  await peer.update(offer.id, { n: -1 });
+  const { records } = await peer.sync.exportPage(null, { access });
+  reads = 0;
+  const revisionNodes = nodesFrom(peer, access);
+  await db.sync.importPage(records, { access, revisionNodes });
+  assert.equal((await db.heads(offer.id)).length, 2);
+  // One pass for the request and one for the publication, then a search
+  // for the base of the two heads, which gives up
+  assert.ok(reads < 3 * length, `${reads} revision reads`);
 });
 
 test('a history past 64 MiB imports with its page', async (t) => {
@@ -836,6 +896,21 @@ test('a sweep that cannot remove a file reports it and opens', async (t) => {
   const clean = await open({ files: raw, schema });
   t.after(() => clean.close());
   assert.deepEqual(await raw.list('staging'), []);
+});
+
+test('an open removes what a cut staging write left', async (t) => {
+  const root = await useTemp(t);
+  const staging = path.join(root, 'staging');
+  await fsp.mkdir(staging, { recursive: true });
+  // A body staged whole, and one whose write stopped before its rename
+  const stage = crypto.randomUUID();
+  const body = `${stage}.${'a'.repeat(64)}.json`;
+  await fsp.writeFile(path.join(staging, body), '{}');
+  const partial = `${TEMP_PREFIX}${crypto.randomUUID()}`;
+  await fsp.writeFile(path.join(staging, partial), '{"node":');
+  const db = await open({ path: root, schema });
+  t.after(() => db.close());
+  assert.deepEqual(await fsp.readdir(staging), []);
 });
 
 test('lists of interrupted publications go with the next commit', async (t) => {

@@ -817,6 +817,25 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   not answer, and tell its late answer
 - Name the stream of an upload in its `writeRanges` call, so that a worker
   between a tab and the node can route it
+- Store a revision that arrives below a held keyframe also when the heads
+  stay as they are; it was dropped, so a `full` replica never got it and its
+  heads stayed without a merge base. The record is committed again with the
+  same heads and value: `seq` grows by one, the journal gets an entry, and
+  there is one more `change` event, with competing heads also a `conflict`
+  event. Revisions that `compact` or `bounded` would cut again at once are not
+  taken and commit nothing. A signed offer for older heads of an unsigned
+  record is no longer refused with `EACCESS`; its proof is not taken
+- Refuse with `ESCHEMA` an import that would leave a record without a head of
+  the current schema version: the record took the new version with a value
+  that no `upgrade` had transformed. The refused record is asked for again by
+  a later session
+- Start the publication of an import again when a compaction removes a
+  revision that its walk has still to read; a walk of more than 8,192 steps
+  failed the page with `ECONFLICT` ('Revision history changed')
+- Remove the temporary file that a crash inside a staging write leaves in
+  `staging/` at the next open, with the rest of the staging
+- Pass the local history once when an import publishes: a walk of more than
+  4,096 steps was made up to three more times, also for one new revision
 
 ## Local-first implementation
 

@@ -1425,11 +1425,16 @@ The receiver requests missing ancestors in bounded batches, using an opaque
 continuation for each subsequent batch. It stops at revisions already in its
 published history. A keyframe whose sender compacted its parent away keeps
 that cut only on a receiver without the parent in its own history: what a
-replica stores leaves by its own retention alone. The depth of a keyframe
-without its parent is a claim of its sender. When a replica holds both and the
-depths do not follow one another, the keyframe is not linked to that parent on
-any replica: it stands for a history of its own, and the two stay competing
-heads.
+replica stores leaves by its own retention alone. When the parent arrives
+later, it is stored below the keyframe with what came with it and the cut ends,
+also when no head changes: the record is then committed again with the same
+heads and revision. A `compact` or `bounded` replica does not take what its
+retention would cut again at once. A record whose heads would all stay on an
+earlier schema version refuses the import with `ESCHEMA`; after `upgrade`, a
+later session asks for it again. The depth of a keyframe without its parent is
+a claim of its sender. When a replica holds both and the depths do not follow
+one another, the keyframe is not linked to that parent on any replica: it
+stands for a history of its own, and the two stay competing heads.
 
 A keyframe can also name a revision that this replica would make only later:
 another device made the same change and went on, or a writer foresaw it. That
@@ -1480,9 +1485,8 @@ publishes, fails, is replaced by a new offer of its grant, waits longer than
 whole, or the grant ends. The timeout of the pusher's calls bounds a page as
 well, so clients on slow links need a longer one there too. An offer over a
 limit takes the place of the import that waited longest, whose pusher starts
-that record again in its next cycle; staging has no budget of its own beyond
-the storage quota; and on Node.js a crash inside a staging write can leave a
-`.partial-` temporary file in `staging/`, which no sweep removes.
+that record again in its next cycle; and staging has no budget of its own
+beyond the storage quota.
 A network session performs this exchange automatically. When copying a page
 directly between stores, use the exporting grant for the revision resolver.
 
