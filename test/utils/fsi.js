@@ -82,6 +82,10 @@ const runFsiTests = async (t, open, partSize = Infinity) => {
         'a.json',
         'b.json',
       ]);
+      // What a write cut short left is named on request, to be removed
+      await files.write('x/y', '.partial-1', '{');
+      const names = await files.list('x/y', { temporary: true });
+      assert.deepEqual(names.toSorted(), ['.partial-1', 'a.json', 'b.json']);
     },
   );
 

@@ -225,7 +225,12 @@ export interface FileSystem {
     names: ReadonlyArray<readonly [from: string, to: string]>,
     options?: { signal?: AbortSignal },
   ): Promise<void>;
-  list(folder: string): Promise<string[]>;
+  /**
+   * Names of the files in a folder. With `temporary`, also the files that a
+   * write cut short left under a temporary name (`.partial-` and a UUID), so
+   * that the caller can remove them.
+   */
+  list(folder: string, options?: { temporary?: boolean }): Promise<string[]>;
   /**
    * Direct children of a folder (the root when omitted), one directory read
    * and no lock. A file reports the size seen by the file system and the disk

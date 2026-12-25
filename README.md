@@ -85,6 +85,10 @@ source, so a crash can leave a file at both names, or its source beside an
 empty target, never at neither; a write that fails removes a target it
 created.
 Revision imports publish their staged nodes through `move`.
+`list(folder)` gives the names of the files. A file system that writes under
+temporary names of its own leaves them out, and lists them as well when it is
+called as `list(folder, { temporary: true })`: the storage finds in this way
+what a stopped process left. One that writes in place ignores the option.
 
 ## Browser and server ownership
 

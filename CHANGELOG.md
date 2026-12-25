@@ -856,6 +856,21 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   application's own: a `TypeError` names the missing one at its first use, in
   synchronization, entry lists and contracts. Entry lists took an object
   without them for one that has no filter and showed every entry
+- Hash texts of up to 4 KiB with `node:crypto` in Node.js: a WebCrypto digest
+  takes a round trip to the thread pool. The digests are the same
+- Read a data key once for a page of an encrypted list, a path of its entries
+  or an append, instead of once for each entry. A lock still stops the call at
+  the next entry; a key removed meanwhile is noticed by the next call
+- Write an encrypted file in portions of 4 MiB while it grows, instead of
+  1 MiB: each portion waits for the disk three times. An append then holds up
+  to 4 MiB of sealed bytes; overwrites keep portions of 1 MiB
+- Wait less for the disk: an eviction and the cleanup of a received history
+  flush their folder once, the bodies of a received page and the pages of the
+  disk index are written and removed up to 16 at a time. A stopped process
+  may leave more temporary files, so the disk index now removes them when it
+  opens behind the journal or is built again
+- Add the option `temporary` to `files.list`: a files implementation that
+  writes under temporary names lists them with it
 - Store a record as the canonical text of its state, which the write has
   already made for the checksum: its fields go in alphabetical order
 - Leave a contract call undecided when a lock stops it while it reads a file,

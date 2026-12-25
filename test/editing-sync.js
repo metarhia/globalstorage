@@ -425,8 +425,9 @@ test('a stale recovery marks the conflicts it leaves', async (t) => {
 test('a silent uplink delays no session and no save', async (t) => {
   const server = await hub(t);
   const heard = [];
+  const second = Promise.withResolvers();
   server.units.globalstorage.editing = (args) => {
-    heard.push(args);
+    if (heard.push(args) === 2) second.resolve('heard');
     return new Promise(() => {});
   };
   const phone = await openStorage(t);
@@ -442,7 +443,7 @@ test('a silent uplink delays no session and no save', async (t) => {
   view.title = 'b';
   assert.notEqual(await Promise.race([view.save(), late()]), 'late');
   assert.deepEqual(await phone.get(id), { title: 'b' });
-  assert.ok(heard.length >= 2);
+  assert.equal(await Promise.race([second.promise, late()]), 'heard');
   view.dispose();
   assert.equal(await Promise.race([session.release(), late()]), true);
 });

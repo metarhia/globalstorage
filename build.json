@@ -1,12 +1,12 @@
 {
   "order": [
+    "sha256-wasm.js",
+    "sha256-browser.js",
     "format.js",
     "fsi-common.js",
     "fsi-memory.js",
     "root-ownership.js",
     "fsi-browser.js",
-    "sha256-wasm.js",
-    "sha256-browser.js",
     "clock-browser.js",
     "crdt.js",
     "revisions.js",
