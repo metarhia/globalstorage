@@ -66,6 +66,7 @@ test('contract routes answer 423 at once while locked', async (t) => {
   await assert.rejects(evidence, locked);
   await remote.keys.unlock(unlockKey);
   const done = await local.sync.invokeContract({ contract, target, input: 1 });
+  assert.match(done.blinding, /^[0-9a-f]{32}$/);
   assert.equal(done.target, target);
   assert.deepEqual(await remote.get(target), { count: 2 });
   await remote.keys.lock();

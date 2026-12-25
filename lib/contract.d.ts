@@ -41,7 +41,10 @@ export interface InvocationEvidence {
   invocation: string;
   target: string;
   observed: ObservedRead[];
+  /** The digest of the output mixed with the blinding value of the call. */
   result: string;
+  /** The blinding value under the data key of an encrypted target. */
+  blinding: { version: number; frame: string } | null;
   status: 'ok';
 }
 export interface ExecuteOptions<I> extends ReaderOptions {
@@ -72,14 +75,21 @@ export interface InvocationReference {
   invocation: string;
   revision: string;
   entry: { seq: number; hash: string };
+  /**
+   * 32 hex digits that a check of the output needs, as the caller got them.
+   * They let their holder test guesses of the output: keep them with it.
+   */
+  blinding?: string;
 }
 /**
  * The call's entry with its content and its proof by the newest closed
- * period; `pending` until a period covers it.
+ * period; `pending` until a period covers it. `blinding` is the value for
+ * the output of an encrypted target, null for another target.
  */
 export interface InvocationPacket {
   entry: LogEntry;
   proof: EntryProof;
+  blinding?: string | null;
 }
 export type EvidenceResponse = InvocationPacket | { pending: true };
 export interface ContractAuthorization {
@@ -96,7 +106,9 @@ export class SmartContract<I = unknown, O = unknown> {
   readonly hash: string;
   /**
    * The packet's entry names the reference and, given `output`, its result,
-   * and its proof checks with the node's key or a trusted record.
+   * and its proof checks with the node's key or a trusted record. An output
+   * is checked with the `blinding` of the reference or of the packet, and
+   * is not confirmed without one.
    */
   static verifyEvidence(
     packet: EvidenceResponse,
@@ -133,5 +145,6 @@ export class SmartContract<I = unknown, O = unknown> {
     revision: string;
     entry: { seq: number; hash: string };
     evidence: InvocationEvidence;
+    blinding: string;
   }>;
 }

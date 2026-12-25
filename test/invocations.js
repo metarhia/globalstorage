@@ -72,12 +72,17 @@ test('a contract entry follows the target commit', async (t) => {
   assert.equal(entry.content.status, 'ok');
   assert.equal(entry.content.revision, done.revision);
   assert.equal(entry.content.result, done.evidence.result);
+  // Readers of a target without encryption get the blinding value from the
+  // caller alone
+  assert.equal(entry.content.blinding, null);
+  assert.match(done.blinding, /^[0-9a-f]{32}$/);
   const reference = {
     target,
     contract: hash,
     invocation: done.evidence.invocation,
     revision: done.revision,
     entry: done.entry,
+    blinding: done.blinding,
   };
   const access = {
     signal: new AbortController().signal,
@@ -90,7 +95,7 @@ test('a contract entry follows the target commit', async (t) => {
     readRecord: (id) => storage.readRecord(id),
     metadata: (id) => storage.metadata(id),
   };
-  const { entry: named, ...request } = reference;
+  const { entry: named, blinding, ...request } = reference;
   assert.equal(named.seq, entry.seq);
   const ask = () =>
     remoteEvidence(storage, request, {
@@ -110,6 +115,13 @@ test('a contract entry follows the target commit', async (t) => {
     SmartContract.verifyEvidence(value, ref, issuer, out);
   assert.equal(await check(packet), true);
   assert.equal(await check(packet, reference, { count: 4 }), false);
+  assert.equal(packet.blinding, null);
+  const unknown = { ...reference, blinding: undefined };
+  assert.equal(await check(packet, unknown), false);
+  const [first] = blinding;
+  const last = first === '0' ? '1' : '0';
+  const wrong = { ...reference, blinding: last + blinding.slice(1) };
+  assert.equal(await check(packet, wrong), false);
   const revision = '0'.repeat(64);
   assert.equal(await check(packet, { ...reference, revision }), false);
   const forged = structuredClone(packet);
@@ -221,4 +233,77 @@ test('evidence needs the right to read what the call read', async (t) => {
   const wide = [...narrow, { scope: 'other', read: true }];
   const { entry } = await ask(wide);
   assert.ok(entry.content.observed.some(([id]) => id === source));
+});
+
+test('the digest of an output does not confirm a guess', async (t) => {
+  const keys = await generateKeys('sign');
+  const clock = { time: T0 };
+  const now = () => clock.time;
+  const files = createMemoryFiles();
+  const written = [];
+  const { write } = files;
+  files.write = (folder, name, text, options) => {
+    written.push(text);
+    return write(folder, name, text, options);
+  };
+  const entities = { Vote: { encrypt: 'data' } };
+  const storage = await open({
+    files,
+    schema: { entities },
+    signer: { keyId: 'node', ...keys },
+    periods: { node: 'node-1' },
+    now,
+    elapsed: now,
+  });
+  t.after(() => storage.close());
+  await storage.periods.advance();
+  await storage.keys.loadOrCreate('data', 'data');
+  const target = await storage.insert({ yes: false }, { entity: 'Vote' });
+  const definition = { name: 'vote', version: 1 };
+  const vote = async (reader, input) => ({ yes: input });
+  const hash = await SmartContract.save(storage, vote, definition);
+  const contract = await SmartContract.load(storage, hash);
+  const calls = [];
+  for (let i = 0; i < 2; i++) {
+    calls.push(await contract.execute(storage, { target, input: true }));
+  }
+  const log = storage.invocations(hash);
+  const { entries } = await log.read();
+  assert.notEqual(entries[0].content.result, entries[1].content.result);
+  for (const { blinding, evidence } of calls) {
+    const entry = await log.find(evidence.invocation);
+    const { content } = entry;
+    assert.deepEqual(content, { ...evidence, revision: content.revision });
+    // Neither the list nor any other file has the value in clear
+    assert.ok(!JSON.stringify(entry).includes(blinding));
+    assert.ok(!written.some((text) => text.includes(blinding)));
+  }
+  clock.time = T0 + 2 * STEP;
+  await storage.periods.advance();
+  // Who may read the target gets the value with the evidence
+  const [, done] = calls;
+  const { invocation } = done.evidence;
+  const { revision, entry, blinding } = done;
+  const request = { contract: hash, target, invocation, revision };
+  const access = Permissions.local([{ read: true }]);
+  const packet = await remoteEvidence(storage, request, {
+    authorize: () => true,
+    context: {},
+    access,
+    immediate: {
+      readRecord: (id) => storage.readRecord(id),
+      metadata: (id) => storage.metadata(id),
+    },
+    signal: access.signal,
+  });
+  assert.equal(packet.blinding, blinding);
+  const reference = { ...request, entry };
+  const issuer = { publicKey: keys.publicKey };
+  const check = (value, output) =>
+    SmartContract.verifyEvidence(value, reference, issuer, output);
+  assert.equal(await check(packet, { yes: true }), true);
+  assert.equal(await check(packet, { yes: false }), false);
+  const { entry: proven, proof } = packet;
+  assert.equal(await check({ entry: proven, proof }), true);
+  assert.equal(await check({ entry: proven, proof }, { yes: true }), false);
 });

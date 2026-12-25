@@ -22047,6 +22047,8 @@ class PeriodChain {
 // contract.js
 
 const CONTRACT_DOMAIN = 'gs:contract:1';
+const OUTPUT_DOMAIN = 'gs:contract:output:1';
+const BLINDING_DOMAIN = 'gs:contract:blinding:1';
 const CONTRACT_ENTITY = 'contract';
 const CONTRACT_TYPE = 'contract';
 const CONTRACT_MAX_READS = 64;
@@ -22126,6 +22128,41 @@ const commitFailure = async (storage, evidence, error) => {
   }
 };
 
+// The digest of a call's output is in a list that others than the readers of
+// the target may read. Mixed with a random value, a short output cannot be
+// guessed from it. `text` is the canonical output
+const outputDigest = (blinding, text) =>
+  digestText(OUTPUT_DOMAIN, `${blinding}\n${text}`);
+
+const blindingContext = (content, version) => ({
+  domain: BLINDING_DOMAIN,
+  contract: content.contract,
+  invocation: content.invocation,
+  target: content.target,
+  version,
+});
+
+// The blinding value as the entry of the call keeps it: under the data key
+// of an encrypted target, so its readers can check the output later, or null
+// for another target, whose readers have it only from the caller
+const sealBlinding = async (keys, encrypt, content, blinding) => {
+  if (!encrypt) return null;
+  const key = await loadRecordKey(keys, encrypt);
+  const { version } = key;
+  const context = blindingContext(content, version);
+  const seal = (named) => sealText(named.secretKey, blinding, context);
+  const frame = await keys.use(key, seal);
+  return { version, frame };
+};
+
+const openBlinding = async (keys, encrypt, content) => {
+  if (!encrypt || content.blinding === null) return null;
+  const { version, frame } = content.blinding;
+  const key = await loadRecordKey(keys, encrypt, version);
+  const context = blindingContext(content, version);
+  return keys.use(key, (named) => openText(named.secretKey, frame, context));
+};
+
 const REFERENCE_KEYS = ['contract', 'target', 'invocation', 'revision'];
 
 // The call's entry names what the reference names, with its result
@@ -22152,8 +22189,10 @@ const invocationEvidence = async (storage, request) => {
     content.target === request.target &&
     content.revision === request.revision;
   if (!isNamed) return null;
+  const { blinding } = CONTRACT_COMMITS.get(storage);
   try {
-    return { entry, proof: await log.prove(entry.seq) };
+    const proof = await log.prove(entry.seq);
+    return { entry, proof, blinding: await blinding(content) };
   } catch (error) {
     if (error?.code === 'ENOTFOUND') return { pending: true };
     throw error;
@@ -22255,14 +22294,17 @@ class SmartContract {
 
   // The call's entry, proven with its content by a record the node signed
   // or the reader trusts (`issuer` as `verifyEntryProof` takes it), names
-  // the reference and, given `output`, its result
+  // the reference and, given `output`, its result. The blinding value of the
+  // output needs no trust: no other pair has the digest of the entry
   static async verifyEvidence(packet, reference, issuer, output) {
     const { entry, proof } = packet ?? {};
     if (!reference || !isInvocationOf(entry, reference)) return false;
     if (proof?.entity !== 'invocations') return false;
     if (proof.scope !== reference.contract) return false;
     if (output !== undefined) {
-      const actual = await digest('gs:record:1', output);
+      const blinding = reference.blinding ?? packet.blinding;
+      if (!isSalt(blinding)) return false;
+      const actual = await outputDigest(blinding, canonical(output));
       if (actual !== entry.content.result) return false;
     }
     const check = await verifyEntryProof(proof, { ...issuer, entry });
@@ -22397,21 +22439,23 @@ class SmartContract {
         throw codedError('EBUSY', 'Pending contract reads');
       }
       const observed = reader.observed;
-      const digested = await digestText('gs:record:1', text);
-      const evidence = { ...base, observed, result: digested, status: 'ok' };
+      const blinding = createSalt();
+      const digested = await outputDigest(blinding, text);
+      const call = { ...base, observed, result: digested, status: 'ok' };
       const commit = {
         id: target,
         entity,
         data: result,
         observed,
-        evidence,
+        evidence: call,
+        blinding,
         signal,
         access,
       };
       signal?.throwIfAborted();
       const commits = CONTRACT_COMMITS.get(operations);
-      const { revision, entry } = await commits.result(commit);
-      return { result, revision, entry, evidence };
+      const { revision, entry, evidence } = await commits.result(commit);
+      return { result, revision, entry, evidence, blinding };
     } catch (error) {
       if (!isUndecided(storage, session, error)) {
         await commitFailure(operations, base, error);
@@ -22504,9 +22548,10 @@ const remoteInvoke = async (storage, request, options) => {
   const operations = { access: scoped, [IMMEDIATE]: immediate };
   const program = await SmartContract.load(storage, contract, operations);
   const call = { ...request, ...operations, signal };
-  const { revision, entry, evidence } = await program.execute(storage, call);
+  const done = await program.execute(storage, call);
+  const { revision, entry, evidence, blinding } = done;
   const { invocation } = evidence;
-  return { target, contract, invocation, revision, entry };
+  return { target, contract, invocation, revision, entry, blinding };
 };
 
 const remoteEvidence = async (storage, request, options) => {
@@ -30360,6 +30405,7 @@ class Storage {
       result: (request) =>
         this.#entry(request.signal, () => this.#commitResult(request)),
       failure: (evidence) => this.#commitFailure(evidence),
+      blinding: (content) => this.#blindingOf(content),
     });
   }
 
@@ -32796,7 +32842,8 @@ class Storage {
   }
 
   async #commitResult(request) {
-    const { id, entity, data, observed, evidence, signal, access } = request;
+    const { id, entity, data, observed, blinding, signal, access } = request;
+    let evidence = null;
     const snapshots = async (authorize) => {
       const reads = [];
       for (const [key, expected] of observed) {
@@ -32879,6 +32926,11 @@ class Storage {
       return await this.#writeValidated(
         async () => {
           await recheck();
+          const { encrypt } = this.entity(entity);
+          const keys = keyAccess(this.#keys);
+          const call = request.evidence;
+          const sealed = await sealBlinding(keys, encrypt, call, blinding);
+          evidence = { ...call, blinding: sealed };
           const options = {
             entity,
             origin: 'contract',
@@ -32892,12 +32944,25 @@ class Storage {
           const { contract, invocation } = evidence;
           const list = this.#invocationList(contract);
           const found = await this.#entries.find(list, invocation);
-          return { revision, entry: entryReference(found) };
+          return { revision, entry: entryReference(found), evidence };
         },
         recheck,
       );
     } finally {
       if (isWatched) this.#records.unwatch(id);
+    }
+  }
+
+  // The blinding value of a call's output, null when its entry keeps none
+  // or the key it was sealed with is gone
+  async #blindingOf(content) {
+    const meta = await this.#records.meta(content.target);
+    const encrypt = meta ? this.entity(meta.entity).encrypt : '';
+    try {
+      return await openBlinding(keyAccess(this.#keys), encrypt, content);
+    } catch (error) {
+      if (error?.code === 'EKEY') return null;
+      throw error;
     }
   }
 

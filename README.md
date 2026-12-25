@@ -1216,12 +1216,26 @@ never names a write that did not commit. This holds for the public API:
 code that loads the library's internal files is trusted like a contract.
 A conflict or a failure of the procedure is an entry with
 `status: 'conflict'` or `'failed'` and no result. `execute` returns `{ result,
-revision, entry, evidence }`, where `entry` is `{ seq, hash }`. Once a record
-covers the entry, the `contractEvidence` route answers `{ entry, proof }`, to
-a caller who may read every record the call read (`EACCESS` otherwise), and
-before that `{ pending: true }`. `SmartContract.verifyEvidence(packet,
-reference, trust, output)` checks the proof against the node's period records,
-then that the entry is the call of `reference` with the digest of `output`.
+revision, entry, evidence, blinding }`, where `entry` is `{ seq, hash }`. Once
+a record covers the entry, the `contractEvidence` route answers `{ entry,
+proof, blinding }`, to a caller who may read every record the call read
+(`EACCESS` otherwise), and before that `{ pending: true }`.
+`SmartContract.verifyEvidence(packet, reference, trust, output)` checks the
+proof against the node's period records, then that the entry is the call of
+`reference` with the digest of `output`.
+
+The digest in an entry mixes the output with `blinding`, 16 random bytes in hex,
+so a reader of the list cannot test guesses of a short output such as yes or no
+when the target is encrypted: its `revision` in the entry is keyed as well. For
+a target without encryption the output is not protected. The `revision` ties the
+call to the state it wrote and anyone can compute it from the record, so it
+confirms a guess of the output. Encrypt the entity whose results are secret.
+`execute` and `invokeContract` give the value to the caller. The entry keeps it
+only for a target of an encrypted entity, sealed with the data key, and the
+evidence route opens it for whoever may read the target. For any other target
+the entry has `blinding: null`: the caller keeps the value and passes it on to a
+verifier in `reference.blinding`. Without a value `verifyEvidence` confirms the
+call and answers false for any `output`.
 
 Without `unlockKey`, the KeyStore keeps key material unsealed beside the data
 it encrypts. That does not protect against extraction of the whole root. This

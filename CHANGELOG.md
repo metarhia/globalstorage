@@ -841,6 +841,13 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   clocks claimed to have seen, so a client could replace an edit of another
   without a conflict. `permissions.grant(rules, { trustClocks: true })` takes
   them without the check, for a relay or a recovery
+- Mix a random value into the digest of a contract output, so that a reader of
+  the `invocations` list cannot find a short output of an encrypted record by
+  guessing; the `revision` in an entry still confirms a guess for a target that
+  is not encrypted. `execute`, `invokeContract` and `contractEvidence` return it
+  as `blinding`, `verifyEvidence` needs it to check an output, and an entry of a
+  call has the new field `blinding`: the value sealed with the data key of the
+  target, null when the target is not encrypted
 - Refuse a grant for a client that has closed (`closed` is true) with
   `EACCESS`, in `permissions.grant` and at the first use of a grant without a
   client: its `close` event had passed, so the grant stayed until the end of
