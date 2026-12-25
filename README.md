@@ -1573,15 +1573,25 @@ derived or guessed, name them in the rule by `prefix` or `ids`, or bind the
 id to the scope in the grant's `validate`.
 
 `permissions.grant(rules, { client })` revokes the grant when the client
-closes. A client that closed before the call emits nothing any more, and its
-grant stays in memory. After an `await` pass a `signal` that aborts with the
-connection or after a time as well, or check first that the client is there.
+closes. A client that has closed before the call, as its `closed` property
+says, is refused with `EACCESS`, also when it uses a grant without a client
+for the first time. Metacom's clients have the property. For another client
+object without it a grant after an `await` can outlive the connection: pass a
+`signal` that aborts with the connection as well.
 
 | Policy     | Default for        | Mutable and immutable records                | Versioned records                |
 | ---------- | ------------------ | -------------------------------------------- | -------------------------------- |
 | `local`    | none               | never synchronized                           | never synchronized               |
 | `snapshot` | mutable, immutable | delta-state exchange, full states to recover | head versions with causal clocks |
 | `history`  | versioned          | not allowed (`ESCHEMA`)                      | the retained revision graph      |
+
+An application may pass an access object of its own instead of one made by
+`Permissions`. It says with booleans whether its `canRead` filters by more
+than rules (`hasReadFilter`) and whether its `validate` can refuse
+(`hasValidator`). Without either field the first operation that gets the
+object throws a `TypeError` that names it, before anything is read. An entry
+list has no record to filter or validate, so it refuses an object where
+either is true, as it refuses a grant with `filter` or `validate`.
 
 Any other name, including the former `'sync'`, is `ESCHEMA`. A record is
 `local` or follows its collection: `sync: 'local'` on a write or
@@ -1660,12 +1670,21 @@ the message carries. The price is that such a client cannot bring what another
 replica wrote, or its own edits on top of it, before that replica did; the
 session lists them as refused and offers them again. After the receiver lost
 records (an older backup, an eviction) they have to come back under a grant
-without the id. The check binds a grant, not a user: under any other label, or
-none, clocks are not checked, so a user who holds such a grant beside an
-attested one is not bound by the attested one. Give every grant that may write
-these records the id of its client's storage. The clocks a client pulls are not
-checked either: it trusts its uplink. No version is signed by the replica that
-made it.
+with `trustClocks: true`. Under any other label, or none, a grant brings no
+versions of these collections: each is refused with `EACCESS` ('Versions need
+a grant with a storage id'), and the session lists it as refused. Records of
+other kinds, and the revision graphs of `history` collections, need no id.
+
+`permissions.grant(rules, { trustClocks: true })` takes versions without this
+check, for a peer that brings the edits of others or restores lost ones. It
+gives up what the check is for: such a peer can claim to have seen any edit of
+a colleague, and its version then replaces that edit without a conflict and
+without a trace. Give it to a node you trust as your own, never to a user. An
+access object of the application's own needs `trustClocks: true` or a storage
+id as `replica` too. The clocks a client pulls are not checked: it trusts its
+uplink, and `Permissions.local(rules)` without a `replica` trusts them unless
+told `trustClocks: false`. No version is signed by the replica that made it.
+
 A received version that reuses the edit of a different version is
 `EPROTOCOL` too. Each version is always checked against the current heads
 and the other versions of its message; older stored versions are checked

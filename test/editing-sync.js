@@ -66,7 +66,9 @@ const hub = async (t, options = {}) => {
     return { socket, token };
   };
   const attach = async (local, replica, rules = ALL, grant = {}) => {
-    const { socket, token } = connect(rules, { replica, ...grant });
+    // The label is no storage id, so the clocks are taken on trust
+    const options = { replica, trustClocks: true, ...grant };
+    const { socket, token } = connect(rules, options);
     const access = Permissions.local(ALL);
     const settings = { token, peer: 'hub', mode: 'manual', access };
     if (grant.cipher) settings.key = grant.cipher;

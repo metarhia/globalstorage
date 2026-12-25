@@ -36,6 +36,33 @@ test('active grants share one Metacom client close observer', async () => {
   assert.throws(() => permissions.use(used, { client }), { code: 'EACCESS' });
 });
 
+test('a closed client gets no grant', async () => {
+  const permissions = new Permissions();
+  const client = Object.assign(new Emitter(), { closed: false });
+  const bound = permissions.grant(rules, { client });
+  const free = permissions.grant(rules);
+  permissions.use(bound, { client });
+  permissions.revoke(bound);
+  client.closed = true;
+  await client.emit('close');
+  const denied = { code: 'EACCESS' };
+  assert.throws(() => permissions.grant(rules, { client }), denied);
+  assert.throws(() => permissions.use(free, { client }), denied);
+  assert.equal(client.listeners('close').length, 0);
+  assert.equal(permissions.revokeClient(client), 0);
+  // The grant without a client waits for one that is open
+  const open = Object.assign(new Emitter(), { closed: false });
+  assert.equal(permissions.use(free, { client: open }).signal.aborted, false);
+  // A client without `off` stays watched after its grants went
+  const bare = { closed: false, on: () => {} };
+  permissions.revoke(permissions.grant(rules, { client: bare }));
+  bare.closed = true;
+  assert.throws(() => permissions.grant(rules, { client: bare }), denied);
+  // Without the property nothing tells that the client has closed
+  const plain = new Emitter();
+  assert.equal(typeof permissions.grant(rules, { client: plain }), 'string');
+});
+
 test('failed close registration leaves the client and token reusable', () => {
   const client = new Emitter({ maxListeners: 1 });
   const blocker = () => {};

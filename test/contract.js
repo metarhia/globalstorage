@@ -61,7 +61,11 @@ test('reader bounds concurrent reads and enforces grants', async (t) => {
   limited.close();
   await assert.rejects(limited.get(id), { code: 'ECLOSED' });
   const reader = new DataReader(storage, {
-    access: { canRead: async () => false },
+    access: {
+      hasReadFilter: true,
+      hasValidator: false,
+      canRead: async () => false,
+    },
   });
   await assert.rejects(reader.get(id), { code: 'EACCESS' });
 });

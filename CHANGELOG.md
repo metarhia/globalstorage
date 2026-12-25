@@ -836,6 +836,19 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   `staging/` at the next open, with the rest of the staging
 - Pass the local history once when an import publishes: a walk of more than
   4,096 steps was made up to three more times, also for one new revision
+- Refuse versions of a versioned `snapshot` collection with `EACCESS` under a
+  grant whose `replica` is not the id of a storage: nothing checked what their
+  clocks claimed to have seen, so a client could replace an edit of another
+  without a conflict. `permissions.grant(rules, { trustClocks: true })` takes
+  them without the check, for a relay or a recovery
+- Refuse a grant for a client that has closed (`closed` is true) with
+  `EACCESS`, in `permissions.grant` and at the first use of a grant without a
+  client: its `close` event had passed, so the grant stayed until the end of
+  the process
+- Require `hasReadFilter` and `hasValidator` in an access object of an
+  application's own: a `TypeError` names the missing one at its first use, in
+  synchronization, entry lists and contracts. Entry lists took an object
+  without them for one that has no filter and showed every entry
 
 ## Local-first implementation
 

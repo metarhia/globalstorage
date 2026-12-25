@@ -766,14 +766,22 @@ export interface GrantOptions {
    * it the grant is anonymous and its progress is not recorded. When it is
    * the id of the client's storage (`storage.replica`, a UUID), a pushed
    * version has to be its own and may name edits of other replicas only when
-   * the heads here have seen them. This binds the grant, not its user:
-   * another grant without that id is not checked.
+   * the heads here have seen them. Without such an id versions of a
+   * versioned `snapshot` collection are refused, see `trustClocks`.
    */
   replica?: string;
   /**
+   * Takes pushed versions of versioned `snapshot` collections without
+   * checking what their clocks say of other replicas, for a relay or a
+   * recovery. The peer can then replace any edit without a conflict. Default
+   * false for a grant, and true for `Permissions.local` without `replica`.
+   */
+  trustClocks?: boolean;
+  /**
    * Binds the grant to a client and revokes it when the client closes. A
-   * client that closed before `grant` emits nothing any more: after an
-   * `await`, pass a `signal` too
+   * client whose `closed` is true is refused with `EACCESS`. One without
+   * the property emits nothing after its close: after an `await`, pass a
+   * `signal` too
    */
   client?: object;
   /** Seals what `SyncOptions.key` names, with the same key on both sides */
@@ -802,8 +810,19 @@ export interface GrantOptions {
 export interface Access {
   readonly token: string;
   readonly replica: string | null;
+  /** Versions are taken without it only when `replica` is a storage id. */
+  readonly trustClocks?: boolean;
   readonly signal: AbortSignal;
   readonly needsData: boolean;
+  /**
+   * Whether `canRead` asks more than rules by entity, scope and id. Entry
+   * lists refuse such an access, and an export runs the filter outside its
+   * lock. Required: an access object without it is a `TypeError` at its
+   * first use.
+   */
+  readonly hasReadFilter: boolean;
+  /** Whether `validate` can refuse. Required, as `hasReadFilter`. */
+  readonly hasValidator: boolean;
   readonly cipher: CryptoKey | null;
   permit(right: Right, resource: RecordResource, data?: unknown): boolean;
   /** Whether some rule could grant the right on the record, for any data */

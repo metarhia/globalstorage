@@ -782,7 +782,8 @@ test('an uplink exchanges sealed versions both ways', async (t) => {
     await service.close();
     await remote.close();
   });
-  const token = permissions.grant(rules, { cipher: key });
+  const { replica } = local;
+  const token = permissions.grant(rules, { cipher: key, replica });
   const options = { token, key, peer: 'node', mode: 'manual', access };
   await local.sync.attach(socket, options);
   const id = await local.insert({ n: 0 }, { entity });
