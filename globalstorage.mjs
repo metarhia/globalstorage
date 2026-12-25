@@ -4359,6 +4359,19 @@ class RevisionWalk {
     return missing;
   }
 
+  // The stored parent that a keyframe names but does not follow, or null. The
+  // depth is part of the hash, so one that contradicts its parent was forged
+  // while the parent was absent: it starts a history of its own here and on
+  // every replica that has both. A version's depth is this replica's own
+  async unlinkedOf(node) {
+    if (!isKeyframe(node) || node.clock) return null;
+    const parent = node.parents[0];
+    let base = this.queued.get(parent);
+    if (!base) base = await this.read(parent);
+    const isLinked = !base || node.depth === base.depth + 1;
+    return isLinked ? null : parent;
+  }
+
   pop() {
     const entry = this.queue.pop();
     this.queued.delete(entry.hash);
@@ -4367,12 +4380,15 @@ class RevisionWalk {
   }
 
   // Takes the next node and queues its parents, by default with its flags,
-  // except a keyframe's cut; `missing` lists the parents that are not stored
+  // except a keyframe's cut or unlinked one; `missing` lists the parents that
+  // are not stored
   async next(flags = this.top.flags) {
     const entry = this.pop();
     const node = await this.read(entry.hash);
     if (!node) throw historyChanged();
     if (node.depth !== entry.depth) throw invalidOrder();
+    const unlinked = await this.unlinkedOf(node);
+    if (unlinked !== null) return { ...entry, node, missing: [], unlinked };
     const cut = cutOf(node, this.cuts);
     const missing = [];
     let deepest = -1;
@@ -4397,7 +4413,7 @@ class RevisionWalk {
     ) {
       throw invalidOrder();
     }
-    return { ...entry, node, missing };
+    return { ...entry, node, missing, unlinked };
   }
 
   // A version's local parent is causally before it
@@ -4570,7 +4586,9 @@ const createRevision = async (
     snapshot.clock = clock;
     snapshot.digest = await versionDigest(state);
   }
-  const isLinear = sorted.length === 1;
+  // A merge keeps its parents, so a delta on one would keep all history below:
+  // a snapshot there is where retention can cut
+  const isLinear = sorted.length === 1 && nodes[0].parents.length < 2;
   const node = isLinear
     ? await keyframeRevision(snapshot, nodes[0], load, limits)
     : snapshot;
@@ -4995,7 +5013,9 @@ const compactPlan = ({ order, missing, cuts }, heads, retain = []) => {
   const remove = order.map(({ hash }) => hash).filter((id) => !keep.has(id));
   const boundaries = new Set(cuts);
   for (const id of keep) {
-    for (const parent of nodes.get(id).parents) {
+    const { parents, unlinked } = nodes.get(id);
+    const named = unlinked ? [unlinked] : parents;
+    for (const parent of named) {
       if (!keep.has(parent)) boundaries.add(parent);
     }
   }
@@ -5024,19 +5044,27 @@ const isRetentionBounds = (bounds) => {
   return isBound(bounds.count) && isBound(bounds.age);
 };
 
-// Nodes within every configured bound: `count` levels below the deepest
-// head, and stored within `age` of `now`. An unknown store time is kept
+// Nodes within every configured bound: `count` revisions back from a head by
+// the longest way, and stored within `age` of `now`. An unknown store time is
+// kept. The steps are counted, children first: the depth of a keyframe whose
+// parent is cut is a claim of its sender, and one received head must not
+// push the history of another out of the bounds. The shortest way would lead
+// over each merge to the old base of its side branch, and all that descends
+// from a kept base is kept
 const boundedKeep = (order, heads, bounds, now) => {
   const { count, age } = bounds;
-  const headSet = new Set(heads);
-  let top = 0;
-  for (const node of order) {
-    if (headSet.has(node.hash)) top = Math.max(top, node.depth);
+  const steps = new Map(heads.map((hash) => [hash, 0]));
+  for (const { hash, parents } of order) {
+    if (!steps.has(hash)) continue;
+    const next = steps.get(hash) + 1;
+    for (const parent of parents) {
+      if (next > (steps.get(parent) ?? 0)) steps.set(parent, next);
+    }
   }
   const keep = [];
   for (const node of order) {
     if (node.beyond) continue;
-    const isRecent = count === undefined || node.depth > top - count;
+    const isRecent = count === undefined || steps.get(node.hash) < count;
     const isYoung =
       age === undefined || node.time === null || node.time >= now - age;
     if (isRecent && isYoung) keep.push(node.hash);
@@ -6267,7 +6295,8 @@ class RecordFiles {
   }
 
   // The whole ancestry of the record's heads, children first, with parents
-  // that are not stored; for compaction and history descriptions
+  // that are not stored; for compaction and history descriptions. A keyframe
+  // unlinked from its parent has none and names it in `unlinked`
   // With `beyond`, the order also holds the stored nodes below the cuts: a
   // compaction cut short, or a base an import cut, leaves them, and only a
   // plan that sees them can keep or remove them. Their absent parents are
@@ -6282,11 +6311,13 @@ class RecordFiles {
       return entry?.node ?? null;
     });
     const order = [];
-    const visit = ({ hash, node }, beyond = false) => {
-      const { kind, parents, depth } = node;
+    const visit = ({ hash, node, unlinked }, beyond = false) => {
+      const { kind, depth } = node;
+      const parents = unlinked === null ? node.parents : [];
       const clock = node.clock ?? null;
       const time = times.get(hash) ?? null;
-      order.push({ hash, kind, parents, depth, clock, time, beyond });
+      const local = { unlinked, clock, time, beyond };
+      order.push({ hash, kind, parents, depth, ...local });
     };
     const walk = new RevisionWalk(read, cuts);
     const missing = new Set(await walk.pushAll(meta?.heads ?? []));
@@ -24762,6 +24793,8 @@ const FRONTIER_FILE = 'frontier.json';
 // stamp cannot move the clock of the store towards its limit
 const MAX_AHEAD_MS = 86400000;
 
+const isDigestList = (value) => Array.isArray(value) && value.every(isDigest);
+
 const checkTime = (time) => {
   if (time <= Date.now() + MAX_AHEAD_MS) return;
   throw codedError('ECLOCK', 'Record time is ahead of the local clock');
@@ -24941,9 +24974,10 @@ class Publication {
       frontier.seq < 1 ||
       !isNatural(frontier.eviction) ||
       frontier.eviction >= frontier.seq ||
-      !Array.isArray(frontier.nodes) ||
-      !frontier.nodes.every(isDigest) ||
+      !isDigestList(frontier.nodes) ||
       (frontier.staged !== undefined && !isUuid(frontier.staged)) ||
+      (frontier.boundaries !== undefined &&
+        !isDigestList(frontier.boundaries)) ||
       (frontier.evidence !== undefined && !isPlainObject(frontier.evidence))
     ) {
       throw codedError('ECORRUPT', 'Invalid publication frontier');
@@ -25000,13 +25034,23 @@ class Publication {
     // which nothing reaches; a node stored before it is never listed. Those
     // it moved from an import's staging are named in the staged list
     if (!isCommitted) {
-      const { id } = frontier;
-      const staged = frontier.staged;
+      const { id, staged, boundaries } = frontier;
+      // The cuts of before: a cut the commit dropped names a node that goes
+      if (boundaries) await this.#records.saveBoundaries(id, boundaries);
       const moved = staged
         ? await this.#records.readStagedList(staged, id)
         : [];
       for (const hash of frontier.nodes.concat(moved)) {
         await this.#records.removeNode(id, hash);
+      }
+      // The next open repeats a repair until another commit. Removals of
+      // nodes nothing else writes may repeat, but a compaction meanwhile
+      // saves cuts of its own, which the earlier ones must not replace
+      if (boundaries) {
+        const undone = { ...frontier };
+        delete undone.boundaries;
+        const files = this.#files;
+        await writeJsonState(files, STATE_FOLDER, FRONTIER_FILE, undone);
       }
     }
     if (isCommitted && frontier.evicted && frontier.strategy === 'versioned') {
@@ -25070,6 +25114,7 @@ class Publication {
     }
     if (plan.edit) frontier.edit = plan.edit;
     if (moved.length > 0) frontier.staged = staged.stage;
+    if (plan.boundaries) frontier.boundaries = plan.previousBoundaries;
     // A contract call keeps its evidence in the intent: recovery writes the
     // entry of a call whose write committed, and none of one it undid
     if (plan.evidence) frontier.evidence = plan.evidence;
@@ -26149,7 +26194,9 @@ const readRevisionNodes = async (storage, offer, cursor, options) => {
       if (depth < floor) break;
       const node = await read(hash);
       if (!node) throw missing();
-      const item = { hash, node, cut: cutOf(node, walk.cuts) };
+      const unlinked = await walk.unlinkedOf(node);
+      const cut = unlinked ?? cutOf(node, walk.cuts);
+      const item = { hash, node, cut };
       const cost = jsonCost(item) + (nodes.length ? 2 : 0);
       if (bytes + cost > PAGE_BUDGET) {
         if (nodes.length) break;
@@ -26488,6 +26535,29 @@ const checkOwnDots = async (offered, local, load, replica, issued) => {
   }
 };
 
+// The holder of a grant answers for the edits of its own replica alone. What
+// its versions say of other replicas has to be in the local heads: a clock
+// ahead of them would make this replica drop those edits as seen when their
+// own replicas bring them. So a version made by another replica is only taken
+// as one of the heads or as a stale one
+const checkPeerDots = (offered, local, replica) => {
+  if (!isUuid(replica)) return;
+  const known = joinClocks(...local.map(({ seen }) => seen));
+  for (const { hash, clock, seen } of offered) {
+    for (const other of Object.keys(seen)) {
+      if (other === replica) continue;
+      if (clockSubset({ [other]: seen[other] }, known)) continue;
+      throw versionError('Version clock names unknown versions');
+    }
+    const { dot } = clock;
+    if (dot === null || dot[0] === replica) continue;
+    const isKnown = (head) =>
+      head.hash === hash || clockBefore(seen, head.seen);
+    if (local.some(isKnown)) continue;
+    throw versionError('Version of another replica differs');
+  }
+};
+
 // The heads are checked for every version, whatever the search budget left
 const checkHeadDots = (version, local) => {
   const { dot } = version.clock;
@@ -26654,6 +26724,7 @@ const receiveVersions = async (
   const replica = internals.replica();
   const issued = await internals.records.counter(id, replica);
   await checkOwnDots(offered, local, stored, replica, issued);
+  checkPeerDots(offered, local, access.replica);
   const result = versionResult(entity, message, local, offered);
   let { heads } = result;
   const isOffered = sameHeads(heads, message.heads);
@@ -26761,7 +26832,9 @@ class RevisionImport {
     this.frontier = new Map(heads.map((hash) => [hash, Infinity]));
     this.last = null;
     this.cuts = new Set();
-    this.received = false;
+    // The keyframes the peer sent with their parent cut
+    this.compacted = new Set();
+    this.arrived = new Set();
     this.isPlaced = false;
   }
 
@@ -26952,8 +27025,11 @@ class RevisionImport {
       this.load.remember(hash, node);
       this.frontier.delete(hash);
       this.last = position;
-      this.received = true;
-      if (cut !== null) this.cuts.add(cut);
+      this.arrived.add(hash);
+      if (cut !== null) {
+        this.cuts.add(cut);
+        this.compacted.add(hash);
+      }
       for (const parent of node.parents) {
         if (parent === cut) continue;
         const at = this.known.get(parent);
@@ -27013,6 +27089,55 @@ class RevisionImport {
     return merged;
   }
 
+  // The cuts a walk of this import stops at: those of the record and of the
+  // peer whose parents neither came with it nor are in the history of the
+  // local heads; `savedCuts` decides what the commit keeps. Any other is an
+  // ordinary parent: a cut hides what is below it, so one that stayed after
+  // its parent arrived would detach that parent's history. Only this
+  // replica's retention cuts revisions it holds
+  async keptCuts() {
+    const { oldCuts, arrived, previous, read } = this;
+    const cuts = [...new Set([...oldCuts, ...this.cuts])];
+    const absent = cuts.filter((cut) => !arrived.has(cut));
+    const stored = new Set();
+    let floor = Infinity;
+    for (const cut of absent) {
+      const node = await read(cut);
+      if (!node) continue;
+      stored.add(cut);
+      floor = Math.min(floor, node.depth);
+    }
+    const local = new Set();
+    if (stored.size > 0) {
+      const walk = new RevisionWalk(read, oldCuts);
+      await walk.pushAll(previous);
+      while (walk.top?.depth >= floor && local.size < stored.size) {
+        const { hash } = await walk.next();
+        if (stored.has(hash)) local.add(hash);
+      }
+    }
+    return new Set(absent.filter((cut) => !local.has(cut)));
+  }
+
+  // The cuts to save once the walk has ended. A cut of the record goes only
+  // when the walk reached its parent: this commit then publishes the parent or
+  // it was held before, and it may be a head no longer. One that came but lies
+  // below where the walk ended is not stored, so its cut stays. A cut of the
+  // peer counts only on a keyframe that is published, and only when its parent
+  // neither came nor is held here (`keptCuts`): an import never adds a cut at
+  // a revision it can reach
+  async savedCuts(cuts, published, reached) {
+    const { oldCuts, arrived, read } = this;
+    const isKept = (cut) =>
+      cuts.has(cut) || (arrived.has(cut) && !reached.has(cut));
+    const saved = new Set([...oldCuts].filter(isKept));
+    for (const hash of published) {
+      const cut = cutOf(await read(hash), cuts);
+      if (cut !== null) saved.add(cut);
+    }
+    return saved;
+  }
+
   async publish() {
     for (let attempt = 0; attempt < 8; attempt++) {
       try {
@@ -27031,7 +27156,7 @@ class RevisionImport {
     const { internal, message, before, entity } = this;
     const { heads: advertised } = message;
     const addsProof = message.proof && !before?.meta.proof;
-    if (!this.received && !addsProof) {
+    if (this.arrived.size === 0 && !addsProof) {
       await this.guard(internal.observe, () => {});
       return false;
     }
@@ -27056,26 +27181,63 @@ class RevisionImport {
     // queued revision is local, so it covers the new nodes and their bases
     const offered = new Set(advertised);
     const headsToKeep = new Set([...advertised, ...this.previous]);
-    const cuts = new Set([...this.oldCuts, ...this.cuts]);
+    const cuts = await this.keptCuts().catch((error) => {
+      throw error?.code === 'ECONFLICT' ? this.changed(error) : error;
+    });
+    // Revisions the peer knows to be below its heads, by what it sent. It
+    // cannot see that one head descends from another through a parent it has
+    // cut, nor say so of a revision this replica held already
+    const below = new Set(advertised);
+    const reached = new Set(advertised);
+    // A local head can be the parent of a stored keyframe behind a cut that
+    // ends here: the walk goes on down to it, to see that it is no head now
+    let floor = Infinity;
+    for (const hash of this.previous) {
+      if (!this.oldCuts.has(hash) || cuts.has(hash)) continue;
+      floor = Math.min(floor, (await this.read(hash)).depth);
+    }
+    // A keyframe does not lead to a parent that contradicts its depth. The one
+    // the peer called cut there and sent all the same is then published, or
+    // known to be held, only when the walk goes down to it another way
+    for (const hash of this.cuts) {
+      if (!this.arrived.has(hash)) continue;
+      floor = Math.min(floor, (await this.read(hash)).depth);
+    }
     const walk = new RevisionWalk(this.read, cuts);
     if ((await walk.pushAll(advertised, ADVERTISED)).length > 0) {
       throw this.changed(codedError('EPROTOCOL', 'Missing advertised head'));
     }
     await walk.pushAll(this.previous, LOCAL);
     const step = async () => {
-      if (walk.count(ADVERTISED) === 0) return null;
-      const { hash, flags, node, missing } = await walk.next();
+      const isAbove = walk.size > 0 && walk.top.depth > floor;
+      if (walk.count(ADVERTISED) === 0 && !isAbove) return null;
+      // The parent of a stored keyframe is new when the cut between them
+      // ends here. Any other revision above it had it in its history
+      const top = await this.read(walk.top.hash);
+      const isNew = top && this.arrived.has(cutOf(top, this.oldCuts));
+      const reach = isNew ? ADVERTISED : walk.top.flags;
+      const { hash, flags, node, missing, unlinked } = await walk.next(reach);
       if (missing.length > 0) {
         throw this.changed(codedError('EPROTOCOL', 'Missing revision base'));
       }
+      const isSent = this.arrived.has(hash) && !cutOf(node, this.cuts);
+      if (unlinked !== null) {
+        // A correct sender declares such a parent cut
+        const isDeclared = this.compacted.has(hash);
+        if (this.arrived.has(hash) && !isDeclared) throw invalidOrder();
+        return { hash, flags };
+      }
+      const isBelow = below.delete(hash) && isSent;
       for (const parent of node.parents) {
         // Offered heads must not descend from one another
-        if (flags & ADVERTISED && offered.has(parent)) {
+        if (isBelow && offered.has(parent)) {
           throw codedError(
             'EPROTOCOL',
             'Incomplete advertised revision ancestry',
           );
         }
+        if (isBelow) below.add(parent);
+        if (this.oldCuts.has(parent)) reached.add(parent);
         headsToKeep.delete(parent);
       }
       return { hash, flags };
@@ -27155,7 +27317,12 @@ class RevisionImport {
     plan.stale = this.recovery === true;
     plan.staged = { stage: this.stage, hashes: checked };
     plan.retainLater = true;
-    if (this.cuts.size) plan.boundaries = [...cuts].sort();
+    const saved = await this.savedCuts(cuts, checked, reached);
+    const boundaries = [...saved].sort();
+    const previousBoundaries = [...this.oldCuts].sort();
+    if (canonical(boundaries) !== canonical(previousBoundaries)) {
+      Object.assign(plan, { boundaries, previousBoundaries });
+    }
     const entry = { kind: 'revision', heads };
     const value = current?.value ?? null;
     const data = heads.length === 1 ? value : null;
@@ -29638,6 +29805,12 @@ const forcesCommit = (command, before) =>
   command.options.evidence ||
   (command.options.sign && !before?.meta.proof);
 
+// A write that made a revision its record already had below the heads
+const pastRevision = (command, before) => {
+  if (!forcesCommit(command, before)) return before.meta.revision;
+  throw codedError('ECONFLICT', 'A later revision replaced this one');
+};
+
 // A versioned write on the sole head that leaves the value as it was
 const isUnchanged = (command, before, parents, current, data) => {
   const heads = before?.meta.heads ?? [];
@@ -31069,6 +31242,7 @@ class Storage {
           state,
           load,
         });
+        if (created.isPast) return pastRevision(command, before);
         const plan = planOf(command, entity, before, null, !state.present);
         plan.heads = created.heads;
         plan.nodes = [[created.hash, created.node]];
@@ -31094,7 +31268,33 @@ class Storage {
       revisionConfig(entity),
       clock,
     );
-    return { ...created, heads: await headsAfter(heads, created, load) };
+    const isPast = await this.#isPast(before?.meta, created);
+    const after = isPast ? heads : await headsAfter(heads, created, load);
+    if (!isPast) await this.#checkFollowed(identity.id, after, created);
+    return { ...created, heads: after, isPast };
+  }
+
+  // A received keyframe can name as its cut a revision that is made here only
+  // later, whatever depth it claims. Written, the revision would end below
+  // content its author has not seen, and the cut would hide its history. So
+  // the change is refused, while other content or all heads as parents still
+  // work. A sole head cannot be the parent of a revision below it, so this
+  // reads the cuts only when a change leaves competing heads
+  async #checkFollowed(id, heads, { hash, node }) {
+    if (heads.length < 2 || node.clock) return;
+    const cuts = await this.#records.boundaries(id);
+    if (!cuts.includes(hash)) return;
+    throw codedError('ECONFLICT', 'A received revision follows this change');
+  }
+
+  // A revision has no random part, so a change made again on older parents, by
+  // another edit session or here, can be one that the heads already follow. It
+  // is no head beside its own descendants: every replica refuses such an offer
+  async #isPast(meta, { hash, node }) {
+    const heads = meta?.heads ?? [];
+    const isNext = node.parents.every((parent) => heads.includes(parent));
+    if (node.clock || isNext || heads.includes(hash)) return false;
+    return this.#records.reaches(meta, [hash]);
   }
 
   // A write with an edit session (D11.5). When the heads moved, it
@@ -31121,6 +31321,11 @@ class Storage {
       before,
       version,
     );
+    if (created.isPast) {
+      const revision = pastRevision(command, before);
+      await this.#advanceEdit(command, [created.hash]);
+      return revision;
+    }
     const load = (hash) =>
       hash === created.hash ? created.node : version.load(hash);
     const edited = { command, entity, before, identity, created, load };
@@ -31531,9 +31736,10 @@ class Storage {
     const { remove, boundaries } = plan;
     const removing = new Set(remove);
     const referenced = new Set();
-    for (const { hash, parents } of history.order) {
+    for (const { hash, parents, unlinked } of history.order) {
       if (removing.has(hash)) continue;
       for (const parent of parents) referenced.add(parent);
+      if (unlinked !== null) referenced.add(unlinked);
     }
     // Once the removals are done, only cuts that a kept node references
     // stay: the rest name nodes that are gone and that nothing needs
@@ -31754,10 +31960,16 @@ class Storage {
         if (result.node.schema !== entity.version) {
           throw schemaError('Merge needs current schema versions');
         }
+        const isPast = await this.#isPast(meta, result);
+        if (isPast) {
+          pastRevision(command, before);
+          return { hash: result.hash };
+        }
         const heads = await headsAfter(meta.heads, result, load);
         // A reconciled version that a head already follows is not a new head
         const isNewHead = heads.includes(result.hash);
         if (!isNewHead) return { hash: null, reason: 'stale' };
+        await this.#checkFollowed(id, heads, result);
         const plan = planOf(command, entity, before, null, false);
         plan.heads = heads;
         plan.nodes = [[result.hash, result.node]];

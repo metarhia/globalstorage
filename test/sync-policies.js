@@ -954,6 +954,88 @@ test('null record data is refused locally as on import', async (t) => {
   );
 });
 
+test('a grant of a replica names no unknown edits of others', async (t) => {
+  const { a, b: node } = await openPair(t);
+  const c = await open({ memory: true, schema });
+  t.after(() => c.close());
+  const grantOf = (replica) => Permissions.local(rules, { replica });
+  const id = await a.insert({ n: 1 }, { entity });
+  await move(a, node, grantOf(a.replica));
+  const base = await messageOf(a, id);
+  const top = Number.MAX_SAFE_INTEGER;
+  const own = { [OUTSIDER]: [[1, 1]] };
+  const clocks = [
+    { dot: [a.replica, 2], seen: { [a.replica]: [[1, 2]] } },
+    { dot: [OUTSIDER, 1], seen: { ...own, [a.replica]: [[1, top]] } },
+    { dot: [OUTSIDER, 1], seen: { ...own, [a.replica]: [[1, 2]] } },
+    { dot: null, seen: { [a.replica]: [[1, 2]] } },
+    { dot: [OUTSIDER, 1], seen: { ...own, [replicaId(7)]: [[1, 1]] } },
+  ];
+  const before = await node.metadata(id);
+  for (const clock of clocks) {
+    const forged = await versionOf(base, present({ n: 99 }), clock);
+    const offer = await offerOf(base, [forged]);
+    await assert.rejects(
+      node.sync.importPage([offer], { access: grantOf(OUTSIDER) }),
+      { code: 'EPROTOCOL', message: 'Version clock names unknown versions' },
+    );
+  }
+  assert.deepEqual(await node.metadata(id), before);
+  // What a grant of one replica relays waits for the replica that made it
+  await move(node, c);
+  await a.update(id, { n: 2 });
+  await move(a, c);
+  await c.update(id, { n: 3 });
+  const relay = () => move(c, node, grantOf(c.replica));
+  await assert.rejects(relay(), { code: 'EPROTOCOL' });
+  await move(a, node, grantOf(a.replica));
+  assert.deepEqual(await node.get(id), { n: 2 });
+  await relay();
+  assert.deepEqual(await node.get(id), { n: 3 });
+  // Another content under an edit the heads have seen
+  const seen = { [a.replica]: [[1, 2]], [c.replica]: [[1, 1]] };
+  for (const dot of [
+    [a.replica, 2],
+    [a.replica, 1],
+  ]) {
+    const other = await versionOf(base, present({ n: 99 }), { dot, seen });
+    await assert.rejects(
+      node.sync.importPage([await offerOf(base, [other])], {
+        access: grantOf(OUTSIDER),
+      }),
+      { code: 'EPROTOCOL', message: 'Version of another replica differs' },
+    );
+  }
+  assert.deepEqual(await node.get(id), { n: 3 });
+});
+
+test('a page of edits under the name of a replica hides none', async (t) => {
+  const { a, b: node } = await openPair(t);
+  const grantOf = (replica) => Permissions.local(rules, { replica });
+  const id = await a.insert({ n: 1 }, { entity });
+  await move(a, node, grantOf(a.replica));
+  const base = await messageOf(a, id);
+  const offers = [];
+  for (let n = 2; n <= 5; n++) {
+    const clock = { dot: [a.replica, n], seen: { [a.replica]: [[1, n]] } };
+    const version = await versionOf(base, present({ n: 90 + n }), clock);
+    offers.push(await offerOf(base, [version]));
+  }
+  const seen = { [a.replica]: [[1, 5]], [OUTSIDER]: [[1, 1]] };
+  const clock = { dot: [OUTSIDER, 1], seen };
+  const last = await versionOf(base, present({ n: 99 }), clock);
+  offers.push(await offerOf(base, [last]));
+  const refused = [];
+  const refuse = (message, error) => refused.push(error.code);
+  await node.sync.importPage(offers, { access: grantOf(OUTSIDER), refuse });
+  assert.deepEqual(refused, Array(5).fill('EPROTOCOL'));
+  for (let n = 2; n <= 4; n++) {
+    await a.update(id, { n });
+    await move(a, node, grantOf(a.replica));
+    assert.deepEqual(await node.get(id), { n });
+  }
+});
+
 test('competing heads fit in one page together', async (t) => {
   const { a, b } = await openPair(t);
   const id = await a.insert({ text: '' }, { entity });

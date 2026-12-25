@@ -62,7 +62,7 @@ export type SyncPolicy = 'local' | 'snapshot' | 'history';
  */
 export type RetentionPolicy = 'full' | 'compact' | 'bounded' | 'state';
 
-/** Positive limits, at least one: revision levels below the heads, and ms. */
+/** Positive limits, at least one: revisions back from the heads, and ms. */
 export interface RetentionBounds {
   count?: number;
   age?: number;

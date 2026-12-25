@@ -69,6 +69,16 @@ test('policies plan what each keeps', () => {
     bounds: { count: 2 },
   });
   assert.deepEqual(kept(deltas, bounded), ['n9', 'n8', 'n7', 'n6']);
+  // Counted back from each head, whatever depth another one claims
+  const parted = linear(10);
+  const far = { kind: 'snapshot', clock: null, time: 0 };
+  parted.order.unshift({ ...far, hash: 'far', parents: ['cut'], depth: 1000 });
+  parted.cuts.add('cut');
+  const each = retentionPlan(parted, ['far', 'n9'], {
+    policy: 'bounded',
+    bounds: { count: 3 },
+  });
+  assert.deepEqual(kept(parted, each), ['far', 'n9', 'n8', 'n7']);
 });
 
 const policies = {
@@ -521,11 +531,13 @@ test('an import restarts when retention removes its node', async (t) => {
   const phone = await lagging(t, x);
   await move(z, x);
   await move(z, y);
-  // `y` cuts below its edit, so `x` keeps the shared base below that cut,
-  // which the kept edit of `y` references: removing the base leaves the
-  // cuts as they are, and only the removal count tells the import
+  // `x` has cut the shared base from the edit of `y` and still holds it, as
+  // after a compaction that stopped before its removals: removing the base
+  // leaves the cuts as they are, and only the removal count tells the import
+  const [base] = await z.heads(id);
   await y.update(id, { side: 'y' });
   await move(y, x);
+  await x[SYNC_STORAGE].records.saveBoundaries(id, [base]);
   // `z` branches from that base by one page of nodes. Retention removes the
   // base after the first page, before the page answering the second request
   // arrives
@@ -682,4 +694,138 @@ test('a missing node keeps the cuts until it returns', async (t) => {
   assert.equal((await db.describeHistory(id)).incomplete, false);
   await move(db, peer);
   assert.deepEqual(await peer.get(id), { n: 40 });
+});
+
+test('a full replica completes what a compacted one sent', async (t) => {
+  const open$ = (retention) => {
+    const doc = { strategy: 'versioned', sync: 'history', retention };
+    return open({ memory: true, schema: { entities: { doc } } });
+  };
+  const [node, full, compacted] = await Promise.all(
+    ['full', 'full', 'state'].map(open$),
+  );
+  t.after(() => Promise.all([node, full, compacted].map((db) => db.close())));
+  const id = await full.insert({ n: 0 }, { entity: 'doc' });
+  for (let n = 1; n < 4; n++) await full.update(id, { n });
+  await move(full, node);
+  for (let n = 4; n < 7; n++) await full.update(id, { n });
+  await move(full, compacted);
+  await compacted.update(id, { n: 7 });
+  await compacted.compact(id);
+  assert.equal(await nodes(compacted, id), 1);
+  await move(compacted, node);
+  await move(full, node);
+  assert.deepEqual(await node.heads(id), await compacted.heads(id));
+  assert.equal(await nodes(node, id), 8);
+  assert.equal((await node.describeHistory(id)).incomplete, false);
+});
+
+test('a full replica takes a compacted head beside an old one', async (t) => {
+  const open$ = (retention) => {
+    const doc = { strategy: 'versioned', sync: 'history', retention };
+    return open({ memory: true, schema: { entities: { doc } } });
+  };
+  const [node, full, compacted] = await Promise.all(
+    ['full', 'full', 'state'].map(open$),
+  );
+  t.after(() => Promise.all([node, full, compacted].map((db) => db.close())));
+  const id = await full.insert({ n: 0 }, { entity: 'doc' });
+  for (let n = 1; n < 4; n++) await full.update(id, { n });
+  await move(full, node);
+  for (let n = 4; n < 7; n++) await full.update(id, { n });
+  await move(full, compacted);
+  await compacted.update(id, { n: 7 });
+  await compacted.compact(id);
+  await move(compacted, node);
+  assert.equal((await node.heads(id)).length, 2);
+  await move(node, full);
+  assert.deepEqual(await full.heads(id), await compacted.heads(id));
+  assert.deepEqual(await full.get(id), { n: 7 });
+  assert.equal(await nodes(full, id), 8);
+  assert.equal((await full.describeHistory(id)).incomplete, false);
+});
+
+test('a cut that only the sender has refuses no heads', async (t) => {
+  const open$ = (retention) => {
+    const doc = { strategy: 'versioned', sync: 'history', retention };
+    return open({ memory: true, schema: { entities: { doc } } });
+  };
+  const [full, compacted, late] = await Promise.all(
+    ['full', 'state', 'full'].map(open$),
+  );
+  t.after(() => Promise.all([full, compacted, late].map((db) => db.close())));
+  const id = await full.insert({ n: 0 }, { entity: 'doc' });
+  await move(full, late);
+  for (let n = 1; n < 4; n++) await full.update(id, { n });
+  await move(full, compacted);
+  await compacted.update(id, { n: 4 });
+  await compacted.compact(id);
+  // Both edit the third revision, and each has the edit of the other: the
+  // full replica above the whole history, the compacted one above a cut
+  await full.update(id, { n: 5 });
+  await move(compacted, full);
+  await move(full, compacted);
+  // It merges them, and an old head comes back beside the merge
+  const heads = await compacted.heads(id);
+  assert.equal(heads.length, 2);
+  await compacted.update(id, { n: 6 }, { parents: heads });
+  await move(late, compacted);
+  assert.equal((await compacted.heads(id)).length, 2);
+  await move(compacted, full);
+  assert.deepEqual(await full.get(id), { n: 6 });
+  assert.equal((await full.heads(id)).length, 1);
+  assert.equal((await full.describeHistory(id)).order.length, 7);
+});
+
+test('merges with a late branch leave a bounded history bounded', async (t) => {
+  const doc = {
+    strategy: 'versioned',
+    sync: 'history',
+    retention: 'bounded',
+    bounds: { count: 20 },
+  };
+  const db = await open({ memory: true, schema: { entities: { doc } } });
+  t.after(() => db.close());
+  const id = await db.insert({ a: 0, b: 0 }, { entity: 'doc' });
+  let n = 0;
+  let line = await db.heads(id);
+  for (let round = 0; round < 10; round++) {
+    for (let i = 0; i < 10; i++) {
+      await db.update(id, { a: ++n });
+      line = line.concat(await db.heads(id));
+    }
+    // A device that lags edits an old revision, then the two are merged
+    if (line.length > 15) {
+      await db.update(id, { b: ++n }, { parents: [line.at(-15)] });
+      await db.update(id, { a: ++n }, { parents: await db.heads(id) });
+      line = line.concat(await db.heads(id));
+    }
+    await db.retain();
+    const count = await nodes(db, id);
+    assert.ok(count <= 30, `round ${round}: ${count}`);
+  }
+});
+
+test('a change on a merge lets the history below go', async (t) => {
+  for (const [retention, most] of [
+    ['bounded', 14],
+    ['compact', 6],
+  ]) {
+    const bounds = retention === 'bounded' ? { count: 6 } : undefined;
+    const doc = { strategy: 'versioned', sync: 'history', retention, bounds };
+    const db = await open({ memory: true, schema: { entities: { doc } } });
+    t.after(() => db.close());
+    const id = await db.insert({ a: 0, b: 0 }, { entity: 'doc' });
+    for (let round = 1; round <= 12; round++) {
+      await db.update(id, { a: round });
+      const { order } = await db.describeHistory(id);
+      // Another device edits the oldest revision that is kept
+      await db.update(id, { b: round }, { parents: [order[0]] });
+      const parents = await db.heads(id);
+      await db.set(id, { a: round, b: round }, { parents });
+      await db.retain();
+      const count = await nodes(db, id);
+      assert.ok(count <= most, `${retention} ${round}: ${count}`);
+    }
+  }
 });

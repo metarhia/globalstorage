@@ -1404,7 +1404,34 @@ or cross-process coordination.
 Versioned inventory entries of a `history` collection advertise their heads.
 The receiver requests missing ancestors in bounded batches, using an opaque
 continuation for each subsequent batch. It stops at revisions already in its
-published history.
+published history. A keyframe whose sender compacted its parent away keeps
+that cut only on a receiver without the parent in its own history: what a
+replica stores leaves by its own retention alone. The depth of a keyframe
+without its parent is a claim of its sender. When a replica holds both and the
+depths do not follow one another, the keyframe is not linked to that parent on
+any replica: it stands for a history of its own, and the two stay competing
+heads.
+
+A keyframe can also name a revision that this replica would make only later:
+another device made the same change and went on, or a writer foresaw it. That
+write or merge is refused with `ECONFLICT` ('A received revision follows this
+change'), whatever depth the keyframe claims, since its author has not seen what
+already follows it. Nothing is written or signed. The record then has competing
+heads: read them, and write the change with all of them as `parents` (16 in one
+write, more in steps), or save it in an edit session opened now. The refused
+call gives the same answer each time; a refused `merge()` is replaced by such a
+write.
+
+A replica that takes a compacted record can hold an older head it cannot place
+below the new one. Both stay heads until a write or a merge joins them, also
+when a peer still has the history between the two: the import does not ask for
+it again, as one small change could then cost the whole history each time.
+The same holds after a conflict was joined: when retention has cut the merge
+away, a replica that still holds both old heads keeps them beside the new one,
+and the replica that joined them takes them back at its next exchange. For
+such heads `merge()` answers `missing`. A write with all heads as `parents`
+joins them on every replica.
+
 Received bodies are staged in `staging/` for the import alone: no other
 reader, export or retention plan sees them. A history of any length imports;
 only the storage quota bounds a whole history, while each batch (64 nodes,
@@ -1572,6 +1599,21 @@ original issued after the backup: open it once with `{ restored: true }`,
 which gives it a new replica id. Its edits then never reuse a stamp, a
 version dot or a counter, its persisted indexes are rebuilt, and its peers
 reconcile with a new replica.
+The clock of a received version is a claim: nothing signs it, and versions it
+has seen are dropped, so its writers have to be trusted with it. A grant whose
+`replica` is the id of the client's storage (`storage.replica`, a UUID) is held
+to its own edits: its versions may name edits of other replicas only when the
+receiver's heads have seen them, and are `EPROTOCOL` otherwise, whatever else
+the message carries. The price is that such a client cannot bring what another
+replica wrote, or its own edits on top of it, before that replica did; the
+session lists them as refused and offers them again. After the receiver lost
+records (an older backup, an eviction) they have to come back under a grant
+without the id. The check binds a grant, not a user: under any other label, or
+none, clocks are not checked, so a user who holds such a grant beside an
+attested one is not bound by the attested one. Give every grant that may write
+these records the id of its client's storage. The clocks a client pulls are not
+checked either: it trusts its uplink. No version is signed by the replica that
+made it.
 A received version that reuses the edit of a different version is
 `EPROTOCOL` too. Each version is always checked against the current heads
 and the other versions of its message; older stored versions are checked
@@ -1687,12 +1729,12 @@ answers false for a revision the uplink refused, since it does not hold it.
 A collection's `retention` option says how much editing history its
 versioned records keep:
 
-| Policy    | Default for        | Keeps                                                                      |
-| --------- | ------------------ | -------------------------------------------------------------------------- |
-| `full`    | versioned          | every revision                                                             |
-| `compact` | none               | each head and its delta chain down to the nearest snapshot                 |
-| `bounded` | none               | revisions within `bounds`: `count` levels below the deepest head, `age` ms |
-| `state`   | mutable, immutable | the heads; every revision is written as a snapshot                         |
+| Policy    | Default for        | Keeps                                                                              |
+| --------- | ------------------ | ---------------------------------------------------------------------------------- |
+| `full`    | versioned          | every revision                                                                     |
+| `compact` | none               | each head and its delta chain down to the nearest snapshot                         |
+| `bounded` | none               | revisions within `bounds`: `count` back from the heads that lead to them, `age` ms |
+| `state`   | mutable, immutable | the heads; every revision is written as a snapshot                                 |
 
 Mutable and immutable collections accept only `state`, since they have no
 editing history. `bounded` requires `bounds: { count, age }` with at least
@@ -1700,6 +1742,11 @@ one positive integer; `bounds` with another policy is `ESCHEMA`. Every policy
 keeps heads, deletion heads, the merge bases of competing heads and the base
 of every unexpired edit session, local or registered here by another
 replica, and `age` keeps a revision whose store time is unknown.
+
+A revision of several parents keeps them, so retention never cuts right below
+a merge. The change after a merge is therefore stored as a snapshot, where it
+can cut. Merges made one on another, without a change between them, are all
+kept until a change follows and leaves the bounds.
 
 | Data                                          | Kept by                                              |
 | --------------------------------------------- | ---------------------------------------------------- |

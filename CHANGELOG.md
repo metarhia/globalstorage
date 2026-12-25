@@ -695,6 +695,9 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   range transfer without progress after `transferIdle` (30 seconds), both
   options of `registerStorage`; keep `binary.reservedHandles` (32) of the
   handles of a storage for local callers
+- Keep the stored history of a record when a received keyframe names one of
+  its revisions as compacted away: a cut counts only for a parent the
+  replica does not hold
 - Refuse a received revision whose depth is above the current time in
   milliseconds plus one day (`EPROTOCOL`)
 - Limit the scope of a record and the default scope of an entity to 255
@@ -705,6 +708,11 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   `clientImports` (2), both options of `registerStorage`
 - Replay a revision delta in time linear in its size: removals of keys no
   longer copy the object each time
+- Refuse a pushed version of another replica, or one whose clock names edits
+  of others that the heads have not seen (`EPROTOCOL`), when the grant attests
+  the id of the client's storage as its `replica`. Such a client cannot
+  relay what another replica wrote, or its own edits on top of it, before that
+  replica did
 - Keep a transfer draft per manifest, so a wrong SHA-256 manifest no longer
   blocks a binary, and remove a draft whose seal proves its manifest wrong;
   `writeRanges` and `finish` carry the digest of the manifest in `prepared`
@@ -722,9 +730,29 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   read lock: the write lock is held only to stage received bodies
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
+- Join the history below a received cut when its parent arrives later: a cut
+  names only a revision this replica does not hold
+- Count the revisions that `bounded` keeps back from the heads that lead to
+  them, by the longest way, instead of by depth below the deepest head, so a
+  received head no longer shortens the history of another
+- Link a received keyframe to a parent this replica holds only when its depth
+  follows that parent's. Otherwise both stay competing heads, instead of a
+  refusal of the exchange that brings the parent
+- Refuse a write or a merge with `ECONFLICT` when a received keyframe already
+  names its revision as a parent, whatever depth the keyframe claims. With a
+  fitting depth it was written, and the next change detached all history below
+- Take an offer whose sender has cut the history between two of its heads,
+  instead of refusing it as incomplete: a full replica that holds that history
+  drops the older head
+- Drop a local head when an import shows that a received keyframe follows it,
+  so an offer never names a head beside its own descendant
 - Limit a received state of a mutable or immutable record, alone and joined
   into the stored one, with `maxStateBytes` (8 MiB in memory), an option of
   `open`; a larger one is refused with `ELIMIT`
+- Leave the heads as they are when a write or a merge gives a revision they
+  already follow, instead of making it a head beside its own descendants
+- Store a change made on a merge as a snapshot, so `bounded` and `compact` can
+  cut the history below it: a record merged in every round no longer grows
 - End a range transfer whose peer sends less than 64 KiB in `transferIdle`
   milliseconds of waiting; one byte in that time kept its handle
 - Name the stream of an upload in its `writeRanges` call, so that a worker

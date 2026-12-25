@@ -759,7 +759,11 @@ export interface GrantOptions {
   /**
    * The replica that holds the grant, attested by the application from its
    * own authentication (well-formed, 1 to 256 UTF-8 bytes). It grants no right; without
-   * it the grant is anonymous and its progress is not recorded.
+   * it the grant is anonymous and its progress is not recorded. When it is
+   * the id of the client's storage (`storage.replica`, a UUID), a pushed
+   * version has to be its own and may name edits of other replicas only when
+   * the heads here have seen them. This binds the grant, not its user:
+   * another grant without that id is not checked.
    */
   replica?: string;
   /**
