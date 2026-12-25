@@ -945,3 +945,21 @@ test('next leads through a list and a copy to the end', async (t) => {
   assert.equal((await copy.scan({ before: 8, limit: 3 })).next, null);
   assert.equal((await copy.scan({ before: 9, limit: 3 })).next, 6);
 });
+
+test('a damaged entry is refused by a lookup with its reason', async (t) => {
+  const log = await source(t, 10);
+  const files = createMemoryFiles();
+  const storage = await openStorage(t, { files });
+  const copy = storage.entryCopy('Message', 'room');
+  await copy.store(await log.read({ limit: 10 }));
+  assert.equal((await copy.find('op-3')).seq, 4);
+  const { folder } = entryList({ name: 'Message' }, 'room');
+  const text = await files.read(folder, '0.json');
+  const block = JSON.parse(text);
+  block.entries[3].body.content = { forged: true };
+  await files.write(folder, '0.json', JSON.stringify(block));
+  await assert.rejects(copy.find('op-3'), {
+    code: 'ECORRUPT',
+    message: /corrupted: entry 4: .+/,
+  });
+});

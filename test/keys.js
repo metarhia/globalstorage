@@ -338,3 +338,11 @@ test('a malformed key text makes a history not valid', async () => {
     assert.equal(result.valid, false, publicKey);
   }
 });
+
+test('a file named only by its extension is not a key', async () => {
+  const files = createMemoryFiles();
+  const store = new KeyStore(files);
+  await store.loadOrCreate('data', 'data');
+  await files.write('keys', '.json', '{}');
+  assert.deepEqual(await store.list(), ['data']);
+});

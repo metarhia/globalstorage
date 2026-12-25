@@ -339,3 +339,11 @@ test('or-set is the only add-wins set kind', async () => {
   const message = /Unknown CRDT of Note.tags/;
   await assert.rejects(open({ memory: true, schema }), message);
 });
+
+test('a join drops the repeats of a set that is not valid', () => {
+  const joined = merge(
+    { tags: { $gset: ['a', 'a', 'c'] } },
+    { tags: { $gset: ['b'] } },
+  );
+  assert.deepEqual(joined, { tags: { $gset: ['a', 'b', 'c'] } });
+});

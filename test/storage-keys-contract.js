@@ -337,3 +337,39 @@ test('a grant admits late requests and none twice', () => {
   assert.equal(admit(9001), true);
   assert.equal(admit(9000), true);
 });
+
+test('a lock while a call reads a file leaves it unaudited', async (t) => {
+  const unlockKey = await createUnlockKey();
+  const storage = await open({
+    memory: true,
+    schema,
+    unlockKey,
+    binary: { encryption: { secret: 'media' } },
+  });
+  t.after(() => storage.close());
+  await storage.keys.loadOrCreate('data', 'data');
+  const target = await storage.insert({ count: 1 }, { entity: 'Secret' });
+  const draft = await storage.binary.open({ namespace: 'secret' });
+  await draft.write(Uint8Array.of(1, 2, 3));
+  const file = await storage.binary.openSealed(await draft.seal());
+  await draft.close();
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const reading = async () => {
+    started.resolve();
+    await resume.promise;
+    const bytes = await file.read(0, 3);
+    return { count: bytes.length };
+  };
+  const definition = { name: 'reading', version: 1 };
+  const hash = await SmartContract.save(storage, reading, definition);
+  const contract = await SmartContract.load(storage, hash);
+  const before = await callCount(storage, hash);
+  const calling = contract.execute(storage, { target });
+  await started.promise;
+  await storage.keys.lock();
+  resume.resolve();
+  await assert.rejects(calling, { code: 'ELOCKED' });
+  await storage.keys.unlock(unlockKey);
+  assert.equal(await callCount(storage, hash), before);
+});

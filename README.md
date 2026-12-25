@@ -241,7 +241,9 @@ an open view remain available through `delta()` while the history is resolved.
 
 Only `delete` removes a record: the data of `insert`, `set` and `update`,
 and the changes of `swap`, must be a plain object. Anything else, null
-included, is `ESCHEMA` and writes nothing.
+included, is `ESCHEMA` and writes nothing. The order of its fields is not
+kept: a record is stored with them in alphabetical order, and an application
+sees them so after a restart.
 `set`, `update`, `delete` and `swap` can compare the observed revision under
 the writer lock. A failed comparison returns false. Collection record views
 keep pending edits until `save` succeeds. Changes appear in subscription

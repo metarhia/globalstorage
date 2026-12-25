@@ -856,6 +856,13 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   application's own: a `TypeError` names the missing one at its first use, in
   synchronization, entry lists and contracts. Entry lists took an object
   without them for one that has no filter and showed every entry
+- Store a record as the canonical text of its state, which the write has
+  already made for the checksum: its fields go in alphabetical order
+- Leave a contract call undecided when a lock stops it while it reads a file,
+  as when it reads a record, instead of noting it as failed
+- Name the reason when a lookup in a list copy finds a damaged entry, ignore a
+  service file whose whole name is `.json`, and drop the repeats of a grow-only
+  set in an invalid state when it is merged
 
 ## Local-first implementation
 

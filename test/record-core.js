@@ -509,3 +509,17 @@ test('a delta replays in one copy of the state it changes', async () => {
   assert.deepEqual(state, { present: true, value: expected });
   assert.equal(canonical([snapshot, delta]), before);
 });
+
+test('a record is stored as the canonical text of its state', async (t) => {
+  const files = createMemoryFiles();
+  const schema = { entities: { Doc: { strategy: 'mutable' } } };
+  const storage = await open({ files, schema });
+  t.after(() => storage.close());
+  const data = { b: 1, 10: 'x', 9: 'y', a: { d: 1, c: 2 } };
+  const id = await storage.insert(data, { entity: 'Doc' });
+  const slot = recordSlot(id);
+  const text = await files.read(`records/${slot.slice(0, 2)}`, `${slot}.json`);
+  const { state } = JSON.parse(text);
+  assert.ok(text.endsWith(`"state":${canonical(state)}}`));
+  assert.deepEqual(await storage.get(id), data);
+});

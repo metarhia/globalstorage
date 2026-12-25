@@ -2489,15 +2489,22 @@ const diffGset = (source, target) => {
   return added.length > 0 ? { $gset: added } : CRDT_NO_CHANGE;
 };
 
+const foldGset = (leaves) => {
+  const items = new Map();
+  for (let i = 0; i < leaves.length; i++) {
+    const body = leaves[i].$gset;
+    for (let j = 0; j < body.length; j++) {
+      const item = body[j];
+      items.set(canonical(item), item);
+    }
+  }
+  const texts = Array.from(items.keys()).sort(compareText);
+  return { $gset: texts.map((text) => items.get(text)) };
+};
+
 const joinGset = (source, delta) => {
-  const items = source.$gset;
   const added = diffGset(source, delta);
-  if (added === CRDT_NO_CHANGE) return source;
-  const keyed = items
-    .concat(added.$gset)
-    .map((item) => [canonical(item), item]);
-  keyed.sort((a, b) => compareText(a[0], b[0]));
-  return { $gset: keyed.map((pair) => pair[1]) };
+  return added === CRDT_NO_CHANGE ? source : foldGset([source, added]);
 };
 
 // Later time wins, then larger replica id, then larger value: every replica
@@ -2851,19 +2858,6 @@ const foldCounter = (leaves) => {
     foldCounts(dec, body.dec);
   }
   return { $counter: { inc, dec } };
-};
-
-const foldGset = (leaves) => {
-  const items = new Map();
-  for (let i = 0; i < leaves.length; i++) {
-    const body = leaves[i].$gset;
-    for (let j = 0; j < body.length; j++) {
-      const item = body[j];
-      items.set(canonical(item), item);
-    }
-  }
-  const texts = Array.from(items.keys()).sort(compareText);
-  return { $gset: texts.map((text) => items.get(text)) };
 };
 
 const foldEntries = (target, entries) => {
@@ -5497,13 +5491,9 @@ const logicalRevision = (meta, state, text, hash = digestText) => {
 const recordChecksum = (meta, state, text) =>
   digestText(RECORD_DOMAIN, recordText([recordHeader(meta)], state, text));
 
-const serializeRecord = (meta, state) =>
-  `${
-    HEADER_PREFIX +
-    JSON.stringify(meta) +
-    STATE_SEPARATOR +
-    JSON.stringify(state)
-  }}`;
+// `text` is the canonical text of the state, the one its checksum covers
+const serializeRecord = (meta, text) =>
+  `${HEADER_PREFIX + JSON.stringify(meta) + STATE_SEPARATOR + text}}`;
 
 const parseHeader = (text) => {
   const end = text.indexOf(STATE_SEPARATOR);
@@ -5659,11 +5649,11 @@ const checkRecordState = async (meta, state, text, hash) => {
 
 // A created envelope, checked and ready for RecordFiles.write
 const prepareRecord = (envelope) => {
-  const { meta, state, stored } = envelope;
+  const { meta, state, text } = envelope;
   checkMeta(meta, meta.id);
   return {
     envelope: deepFreeze({ meta, state }),
-    text: serializeRecord(meta, stored),
+    text: serializeRecord(meta, text),
   };
 };
 
@@ -5902,10 +5892,10 @@ class RecordFiles {
       const context = recordContext(meta, version);
       const frame = await sealRecordValue(access, key, value, context);
       stored = { version, frame };
-      storedText = undefined;
+      storedText = canonicalItem(stored);
     }
     meta.checksum = await recordChecksum(meta, stored, storedText);
-    return { meta, state: value, stored };
+    return { meta, state: value, text: storedText };
   }
 
   async write({ envelope, text }) {
@@ -10063,9 +10053,8 @@ const measureUsage = async (files, { signal } = {}) => {
   const visit = (parts, entry) => {
     const { name } = entry;
     if (parts[0] === 'binaries' && parts[2] === 'pending') {
-      if (name.endsWith('.json')) {
-        drafts.add(`${parts[1]}/${name.slice(0, -5)}`);
-      }
+      const draft = jsonStem(name);
+      if (draft !== '') drafts.add(`${parts[1]}/${draft}`);
     }
     const key = areaOf(parts, name, drafts);
     addFile(areas[key], entry);
@@ -11176,7 +11165,6 @@ const checkKeyPair = async (purpose, publicKey, privateKey) => {
 // keys.js
 
 const KEYS_FOLDER = 'keys';
-const KEYS_SUFFIX = '.json';
 const KEYS_CACHE_SIZE = 32;
 const ED25519_BYTES = 32;
 const KEYS_SEAL_DOMAIN = 'gs:key:2';
@@ -11229,7 +11217,7 @@ const checkSamePurpose = ({ id, purpose }, expected) => {
 };
 
 const keyFileName = (id) => {
-  const name = `${id}${KEYS_SUFFIX}`;
+  const name = `${id}.json`;
   if (isSegment(id) && isSegment(name)) return name;
   throw new TypeError(`Invalid key id: ${id}`);
 };
@@ -12178,9 +12166,8 @@ class KeyStore {
     const names = await this.#files.list(KEYS_FOLDER);
     const ids = [];
     for (let i = 0; i < names.length; i++) {
-      const name = names[i];
-      const id = name.slice(0, -KEYS_SUFFIX.length);
-      if (name.endsWith(KEYS_SUFFIX)) ids.push(id);
+      const id = jsonStem(names[i]);
+      if (id !== '') ids.push(id);
     }
     return ids;
   }
@@ -15678,9 +15665,7 @@ class CopyFiles {
     const entry = await this.#entryAt(list, seq, new Map());
     if (entry?.body === undefined || entry.operation !== operation) return null;
     const view = await openEntry(this.#keys, list, entry);
-    const { entity, scope, node } = list;
-    const result = await verifyEntries([view], { entity, scope, node });
-    if (!result.valid) throw corruptedLog(list, `entry ${seq}`);
+    await checkedViews(list, [view]);
     return view;
   }
 
@@ -16379,7 +16364,7 @@ const binaryCipherFiles = (files, options) => {
     if (!protectedKey) return binary.bodies(folder);
     const metas = binaryFolder(namespaceOf(folder), 'cipher-meta');
     const names = await files.list(metas);
-    return names.map((name) => name.slice(0, -5));
+    return names.map(jsonStem).filter((body) => body !== '');
   };
   // A body that does not change while its source is open has its metadata
   // opened once, and its sectors are read without the per-body lock
@@ -16481,8 +16466,6 @@ const binaryBusy = () => codedError('EBUSY', 'Binary is in use');
 
 const binaryOverLimit = () =>
   new RangeError('Binary in-flight byte limit exceeded');
-
-const binaryLocked = () => codedError('ELOCKED', 'Storage is locked');
 
 const binaryComplete = (bytes, length) => {
   if (bytes.byteLength === length) return bytes;
@@ -17450,7 +17433,7 @@ class BinaryReader {
   }
 
   #closedError() {
-    if (this.#isLocked) return binaryLocked();
+    if (this.#isLocked) return lockedError();
     return codedError('ECLOSED', 'Binary reader is closed');
   }
 
@@ -17597,7 +17580,7 @@ class BinaryDraft {
   }
 
   #closedError() {
-    if (this.#isLocked) return binaryLocked();
+    if (this.#isLocked) return lockedError();
     return codedError('ECLOSED', 'Binary draft is closed');
   }
 
@@ -18348,7 +18331,7 @@ class BinaryStore {
       }
       if (isDone) return result.value;
       if (result !== null && isHandle) await result.value.close();
-      if (!isWaiting) throw binaryLocked();
+      if (!isWaiting) throw lockedError();
     }
   }
 
