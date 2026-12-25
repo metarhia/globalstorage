@@ -1471,14 +1471,47 @@ call gives the same answer each time; a refused `merge()` is replaced by such a
 write.
 
 A replica that takes a compacted record can hold an older head it cannot place
-below the new one. Both stay heads until a write or a merge joins them, also
-when a peer still has the history between the two: the import does not ask for
-it again, as one small change could then cost the whole history each time.
-The same holds after a conflict was joined: when retention has cut the merge
-away, a replica that still holds both old heads keeps them beside the new one,
-and the replica that joined them takes them back at its next exchange. For
-such heads `merge()` answers `missing`. A write with all heads as `parents`
-joins them on every replica.
+below the new one: a tablet that was off for longer than `absence`, say, while
+the others changed the record more often than `bounded` or `compact` keeps. In
+a session with its uplink the replica drops such heads for the ones the uplink
+offers, when two things show that the uplink has them below: it has
+acknowledged this very state of the record, and what it offers was cut above
+them. A conflict that it has seen resolved goes in the same way. The dropped
+versions leave the disk with the next retention of the record; `full` keeps
+them, though nothing leads to them. An edit session opened on one keeps it, and
+its save conflicts with the new version.
+
+Both stay heads in the other cases:
+
+- the record has a change that the uplink has not acknowledged, was refused, or
+  was never offered, as in a session that only pulls, or one whose access may
+  not read the record. This is a real edit made apart, and all heads of the
+  record stay with it. A session remembers only the newest change that it passed
+  over unread, and takes no version away that is older. A connection that broke
+  before the answer to a push looks the same, although the uplink has the edit:
+  then an old version can return as a conflict, on some replicas only, and one
+  resolution may not end it on the others;
+- the uplink offers a history that is whole, or cut only below the older head.
+  It lost the edit, as a node restored from a backup does, or one that evicted
+  the record, and gets it back;
+- another node has taken the place of the one that acknowledged;
+- the older head is signed: only a signature that follows it can replace it,
+  and what the uplink says is none;
+- the other side is no uplink: a peer of `sync.exchange()`, or pages that two
+  storages exchange directly.
+
+One loss stays unseen. A node that went back to a backup, or evicted the record,
+and then took so many changes that its history is cut above the lost edit
+answers as one that has the edit below. The device drops it then. Open a
+restored copy with `{ restored: true }`: its new replica id tells the devices
+that it is not the node that acknowledged, and they keep and send what it lacks.
+Evict a record on a node only when its uplink holds it.
+
+The conflict then reaches the uplink and every replica without the whole
+history. The import does not ask a peer for the history between the two, as one
+small change could then cost the whole history each time. For such heads
+`merge()` answers `missing`, however often it is asked: a person decides with
+`resolve`, or a write with all heads as `parents` joins them on every replica.
 
 Received bodies are staged in `staging/` for the import alone: no other reader,
 export or retention plan sees them. Only the storage quota bounds a history that
@@ -1666,9 +1699,22 @@ record revision on every replica. Each replica keeps its own local history
 of the versions it stored. An export sends the current heads with their
 states and clocks; `revisionNodes` answers `EACCESS` for these records. The
 receiver drops versions that its heads have seen, adopts successors and keeps
-concurrent versions as competing heads; `get` then answers `ECONFLICT`. The
-heads of a record have to fit in one page (1 MiB as UTF-16) together: a
-version that would exceed it is refused with `ELIMIT` until they are resolved.
+concurrent versions as competing heads; `get` then answers `ECONFLICT`.
+
+The heads of a record have to fit in one page together: 1 MiB as UTF-16, about
+524,000 characters. A version of more never leaves its replica, and of a record
+above about 262,000 characters a node cannot hold two versions, however small
+the edits. It keeps the one that came first and refuses the other with
+`ELIMIT`. The replica whose edit was refused takes the version of its uplink
+beside its own all the same: its person sees the conflict, and the resolution,
+one version again, goes to the node and to everyone. Until then the others see
+the first version alone, and the refused one is in `sync.refused()` there. A
+pull from the uplink can leave on a record the versions this replica made and
+one page of versions of others; one beyond that is refused. Versions of this
+replica that come back from the uplink after an eviction count with the others,
+and so does everything a peer of `sync.exchange()` sends. Keep long documents
+and images in binaries.
+
 Two competing heads reconcile automatically only when their states are equal,
 or when this replica holds every common version both clocks witnessed and
 those agree, and the three-way merge has no field conflict (the collection's
@@ -1737,6 +1783,18 @@ access object of the application's own needs `trustClocks: true` or a storage
 id as `replica` too. The clocks a client pulls are not checked: it trusts its
 uplink, and `Permissions.local(rules)` without a `replica` trusts them unless
 told `trustClocks: false`. No version is signed by the replica that made it.
+
+So a device trusts its own node, for `snapshot` and for `history` alike. A
+compromised node can say that a version has seen an edit of the device, also one
+of a `snapshot` collection that the device has not sent yet, since those are
+numbered in a row. The device then replaces that edit without a conflict, and
+the application gets an ordinary `change` from outside. The replaced version
+stays in the local history under `retention: 'full'`. An honest node cannot do
+this by mistake, and neither can another client through an honest node. A node
+can also withhold edits or offer old ones, which no check on a device finds. For
+an application whose node is not trusted, sign the records (`sign: 'required'`
+or an `authority`): a node cannot make a signed version, nor put an unsigned one
+in its place.
 
 A received version that reuses the edit of a different version is
 `EPROTOCOL` too. Each version is always checked against the current heads
@@ -1905,10 +1963,18 @@ keeps heads, deletion heads, the merge bases of competing heads and the base
 of every unexpired edit session, local or registered here by another
 replica, and `age` keeps a revision whose store time is unknown.
 
-A revision of several parents keeps them, so retention never cuts right below
-a merge. The change after a merge is therefore stored as a snapshot, where it
-can cut. Merges made one on another, without a change between them, are all
-kept until a change follows and leaves the bounds.
+`count` is a depth, the steps back from a head, not a number of revisions. A
+revision of several parents keeps them, so retention never cuts right below a
+merge and a history with merges holds more than `count`:
+
+- a merge and an ordinary edit in turn: about 31 revisions at `count: 20`;
+- merges one on another, without an edit between them: two more for each,
+  without end. A device that only pushes (`direction: 'push'`) does this, when
+  someone else has changed the record: each of its edits is merged.
+
+The edit after a merge is stored as a snapshot, where retention can cut.
+`compact` is back to its size with the first ordinary edit, `bounded` with as
+many as `count`. What bounds the rest is the quota of the disk.
 
 | Data                                          | Kept by                                              |
 | --------------------------------------------- | ---------------------------------------------------- |

@@ -58,6 +58,21 @@ test('unsent records stay unsettled while an uplink lacks them', async () => {
   assert.equal(progress.settled(1, now), false);
 });
 
+test('another uplink in the place of one starts anew', async () => {
+  const files = createMemoryFiles();
+  const progress = new ReplicaProgress(files, ABSENCE);
+  const key = 'a'.repeat(40);
+  const now = 1000 * DAY;
+  await progress.ack(key, 'uplink', 'old', 9, now);
+  await progress.ack(key, 'uplink', 'new', 2, now);
+  const again = new ReplicaProgress(files, ABSENCE);
+  await again.load();
+  for (const entries of [progress, again]) {
+    const { replica, seq } = entries.entry(key);
+    assert.deepEqual([replica, seq], ['new', 2]);
+  }
+});
+
 test('progress files keep new entries, moved positions and marks', async () => {
   const files = createMemoryFiles();
   const progress = new ReplicaProgress(files, ABSENCE);

@@ -922,12 +922,24 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   checks its own signature before it is stored, and a member can no longer end
   the signatures of others by naming the highest `serial` in his own; a write
   after the highest of an `authority` is `ELIMIT`
+- Drop an old version for the one of the uplink when what the uplink sends was
+  cut by retention above it, the same uplink had acknowledged the old one and
+  the record has not changed since. A device that was away longer than `absence`
+  brought it back as a conflict for everyone, and so it did with a resolved one.
+  Signed versions still compete
+- Take the version of the uplink beside one's own in a versioned `snapshot`
+  collection also when both do not fit in a page of 1 MiB. Each side refused
+  the other, and neither showed a conflict
 - List a refused record once for each session: one that a peer of
   `sync.exchange()` took left the list although the uplink had refused it. A
   dismissed push refusal stays in its file, out of the list, so that the
   record is not taken for one the uplink holds. A session that may not read a
   refused record leaves it in the list. Retention waits for a refused record no
   longer than `absence`, and not at all when the file of refusals is damaged
+- Reject `sync.recover()` when the acknowledged position cannot be reset, and
+  start that position anew when another node takes the place of the uplink: what
+  the earlier node had acknowledged could count for the new one. A peer of
+  `sync.exchange()` has a position of its own, also under the name of the uplink
 
 ## Local-first implementation
 

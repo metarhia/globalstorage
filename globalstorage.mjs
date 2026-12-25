@@ -4927,7 +4927,8 @@ const mergeBases = (order, heads, nodes) => {
 // history: as for describeGraph, children first
 // Nodes `beyond` the cuts are leftovers no head reaches: never a revision
 // to retain, and kept only as merge bases or their descendants
-const compactPlan = ({ order, missing, cuts }, heads, retain = []) => {
+const compactPlan = (history, heads, retain = [], bases = []) => {
+  const { order, missing, cuts } = history;
   const nodes = new Map(order.map((node) => [node.hash, node]));
   const reached = new Map(
     order.filter(({ beyond }) => !beyond).map((node) => [node.hash, node]),
@@ -4936,7 +4937,8 @@ const compactPlan = ({ order, missing, cuts }, heads, retain = []) => {
   checkKnownRevisions(reached, retain);
   // Deltas and merges cannot be planned around a dependency that is absent
   if (missing.size > 0) return { remove: [], boundaries: [...cuts].sort() };
-  const keep = new Set(retain.concat(mergeBases(order, heads, nodes)));
+  const shared = mergeBases(order, heads, nodes);
+  const keep = new Set([...retain, ...bases, ...shared]);
   for (let i = order.length - 1; i >= 0; i--) {
     const { hash, parents } = order[i];
     if (parents.some((parent) => keep.has(parent))) keep.add(hash);
@@ -5018,7 +5020,7 @@ const retentionPlan = (history, heads, options) => {
   if (policy === 'full') return null;
   const policyKeep =
     policy === 'bounded' ? boundedKeep(history.order, heads, bounds, now) : [];
-  return compactPlan(history, heads, keep.concat(policyKeep));
+  return compactPlan(history, heads, policyKeep, keep);
 };
 
 // Records under `state` are written as snapshots only, so their heads stand
@@ -25118,8 +25120,8 @@ class ReplicaProgress {
     return true;
   }
 
-  // Records `seq` as acknowledged, never lowering it; a reset lowers an
-  // uplink entry explicitly
+  // Records `seq` as acknowledged, never lowering it for the same replica: a
+  // reset does, and another uplink in the place of the earlier starts anew
   async ack(key, kind, replica, seq, now = Date.now()) {
     const known = this.#entries.get(key);
     if (!known) {
@@ -25132,19 +25134,21 @@ class ReplicaProgress {
       await this.#save(key);
       return true;
     }
-    known.seq = Math.max(known.seq, seq);
+    const isOther = known.replica !== replica;
+    known.seq = isOther ? seq : Math.max(known.seq, seq);
     known.replica = replica;
     known.acked = Math.max(known.acked, now);
     const saved = this.#saved.get(key);
     const moved = known.seq > saved.seq && now - saved.acked >= SEQ_SAVE_MS;
     const isOld = known.acked - saved.acked >= MARK_INTERVAL;
-    if (moved || isOld) await this.#save(key);
+    if (moved || isOld || isOther) await this.#save(key);
     return true;
   }
 
   async reset(key) {
     const entry = this.#entries.get(key);
-    if (!entry || entry.seq === 0) return;
+    if (!entry) return;
+    // Written again also at 0: an earlier write of it may have failed
     entry.seq = 0;
     await this.#save(key);
   }
@@ -26274,6 +26278,12 @@ const checkedPage = (page, check) => {
 
 const checkPage = (page) => page[KEY_CHECK]?.();
 
+// The highest sequence of a shared record that the page passed over without
+// offering it. Under a symbol too: the other side must not learn of it
+const PASSED = Symbol('records passed over');
+
+const passedBy = (page) => page[PASSED];
+
 const canRead = async (internals, envelope, access) => {
   if (!envelope) return false;
   const { meta } = envelope;
@@ -26388,8 +26398,20 @@ const snapshotPage = (storage, cursor, options, guard) => {
     const selects = selectionMatcher(selection);
     // A header no rule could let this grant read is passed over unread: a
     // protected one would need its keys, any one costs a read
-    const isSelected = (meta) =>
-      meta.sync !== 'local' && selects(meta) && access.mayPermit('read', meta);
+    let passed = 0;
+    const pass = ({ seq }) => {
+      passed = Math.max(passed, seq);
+    };
+    const isSelected = (meta) => {
+      if (meta.sync === 'local' || !selects(meta)) return false;
+      const isRead = access.mayPermit('read', meta);
+      if (!isRead) pass(meta);
+      return isRead;
+    };
+    const pageOf = (position, more) => {
+      access.signal.throwIfAborted();
+      return { records, cursor: position, more, [PASSED]: passed };
+    };
     const take = async (envelope, entry, next) => {
       access.signal.throwIfAborted();
       const meta = envelope?.meta;
@@ -26410,6 +26432,8 @@ const snapshotPage = (storage, cursor, options, guard) => {
           // in the page add nothing
           offered.add(meta.id);
           bytes += size;
+        } else {
+          pass(meta);
         }
       }
       position = next;
@@ -26428,8 +26452,7 @@ const snapshotPage = (storage, cursor, options, guard) => {
         const envelope = isRead ? await files.read(meta.id, text) : null;
         const accepted = await take(envelope, null, { scan: slot, horizon });
         if (!accepted || ++visits === PAGE_VISITS) {
-          access.signal.throwIfAborted();
-          return { records, cursor: position, more: true };
+          return pageOf(position, true);
         }
       }
       position = horizon;
@@ -26437,11 +26460,7 @@ const snapshotPage = (storage, cursor, options, guard) => {
     const select = (entry) => !entry.local && isSelected(entry);
     const page = await internals.journal.changes(position, select, limit);
     if (page.reset) {
-      return {
-        records,
-        cursor: { scan: '', horizon: page.cursor },
-        more: true,
-      };
+      return pageOf({ scan: '', horizon: page.cursor }, true);
     }
     const batches = recordBatches(page.entries);
     for (const entry of page.entries) {
@@ -26452,13 +26471,9 @@ const snapshotPage = (storage, cursor, options, guard) => {
       const next = { epoch: page.cursor.epoch, seq: entry.seq };
       const batch = batches.get(entry.id);
       const accepted = await take(envelope, batch, next);
-      if (!accepted) {
-        access.signal.throwIfAborted();
-        return { records, cursor: position, more: true };
-      }
+      if (!accepted) return pageOf(position, true);
     }
-    access.signal.throwIfAborted();
-    return { records, cursor: page.cursor, more: page.more };
+    return pageOf(page.cursor, page.more);
   });
 };
 
@@ -26523,7 +26538,9 @@ const filteredPage = async (storage, start, options, guard) => {
     const args = checks.get(message.id);
     if (!args) continue;
     const allowed = await access.canRead(...args);
+    const [{ seq }] = args;
     if (allowed) records.push(message);
+    else page[PASSED] = Math.max(page[PASSED], seq);
   }
   const isCurrent = await internal.observe(() => {
     access.signal.throwIfAborted();
@@ -27326,11 +27343,23 @@ const receiveVersions = async (
   const isSame = sameJson(heads, previous);
   if (isSame && !addsSignature(message, before?.meta, heads)) return false;
   const stateOf = (hash) => states.get(hash) ?? reconstruct(hash, load);
+  let counted = heads;
+  if (options.pull === true) {
+    // The versions this replica made stay beside those of its uplink, so that
+    // its person sees the conflict, also when they do not fit together. What
+    // others made fits by itself, however many an uplink sends in turn
+    const nodes = await Promise.all(heads.map(load));
+    const isOwn = ({ clock }) => clock.dot?.[0] === replica;
+    // Only the uplink says that this replica made one that came back after an
+    // eviction, so then all count
+    const isRestored = result.fresh.some(isOwn);
+    if (!isRestored) counted = heads.filter((hash, i) => !isOwn(nodes[i]));
+  }
   const { version: schema } = entity;
-  const fields = { heads, schema, deleted: message.deleted };
+  const fields = { heads: counted, schema, deleted: message.deleted };
   const joined = importedProofs(fields, entity, before?.meta, message);
   if (heads.length > 1 || joined.proofs) {
-    await checkHeadsCost(message, joined, heads, load, stateOf);
+    await checkHeadsCost(message, joined, counted, load, stateOf);
   }
   const current = heads.length === 1 ? await stateOf(heads[0]) : null;
   const prior =
@@ -27753,6 +27782,28 @@ class RevisionImport {
     );
   }
 
+  // Local heads that the peer has had and follows with versions that do not
+  // lead to them: retention cut what lay between. They are its past, not an
+  // edit it never saw. A signed one stays, as only a signature that follows it
+  // can take it away. `cutDepth` is the depth of the highest cut in what the
+  // peer sent, below which it may have had them
+  async pastHeads(heads, cutDepth) {
+    const { before, message, previous } = this;
+    const isPrevious = (hash) => previous.includes(hash);
+    const isOffered = (hash) => message.heads.includes(hash);
+    const past = heads.filter((hash) => isPrevious(hash) && !isOffered(hash));
+    const isAhead = message.heads.every((hash) => heads.includes(hash));
+    if (!this.acknowledged || past.length === 0 || !isAhead) return [];
+    if (signedHeads(before.meta, past).length > 0) return [];
+    // No cut above one of them: the history the peer has now is whole and does
+    // not contain it. The peer lost it, as a node restored from a copy does
+    for (const hash of past) {
+      if ((await this.held(hash)).depth >= cutDepth) return [];
+    }
+    const isPast = await this.acknowledged(before.meta);
+    return isPast ? past : [];
+  }
+
   async apply() {
     const { internal, message, before, entity } = this;
     const { id, heads: advertised } = message;
@@ -27798,6 +27849,7 @@ class RevisionImport {
       if (!this.arrived.has(hash)) continue;
       floor = Math.min(floor, (await this.held(hash)).depth);
     }
+    let cutDepth = 0;
     const walk = new RevisionWalk(this.read, cuts);
     if ((await walk.pushAll(advertised, ADVERTISED)).length > 0) {
       throw this.changed(codedError('EPROTOCOL', 'Missing advertised head'));
@@ -27818,6 +27870,10 @@ class RevisionImport {
       if (missing.length > 0) {
         throw this.changed(codedError('EPROTOCOL', 'Missing revision base'));
       }
+      // A cut hides revisions up to the depth of the parent of its keyframe
+      const isCut = unlinked !== null || cutOf(node, cuts) !== null;
+      const isNewCut = isCut && this.arrived.has(hash);
+      if (isNewCut) cutDepth = Math.max(cutDepth, node.depth - 1);
       const isSent = this.arrived.has(hash) && !cutOf(node, this.cuts);
       if (unlinked !== null) {
         // A correct sender declares such a parent cut
@@ -27889,6 +27945,12 @@ class RevisionImport {
     let heads = [...headsToKeep].sort();
     await this.checkSigned(heads, cuts);
     const saved = await this.savedCuts(cuts, checked, reached);
+    const past = await this.pastHeads(heads, cutDepth);
+    if (past.length > 0) {
+      heads = advertised.toSorted();
+      // As cuts they show the retention what lies below them
+      if (entity.retention !== 'full') past.forEach((hash) => saved.add(hash));
+    }
     const boundaries = [...saved].sort();
     const staged = { stage: this.stage, hashes: checked };
     // Revisions that came below a stored keyframe change no head and are
@@ -28001,6 +28063,7 @@ const beginRevisionImport = async (
       access,
       signal,
       recovery: options.recovery === true,
+      acknowledged: options.acknowledged ?? null,
       charge: options.charge ?? uncharged,
     });
     try {
@@ -29346,7 +29409,11 @@ class SyncSession {
 
   async #loadState() {
     const name = this.#options.peer ?? this.#connection.url ?? 'uplink';
+    // A peer of an exchange has a key of its own: one that repeats what the
+    // uplink says of itself would else acknowledge in its name
+    const role = this.#isUplink ? 'uplink' : 'exchange';
     this.#file = await peerFile([
+      role,
       String(name),
       this.#selection,
       this.#options.policyId ?? null,
@@ -29507,9 +29574,11 @@ class SyncSession {
     if (reset) {
       if (!verify) return 'identity';
       if (this.#options.allowReset === false) return 'reset';
+      // First: when it fails, the next cycle sees the reset again
+      await this.#resetProgress();
       state.pull = null;
       state.push = null;
-      await this.#resetProgress();
+      state.passed = 0;
       this.#offerAll();
       this.#internals.emit('reset', { replica: boundary.replica });
     }
@@ -29706,13 +29775,8 @@ class SyncSession {
   }
 
   // A remote reset or an approved recovery pushes everything again
-  async #resetProgress() {
-    const internals = this.#internals;
-    try {
-      await internals.progress.reset(this.#uplinkKey);
-    } catch (error) {
-      internals.emit('error', error);
-    }
+  #resetProgress() {
+    return this.#internals.progress.reset(this.#uplinkKey);
   }
 
   #revisionNodes(offer, cursor, request) {
@@ -29751,10 +29815,26 @@ class SyncSession {
     this.#unknownRefusals++;
   }
 
+  // Whether the uplink has had this very state of the record: the position
+  // it acknowledged also passes a record that it refused or was not offered.
+  // What another replica acknowledged in its place says nothing of this one
+  async #isAcknowledged({ id, seq }) {
+    const { progress } = this.#internals;
+    const entry = progress.entry(this.#uplinkKey);
+    if (entry?.replica !== this.#state.replica || seq > entry.seq) return false;
+    // Nobody offered what a session was not allowed to read
+    if (seq <= (this.#state.passed ?? 0)) return false;
+    const isRefused = await this.#refused.has(id, 'push', this.#uplinkKey);
+    if (isRefused) return false;
+    const { access } = this.#options;
+    return currentRead(this.#storage, id, null, access);
+  }
+
   // A refused record is listed and the page goes on; a listed one that
   // passes leaves the list. A delta joins only onto the state it follows,
   // so a listed record that comes as one is asked for again whole. A stale
-  // replica's conflicts are marked as such (D11.4, D11.9)
+  // replica's conflicts are marked as such (D11.4, D11.9). Only the uplink is
+  // believed about what it has had of this replica, no peer of an exchange
   async #applyPage(records, selection, refused = new Set()) {
     const ids = records.map((record) => record?.id).filter(isRecordId);
     const source = this.#uplinkKey;
@@ -29766,6 +29846,7 @@ class SyncSession {
       await this.#refuse(record, error, 'pull');
       refused.add(record.id);
     };
+    const acknowledged = (meta) => this.#isAcknowledged(meta);
     await importPage(
       this.#storage,
       records.filter((r) => !isPartial(r)),
@@ -29775,6 +29856,8 @@ class SyncSession {
         signal: this.signal,
         revisionNodes: (...args) => this.#revisionNodes(...args),
         recovery: this.#stale !== null,
+        pull: this.#isUplink,
+        acknowledged: this.#isUplink ? acknowledged : null,
         refuse,
       },
     );
@@ -30083,6 +30166,12 @@ class SyncSession {
         selection: this.#selection,
       });
       await this.#pushPage(page);
+      const passed = Math.max(this.#state.passed ?? 0, passedBy(page));
+      if (passed !== (this.#state.passed ?? 0)) {
+        this.#state.passed = passed;
+        // Before the acknowledged position passes them too
+        await this.#saveState(this.signal);
+      }
       this.#state.push = page.cursor;
       await this.#ackPush(page.cursor);
       if (!page.more) {
@@ -30312,9 +30401,12 @@ class SyncSession {
     this.#state.remote = null;
     this.#state.pull = null;
     this.#state.push = null;
+    this.#state.passed = 0;
     if (options.replica) this.#state.replica = options.replica;
+    // First: beside the new state, what the earlier uplink acknowledged would
+    // count for this one after a stop between the two
+    await this.#track(this.#resetProgress());
     await this.#track(this.#saveState(signal));
-    await this.#resetProgress();
   }
 }
 
@@ -32610,16 +32702,14 @@ class Storage {
     return staged.hashes.some((hash) => !removed.has(hash));
   }
 
-  // Bases of unexpired edit sessions, local and remote, that the history
-  // still reaches: a compaction keeps them and what descends from them
+  // Bases of unexpired edit sessions, local and remote, that are stored: a
+  // compaction keeps them and what descends from them. One may be below a cut,
+  // when an import has put other heads in the place of its own
   #editBases(id, history) {
     const bases = this.#edits.bases(id);
     if (bases.length === 0) return bases;
-    const reached = new Set();
-    for (const node of history.order) {
-      if (!node.beyond) reached.add(node.hash);
-    }
-    return bases.filter((hash) => reached.has(hash));
+    const stored = new Set(history.order.map(({ hash }) => hash));
+    return bases.filter((hash) => stored.has(hash));
   }
 
   // The part of a compaction plan that changes something. A revision import
@@ -32628,13 +32718,16 @@ class Storage {
     const { remove, boundaries } = plan;
     const removing = new Set(remove);
     const referenced = new Set();
-    for (const { hash, parents, unlinked } of history.order) {
+    for (const { hash, parents, unlinked, beyond } of history.order) {
       if (removing.has(hash)) continue;
+      // Kept below a cut, which alone leads there
+      if (beyond) referenced.add(hash);
       for (const parent of parents) referenced.add(parent);
       if (unlinked !== null) referenced.add(unlinked);
     }
     // Once the removals are done, only cuts that a kept node references
-    // stay: the rest name nodes that are gone and that nothing needs
+    // stay, or that name a kept one below: the rest name nodes that are gone
+    // and that nothing needs
     const pruned = boundaries.filter((hash) => referenced.has(hash));
     const isUnion = !sameMembers(boundaries, history.cuts);
     // A missing node hides the kept nodes below it, and their cuts with them
@@ -33049,8 +33142,8 @@ class Storage {
           throw new TypeError('Invalid retained revisions');
         }
         const history = await this.#records.history(id, { beyond: true });
-        const kept = retain.concat(this.#editBases(id, history));
-        const plan = compactPlan(history, before.meta.heads, kept);
+        const bases = this.#editBases(id, history);
+        const plan = compactPlan(history, before.meta.heads, retain, bases);
         const removed = await this.#compactNodes(id, history, plan);
         return { removed };
       });
