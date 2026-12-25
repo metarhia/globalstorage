@@ -957,12 +957,15 @@ const pushers = async (t, options = {}) => {
     await socket.load('globalstorage');
     const remote = socket.api.globalstorage;
     // Another grant of the same client
-    const start = async () => {
+    const pusher = () => {
       const token = permissions.grant(rules);
-      const push = async (envelope) => {
+      return async (envelope) => {
         const { progress } = await remote.importPage({ token, envelope });
         return progress;
       };
+    };
+    const start = async () => {
+      const push = pusher();
       const progress = await push({ offer });
       assert.equal(progress.more, true);
       const finish = async () => {
@@ -971,21 +974,74 @@ const pushers = async (t, options = {}) => {
       };
       return { finish };
     };
-    return { start };
+    return { start, pusher };
   };
   return { connect, db, files, offer };
 };
 
 test('an offer replaces the pushed import that waits longest', async (t) => {
-  const { connect, db, offer } = await pushers(t);
-  const waiting = [];
-  for (let i = 0; i < 9; i++) {
-    const client = await connect();
-    waiting.push(await client.start());
+  for (const maxImports of [undefined, 3]) {
+    const { connect, db, offer } = await pushers(t, { maxImports });
+    const places = maxImports ?? 64;
+    const waiting = [];
+    for (let i = 0; i <= places; i++) {
+      const client = await connect();
+      waiting.push(await client.start());
+    }
+    await assert.rejects(waiting[0].finish(), { code: 403 });
+    assert.equal((await waiting[1].finish()).more, false);
+    assert.equal((await waiting[places].finish()).more, false);
+    assert.deepEqual(await db.get(offer.id), { n: 2 });
   }
-  await assert.rejects(waiting[0].finish(), { code: 403 });
-  assert.equal((await waiting[8].finish()).more, false);
-  assert.deepEqual(await db.get(offer.id), { n: 2 });
+  await assert.rejects(pushers(t, { maxImports: 0 }), RangeError);
+});
+
+test('a client has a share of the staging', async (t) => {
+  const { offer, revisionNodes } = await source(t, 100);
+  // Each body counts as a block of a disk, however short it is
+  const stagedBytes = 100 * 4096;
+  const { connect, db, files } = await pushers(t, { stagedBytes });
+  // Pushes pages of the history until it ends or `count` have gone
+  const history = [offer, revisionNodes];
+  const send = async (push, count = Infinity, from = history) => {
+    const [message, read] = from;
+    let progress = await push({ offer: message });
+    let cursor = null;
+    for (let i = 0; i < count && progress.more; i++) {
+      const page = await read(message, cursor, progress);
+      cursor = page.cursor;
+      const { nodes, depth } = page;
+      const more = cursor !== null;
+      progress = await push({ id: progress.id, nodes, depth, more });
+    }
+    return progress;
+  };
+  const client = await connect();
+  const refused = await send(client.pusher());
+  assert.equal(refused.refused.code, 'ELIMIT');
+  assert.equal(refused.more, false);
+  assert.deepEqual(await stagedNames(files), []);
+  assert.equal(await db.has(offer.id), false);
+  // Imports of one client add up, whatever grants they have
+  const held = await send(client.pusher(), 1);
+  assert.equal(held.more, true);
+  const staged = (await stagedNames(files)).length;
+  assert.ok(staged > 50 && staged <= 100, `${staged}`);
+  // One that would fit alone is no refusal: it may pass later
+  await assert.rejects(send(client.pusher(), 1), { code: 409 });
+  // Another client has a share of its own
+  const other = await connect();
+  assert.equal((await send(other.pusher(), 1)).more, true);
+  // A history of as many revisions as there are blocks passes
+  const whole = await source(t, 99);
+  const last = await connect();
+  const passed = await send(last.pusher(), Infinity, [
+    whole.offer,
+    whole.revisionNodes,
+  ]);
+  assert.deepEqual([passed.more, passed.refused], [false, undefined]);
+  assert.deepEqual(await db.get(whole.offer.id), { n: 99 });
+  await assert.rejects(pushers(t, { stagedBytes: 0 }), RangeError);
 });
 
 test('a client has a share of the pushed imports', async (t) => {

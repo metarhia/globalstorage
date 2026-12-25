@@ -6,7 +6,7 @@ const { open, Permissions } = require('..');
 const { createMemoryFiles, createUuid } = require('..');
 const { RefusedRecords } = require('../lib/conflicts.js');
 const { logicalRevision } = require('../lib/records.js');
-const { Connection, serveStorage } = require('./utils/metacom.js');
+const { Connection, serveStorage, until } = require('./utils/metacom.js');
 const { useTemp } = require('./utils/temp.js');
 
 const rules = [{ scope: 'room', read: true, write: true, delete: true }];
@@ -26,8 +26,8 @@ const refusing = () => {
   return { state, validate };
 };
 
-const serve = (db, grant = rules) => {
-  const { units, permissions, service } = serveStorage(db);
+const serve = (db, grant = rules, settings = {}) => {
+  const { units, permissions, service } = serveStorage(db, settings);
   const connect = () => {
     const socket = new Connection(units);
     const token = permissions.grant(grant);
@@ -112,9 +112,9 @@ test('a page looks up its records, not every refused one', async () => {
   for (const id of kept) {
     await refused.save({ id, entity: 'record', scope: 'room' }, error, origin);
   }
-  const found = await refused.listed(ids, 'pull');
+  const found = await refused.listed(ids, 'pull', 'uplink');
   assert.deepEqual([...found], kept);
-  assert.equal((await refused.listed(ids, 'push')).size, 0);
+  assert.equal((await refused.listed(ids, 'push', 'uplink')).size, 0);
   assert.equal(lists, 0);
 });
 
@@ -362,6 +362,281 @@ test('a revision offer is refused at the offer or at a page', async (t) => {
   assert.equal(await remote.has(denied), false);
 });
 
+test('a history over the limit is sent once until it changes', async (t) => {
+  const settings = {
+    memory: true,
+    schema: { entities: { Doc: { strategy: 'versioned' } } },
+  };
+  const remote = await open(settings);
+  const local = await open(settings);
+  // Nine bodies of one block each
+  const server = serve(remote, rules, { stagedBytes: 9 * 4096 });
+  t.after(async () => {
+    await server.service.close();
+    await Promise.all([local.close(), remote.close()]);
+  });
+  const id = await local.insert({ n: 0 }, doc);
+  for (let n = 1; n < 10; n++) await local.update(id, { n });
+  const sent = async (exchange) => {
+    const socket = await attach(local, server);
+    await exchange();
+    const { length } = pushes(socket);
+    const { items } = await local.sync.refused({ direction: 'push' });
+    await local.sync.detach();
+    return { length, codes: items.map((item) => item.code) };
+  };
+  const run = () => local.sync.sync();
+  const first = await sent(run);
+  assert.deepEqual(first, { length: 2, codes: ['ELIMIT'] });
+  assert.equal(await remote.has(id), false);
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await sent(run), { length: 0, codes: ['ELIMIT'] });
+  }
+  const other = await local.insert({ n: 0 }, doc);
+  assert.deepEqual(await sent(run), { length: 2, codes: ['ELIMIT'] });
+  assert.deepEqual(await remote.get(other), { n: 0 });
+  // Asked to, or once the record changed, it goes again
+  const retry = () => local.sync.retry();
+  assert.deepEqual(await sent(retry), first);
+  await local.update(id, { n: 10 });
+  assert.deepEqual(await sent(run), first);
+  assert.deepEqual(await sent(run), { length: 0, codes: ['ELIMIT'] });
+});
+
+// Histories of ten and nine bodies, each of one block, fit one at a time
+const historiesOf = async (t) => {
+  const settings = {
+    memory: true,
+    schema: { entities: { Doc: { strategy: 'versioned' } } },
+  };
+  const remote = await open(settings);
+  const local = await open(settings);
+  const limits = { stagedBytes: 12 * 4096 };
+  const server = serve(remote, general, limits);
+  t.after(async () => {
+    await server.service.close();
+    await Promise.all([local.close(), remote.close()]);
+  });
+  const write = async (scope, count) => {
+    const id = await local.insert({ n: 0 }, { entity: 'Doc', scope });
+    for (let n = 1; n < count; n++) await local.update(id, { n });
+    return id;
+  };
+  return { remote, local, server, write };
+};
+
+test('histories pushed at once on a connection both pass', async (t) => {
+  const { remote, local, server, write } = await historiesOf(t);
+  const first = await write('a', 10);
+  const second = await write('b', 9);
+  const { socket, options } = server.connect();
+  const other = server.connect().options;
+  const session = (settings, scope) => {
+    const selection = { scope };
+    return { ...settings, access: plain, selection };
+  };
+  await local.sync.attach(socket, session(options, 'a'));
+  const peer = await local.sync.exchange(socket, session(other, 'b'));
+  await Promise.all([local.sync.sync(), peer.run()]);
+  await peer.close();
+  assert.deepEqual(await remote.get(first), { n: 9 });
+  assert.deepEqual(await remote.get(second), { n: 8 });
+  assert.deepEqual((await local.sync.refused()).items, []);
+});
+
+// The uplink answers with a conflict what `isBusy` takes of the messages
+const busyFor = async (socket, isBusy) => {
+  await socket.load('globalstorage');
+  const { importPage } = socket.api.globalstorage;
+  const offers = [];
+  socket.api.globalstorage.importPage = async (...args) => {
+    const [{ envelope: message }] = args;
+    if (message.offer) offers.push(message.offer.id);
+    if (!isBusy(message)) return importPage(...args);
+    throw Object.assign(new Error('Conflict'), { code: 409 });
+  };
+  return offers;
+};
+
+test('a push waits for the room that another import takes', async (t) => {
+  const { remote, local, server, write } = await historiesOf(t);
+  const id = await write('a', 10);
+  const { socket, options } = server.connect();
+  let refusals = 0;
+  // The first offer finds no room, as beside an import of another program
+  await busyFor(socket, () => refusals++ === 0);
+  const events = [];
+  local.on('error', (error) => events.push(error));
+  local.on('refused', (entry) => events.push(entry));
+  await local.sync.attach(socket, { ...options, access: plain });
+  await local.sync.sync();
+  assert.deepEqual(await remote.get(id), { n: 9 });
+  assert.deepEqual(events, []);
+  assert.deepEqual((await local.sync.refused()).items, []);
+});
+
+// Mocked time goes on by small steps until the session has nothing to do
+const settle = async (t, task) => {
+  let isDone = false;
+  const done = task.finally(() => void (isDone = true));
+  await until(() => {
+    t.mock.timers.tick(10);
+    return isDone;
+  });
+  return done;
+};
+
+// Minutes in which the session does by itself what its timers ask for
+const passMinutes = async (t, count) => {
+  for (let minute = 1; minute <= count; minute++) {
+    t.mock.timers.tick(60000);
+    for (let i = 0; i < 20; i++) await until(() => true);
+  }
+};
+
+const idsOf = (items) => items.map((item) => item.id);
+
+test('a history that meets conflicts holds up no other', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { remote, local, server, write } = await historiesOf(t);
+  const id = await write('a', 3);
+  const later = await write('b', 1);
+  const { socket, options } = server.connect();
+  const state = { isBusy: true };
+  const isBusy = ({ offer }) => state.isBusy && offer?.id === id;
+  const offers = await busyFor(socket, isBusy);
+  const count = () => offers.filter((item) => item === id).length;
+  const events = [];
+  local.on('error', (error) => events.push(error.code));
+  local.on('refused', (entry) => events.push(entry.id));
+  const settings = { ...options, access: plain, mode: 'live' };
+  await settle(t, local.sync.attach(socket, settings));
+  assert.deepEqual(await remote.get(later), { n: 0 });
+  assert.equal(await remote.has(id), false);
+  const listed = async () =>
+    (await local.sync.refused({ direction: 'push' })).items;
+  const [entry, ...others] = await listed();
+  assert.deepEqual([entry.id, entry.code, others], [id, 'ECONFLICT', []]);
+  assert.deepEqual(events, [id]);
+  assert.equal(count(), 2);
+  // Other work does not send it again
+  const next = await write('c', 1);
+  await settle(t, local.sync.sync());
+  assert.deepEqual(await remote.get(next), { n: 0 });
+  assert.equal(count(), 2);
+  // Each time it waits twice as long, an hour at most
+  const tries = [];
+  let last = Date.now();
+  for (let minute = 1; minute <= 300; minute++) {
+    const before = count();
+    await passMinutes(t, 1);
+    await settle(t, local.sync.sync());
+    if (count() === before) continue;
+    tries.push(Math.round((Date.now() - last) / 60000));
+    last = Date.now();
+  }
+  assert.deepEqual(tries.slice(0, 6), [1, 2, 4, 8, 16, 32]);
+  assert.ok(tries.slice(6).every((pause) => pause >= 60 && pause <= 62));
+  assert.ok(tries.length > 7);
+  assert.deepEqual(events, [id]);
+  state.isBusy = false;
+  await settle(t, local.sync.retry());
+  assert.deepEqual(await remote.get(id), { n: 2 });
+  assert.deepEqual(await listed(), []);
+});
+
+test('a page that starts again sends no waiting history', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { remote, local, server, write } = await historiesOf(t);
+  const { socket, options } = server.connect();
+  const state = { isBusy: true };
+  const offers = await busyFor(socket, () => state.isBusy);
+  await settle(t, local.sync.attach(socket, { ...options, access: plain }));
+  await settle(t, local.sync.sync());
+  // From here on a page goes in the order of the writes
+  const id = await write('a', 3);
+  const later = await local.insert({ n: 0 }, { scope: 'a' });
+  // Each of the 8 cycles ends at the record that follows in the page
+  const conflict = { code: 409 };
+  await settle(t, assert.rejects(local.sync.sync(), conflict));
+  assert.deepEqual(offers, [id, id]);
+  const listed = async () => idsOf((await local.sync.refused()).items);
+  assert.deepEqual(await listed(), [id]);
+  await settle(t, assert.rejects(local.sync.sync(), conflict));
+  await passMinutes(t, 1);
+  await settle(t, assert.rejects(local.sync.sync(), conflict));
+  assert.deepEqual(offers, [id, id, id]);
+  // A change goes at once, and is tried again as the first version was
+  await local.update(id, { n: 3 });
+  await settle(t, assert.rejects(local.sync.sync(), conflict));
+  assert.deepEqual(offers, [id, id, id, id, id]);
+  state.isBusy = false;
+  await settle(t, local.sync.retry());
+  assert.deepEqual(await remote.get(id), { n: 3 });
+  assert.deepEqual(await remote.get(later), { n: 0 });
+  assert.deepEqual(await listed(), []);
+});
+
+test('a waiting history goes with its record or refusal', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { local, server, write } = await historiesOf(t);
+  const hidden = await write('a', 3);
+  const dismissed = await write('a', 3);
+  const { socket, options } = server.connect();
+  const offers = await busyFor(socket, ({ offer }) => offer !== undefined);
+  const settings = { ...options, access: plain, mode: 'live' };
+  await settle(t, local.sync.attach(socket, settings));
+  const listed = async () =>
+    idsOf((await local.sync.refused({ direction: 'push' })).items).sort();
+  assert.deepEqual(await listed(), [hidden, dismissed].sort());
+  await settle(t, local.setPolicy(hidden, 'local'));
+  await settle(t, local.sync.dismiss(dismissed, 'push'));
+  await passMinutes(t, 2);
+  await settle(t, local.sync.sync());
+  const { length } = offers;
+  const calls = socket.calls.length;
+  // Nothing waits, so nothing runs
+  await passMinutes(t, 90);
+  assert.equal(offers.length, length);
+  assert.equal(socket.calls.length, calls);
+  assert.equal((await listed()).includes(dismissed), false);
+  // The next version is a refusal of its own
+  await settle(t, local.update(dismissed, { n: 3 }));
+  await settle(t, local.sync.sync());
+  assert.equal((await listed()).includes(dismissed), true);
+});
+
+test('a session goes on by itself after a long conflict', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { remote, local, server, write } = await historiesOf(t);
+  const { socket, options } = server.connect();
+  await socket.load('globalstorage');
+  const { exportPage } = socket.api.globalstorage;
+  const state = { refusals: 0, isBusy: true };
+  socket.api.globalstorage.exportPage = async (...args) => {
+    if (!state.isBusy) return exportPage(...args);
+    state.refusals++;
+    throw Object.assign(new Error('Conflict'), { code: 409 });
+  };
+  const errors = [];
+  local.on('error', (error) => errors.push(error.code));
+  const id = await write('a', 1);
+  const settings = { ...options, access: plain, mode: 'live' };
+  // The first run meets it too: the session is attached all the same
+  const attaching = local.sync.attach(socket, settings);
+  await until(() => {
+    t.mock.timers.tick(1000);
+    return errors.length > 0;
+  });
+  const session = await attaching;
+  assert.equal(session.status, 'active');
+  assert.deepEqual([state.refusals, errors], [8, [409]]);
+  state.isBusy = false;
+  t.mock.timers.tick(60000);
+  await until(() => local.sync.replicas()[0]?.seq > 0);
+  assert.deepEqual(await remote.get(id), { n: 0 });
+});
+
 test('retention keeps the history of a refused push', async (t) => {
   const { validate } = refusing();
   const remote = await open({ memory: true, schema, validate });
@@ -393,6 +668,33 @@ test('retention keeps the history of a refused push', async (t) => {
   await local.sync.dismiss(kept, 'push');
   await local.retain();
   assert.equal(await order(kept), 1);
+});
+
+test('retention waits for a refusal as long as for a replica', async (t) => {
+  const { validate } = refusing();
+  const remote = await open({ memory: true, schema, validate });
+  const local = await open({ memory: true, schema, absence: 86400000 });
+  const server = serve(remote);
+  t.after(async () => {
+    await server.service.close();
+    await Promise.all([local.close(), remote.close()]);
+  });
+  await attach(local, server);
+  await local.sync.sync();
+  const id = await local.insert({ bad: true, n: 0 }, doc);
+  await local.update(id, { n: 1 });
+  await local.sync.sync();
+  await local.sync.detach();
+  const order = async () => (await local.describeHistory(id)).order.length;
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: now + 80000000 });
+  await local.retain();
+  assert.equal(await order(), 2);
+  t.mock.timers.setTime(now + 90000000);
+  await local.retain();
+  assert.equal(await order(), 1);
+  const { items } = await local.sync.refused();
+  assert.deepEqual(idsOf(items), [id]);
 });
 
 test('a refused record that changes is pulled again whole', async (t) => {
@@ -599,4 +901,89 @@ test('a full record is opened again by a deletion alone', async (t) => {
   await move(user, server);
   assert.deepEqual(refused, []);
   assert.equal((await server.get(id)).a, 2);
+});
+
+test('each session has a refusal of its own', async () => {
+  const refused = new RefusedRecords(createMemoryFiles());
+  const id = createUuid();
+  const record = { id, entity: 'Doc', scope: 'room' };
+  const save = (source, code) => {
+    const error = Object.assign(new Error('Refused'), { code });
+    const origin = { peer: source, source, direction: 'push' };
+    return refused.save(record, error, origin);
+  };
+  const codes = async () =>
+    (await refused.list()).items.map((item) => item.code).sort();
+  await Promise.all([save('a', 'ESCHEMA'), save('b', 'ELIMIT')]);
+  assert.deepEqual(await codes(), ['ELIMIT', 'ESCHEMA']);
+  assert.equal((await refused.find(id, 'push', 'a')).code, 'ESCHEMA');
+  await save('a', 'EACCESS');
+  assert.deepEqual(await codes(), ['EACCESS', 'ELIMIT']);
+  await refused.remove(id, 'push', 'b');
+  assert.deepEqual(await codes(), ['EACCESS']);
+  assert.equal(await refused.has(id, 'push', 'b'), false);
+  assert.equal(await refused.has(id, 'push', 'a'), true);
+  assert.equal(await refused.isAwaited(id, 0), true);
+  // Dismissed for the person, and still a state the other side lacks
+  await save('b', 'ELIMIT');
+  await refused.dismiss(id, 'push');
+  assert.deepEqual(await codes(), []);
+  assert.equal(await refused.isAwaited(id, 0), false);
+  assert.equal(await refused.has(id, 'push', 'a'), true);
+  assert.equal(await refused.has(id, 'push', 'b'), true);
+  await refused.forget(id, 'push');
+  assert.equal(await refused.has(id, 'push', 'a'), false);
+});
+
+test('a refusal dismissed stays so for the same state', async () => {
+  const refused = new RefusedRecords(createMemoryFiles());
+  const origin = { peer: 'a', source: 'a', direction: 'push' };
+  const id = createUuid();
+  const save = (revision, code) => {
+    const error = Object.assign(new Error('Refused'), { code });
+    const record = { id, entity: 'Doc', scope: 'room', revision };
+    return refused.save(record, error, origin);
+  };
+  const [first, second] = ['a'.repeat(64), 'b'.repeat(64)];
+  assert.equal((await save(first, 'ECONFLICT')).id, id);
+  await refused.dismiss(id, 'push');
+  assert.equal(await save(first, 'ECONFLICT'), null);
+  assert.deepEqual((await refused.list()).items, []);
+  assert.equal(await refused.isAwaited(id, 0), false);
+  assert.equal(await refused.has(id, 'push', 'a'), true);
+  assert.equal((await save(first, 'ELIMIT')).code, 'ELIMIT');
+  await refused.dismiss(id, 'push');
+  assert.equal((await save(second, 'ELIMIT')).revision, second);
+});
+
+test('a damaged file of refusals goes and holds nothing', async () => {
+  const files = createMemoryFiles();
+  const refused = new RefusedRecords(files);
+  const id = createUuid();
+  const record = { id, entity: 'Doc', scope: 'room' };
+  const error = Object.assign(new Error('Refused'), { code: 'EACCESS' });
+  const origin = { peer: 'a', source: 'a', direction: 'push' };
+  const damage = async () => {
+    await refused.save(record, error, origin);
+    const [name] = await files.list('refused');
+    await files.write('refused', name, '{"broken":');
+  };
+  await damage();
+  // Some session was refused: which one is not known
+  assert.equal(await refused.has(id, 'push', 'a'), true);
+  assert.equal(await refused.has(id, 'push', 'b'), true);
+  assert.equal(await refused.isAwaited(id, 0), false);
+  assert.deepEqual((await refused.list()).items, []);
+  await refused.remove(id, 'push', 'a');
+  assert.deepEqual(await files.list('refused'), []);
+  await damage();
+  await refused.dismiss(id, 'push');
+  const [name] = await files.list('refused');
+  const text = await files.read('refused', name);
+  assert.equal(JSON.parse(text)[0].dismissed, true);
+  assert.equal(await refused.has(id, 'push', 'b'), true);
+  assert.equal((await refused.save(record, error, origin)).code, 'EACCESS');
+  assert.equal((await refused.list()).items.length, 1);
+  await refused.remove(id, 'push', 'a');
+  assert.deepEqual(await files.list('refused'), []);
 });

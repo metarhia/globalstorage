@@ -1,4 +1,4 @@
-import { bytesToHex, isPlainObject, isIntegerInRange, untilAborted, chunksOf, remember, hasExactKeys, partitionPoint, deepFreeze, isHashObject, bytesToBase64url, base64urlToBytes, concatBytes, toBytes, anySignal, parseRange, resolveRange, hexToBytes, KeyedSemaphore, trimOldest } from './metautil.js';
+import { bytesToHex, isPlainObject, isIntegerInRange, untilAborted, chunksOf, remember, hasExactKeys, partitionPoint, deepFreeze, isHashObject, bytesToBase64url, base64urlToBytes, concatBytes, toBytes, anySignal, parseRange, resolveRange, hexToBytes, KeyedSemaphore, trimOldest, delay } from './metautil.js';
 
 // sha256-wasm.js
 
@@ -332,6 +332,9 @@ const canonicalBytes = (value) => formatEncoder.encode(canonical(value));
 const textCost = (json) => json.length * 2;
 
 const jsonCost = (value) => textCost(JSON.stringify(value));
+
+// What a text takes in a file
+const textBytes = (text) => formatEncoder.encode(text).length;
 
 const poolSha256 = async (bytes) => {
   const hash = await crypto.subtle.digest('SHA-256', bytes);
@@ -23760,6 +23763,7 @@ const REFUSED_KEYS = [
   'source',
   'direction',
   'time',
+  'dismissed',
 ];
 const REFUSED_DIRECTIONS = ['pull', 'push'];
 const UNATTENDED_POLICIES = ['automatic', 'keep-both'];
@@ -24220,10 +24224,38 @@ const isRefusedEntry = (entry) =>
   isText(entry.peer) &&
   isText(entry.source) &&
   REFUSED_DIRECTIONS.includes(entry.direction) &&
-  isNatural(entry.time);
+  isNatural(entry.time) &&
+  typeof entry.dismissed === 'boolean';
 
-// One entry per record and direction: a pull and a push can refuse the
-// same record for different reasons
+const isListed = (entry) => !entry.dismissed;
+
+const publicEntry = (entry) => {
+  const item = { ...entry };
+  delete item.dismissed;
+  return item;
+};
+
+// What a damaged file says: some session has refused the record, and nobody
+// waits for it. It names no session, so it counts for each of them
+const unknownRefusal = (id, direction) => ({
+  id,
+  entity: '',
+  scope: '',
+  revision: null,
+  code: 'ECORRUPT',
+  message: '',
+  peer: '',
+  source: '',
+  direction,
+  time: 0,
+  dismissed: true,
+});
+
+const isRefusedBy = (source) => (entry) =>
+  entry.source === source || entry.source === '';
+
+// One file per record and direction: a pull and a push can refuse the same
+// record for different reasons
 const refusedName = async (id, direction) => {
   const name = await digest('gs:refused:1', [direction, id]);
   return `${name}.json`;
@@ -24370,12 +24402,13 @@ class ConflictAnnotations {
   }
 }
 
-// `refused/<digest>.json`: the last refusal of a record that a pull or a
-// push skipped, without its content. The exchange goes on, so its cursor
-// means "applied or listed here". The entry goes when the record passes
-// later, when a retry no longer finds it offered, or on a dismissal. A
-// damaged entry reads as none. The other side chose the texts of a record
-// that was refused, so each is kept up to REFUSED_TEXT characters
+// `refused/<digest>.json`: the last refusal of a record in one direction by
+// each session, without its content. The exchange goes on, so its cursor means
+// "applied or listed here". An entry goes when the record passes in the same
+// session later, which says nothing of the others; when a retry finds that the
+// uplink no longer offers it or that this replica no longer has it to push; or
+// on a dismissal. The other side chose the texts of a record that was refused,
+// so each is kept up to REFUSED_TEXT characters
 class RefusedRecords {
   #files = null;
 
@@ -24383,12 +24416,39 @@ class RefusedRecords {
     this.#files = files;
   }
 
+  // The entries of a file, null for a damaged one
   async #load(name) {
-    const entry = await readJsonOrNull(this.#files, REFUSED_FOLDER, name);
-    return isRefusedEntry(entry) ? entry : null;
+    const stored = await readJsonOrNull(this.#files, REFUSED_FOLDER, name);
+    if (stored === undefined) return [];
+    const isKept = Array.isArray(stored) && stored.length > 0;
+    return isKept && stored.every(isRefusedEntry) ? stored : null;
   }
 
-  // `record` is the refused message, `origin` names the session
+  async #entries(id, direction) {
+    const entries = await this.#load(await refusedName(id, direction));
+    return entries ?? [unknownRefusal(id, direction)];
+  }
+
+  // Sessions change the entries of one file in turn. `change` gets them and
+  // gives the new ones, or the same list to leave the file
+  async #change(id, direction, change) {
+    const files = this.#files;
+    const name = await refusedName(id, direction);
+    const update = async () => {
+      const stored = await this.#entries(id, direction);
+      const entries = change(stored);
+      if (entries === stored) return;
+      const write = () =>
+        entries.length > 0
+          ? writeJsonState(files, REFUSED_FOLDER, name, entries)
+          : files.remove(REFUSED_FOLDER, name);
+      await files.protect(write);
+    };
+    await files.lock(`${REFUSED_FOLDER}/${name}`, 'exclusive', update);
+  }
+
+  // `record` is the refused message, `origin` names the session. Gives the
+  // entry, or null for a state whose same refusal was dismissed: it stays so
   async save(record, error, origin) {
     const { id, entity, scope, revision } = record ?? {};
     const isNamed = isRecordId(id) && isText(entity) && isText(scope);
@@ -24405,50 +24465,91 @@ class RefusedRecords {
       source,
       direction,
       time: Date.now(),
+      dismissed: false,
     };
-    const name = await refusedName(id, direction);
-    const write = () =>
-      writeJsonState(this.#files, REFUSED_FOLDER, name, entry);
-    await this.#files.protect(write);
-    return entry;
+    const { code } = entry;
+    const isSame = (item) =>
+      item.revision !== null &&
+      item.revision === revision &&
+      item.code === code;
+    await this.#change(id, direction, (entries) => {
+      const last = entries.find((item) => item.source === source);
+      entry.dismissed = Boolean(last?.dismissed) && isSame(last);
+      return [...entries.filter((item) => item !== last), entry];
+    });
+    return isListed(entry) ? publicEntry(entry) : null;
   }
 
-  async remove(id, direction) {
-    const name = await refusedName(id, direction);
-    const remove = () => this.#files.remove(REFUSED_FOLDER, name);
-    return this.#files.protect(remove);
+  // The record has gone from this replica: nobody waits for it
+  forget(id, direction) {
+    const change = (entries) => (entries.length > 0 ? [] : entries);
+    return this.#change(id, direction, change);
   }
 
-  // The ids of `ids` that have an entry, each looked up by its name: a
-  // page costs the same however many entries are kept
-  async listed(ids, direction) {
-    const tasks = ids.map((id) => () => this.has(id, direction));
+  // The record passed in the session `source`
+  remove(id, direction, source) {
+    const isOwn = isRefusedBy(source);
+    const change = (entries) =>
+      entries.some(isOwn) ? entries.filter((entry) => !isOwn(entry)) : entries;
+    return this.#change(id, direction, change);
+  }
+
+  async find(id, direction, source) {
+    const entries = await this.#entries(id, direction);
+    const isOwn = (entry) => isListed(entry) && entry.source === source;
+    return entries.find(isOwn) ?? null;
+  }
+
+  async isDismissed(id, direction, source) {
+    const entries = await this.#entries(id, direction);
+    const isOwn = (entry) => !isListed(entry) && entry.source === source;
+    return entries.some(isOwn);
+  }
+
+  // A dismissed push refusal leaves the list and stays in its file: the
+  // other side still lacks this state, until the record passes later
+  dismiss(id, direction) {
+    if (direction === 'pull') return this.forget(id, direction);
+    const dismissed = (entry) => ({ ...entry, dismissed: true });
+    const change = (entries) =>
+      entries.length > 0 ? entries.map(dismissed) : entries;
+    return this.#change(id, direction, change);
+  }
+
+  // Whether the record may still pass in a session that refused it: the push
+  // refusal was not dismissed and is not older than `since`. A session with
+  // another policy or peer may never come back to take its own away
+  async isAwaited(id, since) {
+    const entries = await this.#entries(id, 'push');
+    return entries.some((entry) => isListed(entry) && entry.time >= since);
+  }
+
+  // The ids of `ids` that have an entry of the session, each looked up by its
+  // name: a page costs the same however many entries are kept
+  async listed(ids, direction, source) {
+    const tasks = ids.map((id) => () => this.has(id, direction, source));
     const isKept = await runAll(tasks, REFUSED_LOOKUPS);
     return new Set(ids.filter((id, i) => isKept[i]));
   }
 
-  async removeMany(ids, direction) {
-    const found = await this.listed(ids, direction);
-    for (const id of found) await this.remove(id, direction);
+  async has(id, direction, source) {
+    const entries = await this.#entries(id, direction);
+    return entries.some(isRefusedBy(source));
   }
 
-  // A damaged entry counts too: it still means the record was refused
-  async has(id, direction) {
-    const name = await refusedName(id, direction);
-    const text = await this.#files.read(REFUSED_FOLDER, name);
-    return text !== undefined;
-  }
-
-  // A step of a session's retry, from one listing: up to `count` entries
-  // in name order after the name `after`, the ids of those of `source`
-  // and `direction` among them, and the name the next step goes on from,
-  // null at the end. `after` comes from the state of the session, and a
-  // damaged one is a text like any other, no error
+  // A step of a session's retry, from one listing: up to `count` files in name
+  // order after the name `after`, the ids of the records among them that the
+  // session has listed, and the name the next step goes on from, null at the
+  // end. `after` comes from the state of the session, and a damaged one is a
+  // text like any other, no error
   async step({ source, direction, after, count }) {
     const load = async (name) => {
-      const entry = await this.#load(name);
-      const isOwn = entry?.source === source && entry.direction === direction;
-      return isOwn ? entry.id : null;
+      const entries = await this.#load(name);
+      const isOwn = (entry) =>
+        isListed(entry) &&
+        entry.source === source &&
+        entry.direction === direction;
+      return entries?.find(isOwn)?.id ?? null;
     };
     const files = this.#files;
     const page = await readSlots(files, REFUSED_FOLDER, after, count, load);
@@ -24456,16 +24557,21 @@ class RefusedRecords {
   }
 
   // Entries in name order, filtered by `entity`, `scope`, `source` and
-  // `direction`; a page is bounded by `limit` entries read
+  // `direction`; a page is bounded by `limit` records read
   async list(query = {}) {
-    const load = (name) => this.#load(name);
+    const load = async (name) => {
+      const entries = await this.#load(name);
+      return entries ?? [];
+    };
     const page = await slotPage(this.#files, REFUSED_FOLDER, query, load);
     const { source, direction } = query;
     const matches = (entry) =>
+      isListed(entry) &&
       matchesConflictQuery(entry, query) &&
       (source === undefined || source === entry.source) &&
       (direction === undefined || direction === entry.direction);
-    return { items: page.items.filter(matches), cursor: page.cursor };
+    const items = page.items.flat().filter(matches).map(publicEntry);
+    return { items, cursor: page.cursor };
   }
 }
 
@@ -26406,9 +26512,10 @@ const VERSION_KEYS = ['id', 'schema', 'clock', 'state'];
 
 const ADVERTISED = 1;
 const LOCAL = 2;
+// Each staged body is a file of its own, which takes whole blocks of a disk.
+// The charge bounds the number of bodies too, and so the memory for hashes
+const STAGED_BLOCK = 4096;
 const staleImport = Symbol('retry import');
-// Pushed imports one storage service has open
-const MAX_IMPORTS = 8;
 // Changes of the record one import call goes through before it fails
 const STALE_ATTEMPTS = 8;
 const changedThroughout = () =>
@@ -26976,6 +27083,9 @@ const receiveVersions = async (
   return true;
 };
 
+// The uplink of a pull is trusted with the room its histories take
+const uncharged = () => {};
+
 // Receives an offered history as the exporter walks it: deepest first and
 // each node once. Only the frontier of requested parents, a window of known
 // local revisions and the last received node stay in memory. Received
@@ -26990,6 +27100,7 @@ class RevisionImport {
     this.previous = this.before?.meta.heads ?? [];
     this.stage = createUuid();
     this.staged = new Set();
+    this.stagedBytes = 0;
     this.published = false;
     // Inside a storage lock, and through the read lock otherwise
     this.loadNode = (hash) =>
@@ -27064,12 +27175,13 @@ class RevisionImport {
     this.released = true;
     const { records } = this.internal;
     records.unwatch(this.message.id);
-    if (this.staged.size === 0) return;
     try {
-      await records.dropStaged(this.stage, this.published);
+      const isStaged = this.staged.size > 0;
+      if (isStaged) await records.dropStaged(this.stage, this.published);
     } catch (error) {
       if (!isFilesGone(error)) this.internal.emit('error', error);
     }
+    this.charge(-this.stagedBytes);
   }
 
   // A node the import reads may be gone because a compaction removed it
@@ -27215,6 +27327,9 @@ class RevisionImport {
         throw invalidOrder();
       }
       if (!this.staged.has(hash)) {
+        const bytes = Math.ceil(textBytes(text) / STAGED_BLOCK) * STAGED_BLOCK;
+        this.charge(bytes, this.stagedBytes + bytes);
+        this.stagedBytes += bytes;
         writes.push(async () => {
           await records.stageNode(this.stage, hash, text);
           this.staged.add(hash);
@@ -27600,6 +27715,7 @@ const beginRevisionImport = async (
       access,
       signal,
       recovery: options.recovery === true,
+      charge: options.charge ?? uncharged,
     });
     try {
       await transfer.start();
@@ -27870,11 +27986,25 @@ const rebased = async (entry, operation) => {
 
 // `pending` lists the import used last at its end. One more import than the
 // service or its client may have open takes the place of the one that waits
-// for its pusher the longest, and `idle` milliseconds end such a wait
+// for its pusher the longest, and `idle` milliseconds end such a wait. The
+// bodies all imports of a client have staged take up to `stagedBytes`
 const pushImports = (storage, limits) => {
-  const { clientImports, idle } = limits;
+  const { maxImports, clientImports, stagedBytes, idle } = limits;
   const pending = new Map();
   const releasing = new Set();
+  const staged = new WeakMap();
+  // `own` is what the import has staged with these bytes
+  const chargeTo = (client) => (bytes, own) => {
+    const total = (staged.get(client) ?? 0) + bytes;
+    if (total > stagedBytes) {
+      // It may fit later: a refusal would keep it from every later session
+      if (own <= stagedBytes) {
+        throw codedError('ECONFLICT', 'Other revision imports take the limit');
+      }
+      throw codedError('ELIMIT', 'Staged revisions exceed the client limit');
+    }
+    staged.set(client, total);
+  };
   // An entry leaves at once; its staging is removed after, and an exchange
   // in flight releases its own import when it ends. Releases never reject
   const drop = (entry) => {
@@ -27896,7 +28026,7 @@ const pushImports = (storage, limits) => {
     const entries = [...pending.values()];
     const own = entries.filter((entry) => entry.client === client);
     const isOwn = own.length >= clientImports;
-    if (!isOwn && entries.length < MAX_IMPORTS) return null;
+    if (!isOwn && entries.length < maxImports) return null;
     const oldest = (isOwn ? own : entries).find(({ busy }) => !busy);
     if (oldest) return drop(oldest);
     throw codedError('ELIMIT', 'Pending revision import limit');
@@ -27936,6 +28066,7 @@ const pushImports = (storage, limits) => {
             message.offer,
             access,
             entry.signal,
+            { charge: chargeTo(client) },
           );
         } else {
           const { nodes, depth } = message;
@@ -28023,11 +28154,14 @@ const MAX_COUNT = Number.MAX_SAFE_INTEGER;
 // a peer that moves no bytes
 const MAX_TRANSFERS = 16;
 const TRANSFER_IDLE = 30000;
-// Pushed imports one client has open, and how long one waits for its pusher.
+// Pushed imports a service has open, those of one client, the bodies these
+// have staged together, and how long an import waits for its pusher.
 // The wait lasts until the whole next page has arrived: up to 2.7 MiB in a
 // sealed call, which 80 kbit/s bring in time. The table stays bounded by its
 // counts, so a long wait only keeps the staging of an import nobody replaced
+const MAX_IMPORTS = 64;
 const CLIENT_IMPORTS = 2;
+const STAGED_BYTES = 256 * 1024 * 1024;
 const IMPORT_IDLE = 5 * 60 * 1000;
 // Stale wake checks one client keeps for its filter, oldest dropped first
 const MAX_PENDING_WAKES = 1024;
@@ -28213,9 +28347,11 @@ const registerStorage = (host, storage, options = {}) => {
   );
   const idle = limitOption(transferIdle, TRANSFER_IDLE, MAX_TIMER);
   const clients = new Map();
-  const { clientImports, importIdle } = options;
+  const { maxImports, clientImports, stagedBytes, importIdle } = options;
   const revisions = pushImports(storage, {
+    maxImports: limitOption(maxImports, MAX_IMPORTS, MAX_COUNT),
     clientImports: limitOption(clientImports, CLIENT_IMPORTS, MAX_COUNT),
+    stagedBytes: limitOption(stagedBytes, STAGED_BYTES, MAX_COUNT),
     idle: limitOption(importIdle, IMPORT_IDLE, MAX_TIMER),
   });
   const controller = new AbortController();
@@ -28753,6 +28889,21 @@ const NO_TIMEOUT = { timeout: 0 };
 const RELEASE_TIMEOUT = 2000;
 // Failed cycles in a row a drain runs again for changes made meanwhile
 const DRAIN_FAILURES = 8;
+// The uplink answers a conflict for what passes a little later. A drain waits
+// this long before it sends a page again, twice as long each time, and a
+// session that synchronizes by itself goes on after the longer time
+const CONFLICT_DELAY = 100;
+const RESEND_DELAY = 60000;
+// The longest time a history that meets a conflict each time is left alone
+const MAX_RESEND_DELAY = 3600000;
+
+// The pause after a conflict over one history: short once, then longer
+const nextPause = (last) => {
+  if (last === 0) return CONFLICT_DELAY;
+  if (last === CONFLICT_DELAY) return RESEND_DELAY;
+  return Math.min(last * 2, MAX_RESEND_DELAY);
+};
+
 // Refused records asked for again in one selection
 const RETRY_IDS = 256;
 // Kept refusals a session reads to ask again, from where the last stopped
@@ -28768,6 +28919,13 @@ const MUTATING_CALLS = new Set([
   'writeRanges',
   'finish',
 ]);
+
+// The uplink counts what all sessions of a connection have staged, so their
+// histories go one after another: each has the whole limit
+const historyPushes = new KeyedSemaphore({
+  concurrency: 1,
+  size: Number.MAX_SAFE_INTEGER,
+});
 
 // Client role: a session over one Metacom connection
 
@@ -28811,6 +28969,10 @@ class SyncSession {
   #onClose = null;
   #onClosed = null;
   #timer = null;
+  #resend = null;
+  // Histories the uplink answered with a conflict, by id: the state it was
+  // offered, the pause after the last try and the time of the next
+  #waiting = new Map();
   #isDirty = false;
   #stale = null;
   #refused = null;
@@ -28820,6 +28982,8 @@ class SyncSession {
   // A new session asks again for what it refused, and offers again what
   // the uplink refused: a grant, the schema or a clock may have changed
   #retries = new Set(['pull', 'push']);
+  // `retry` and a reset uplink offer again also what cannot pass unchanged
+  #offersAll = false;
   status = 'attaching';
   reason = '';
 
@@ -28965,8 +29129,20 @@ class SyncSession {
     this.status = 'active';
     this.#listen();
     this.#attachEdits();
-    if (this.#options.mode !== 'manual') await this.run();
+    if (this.#options.mode !== 'manual') await this.#runFirst();
     return this;
+  }
+
+  // A conflict passes, and the session goes on by itself: it is no reason to
+  // refuse the attachment
+  async #runFirst() {
+    try {
+      await this.run();
+    } catch (error) {
+      const isLater = error?.code === REMOTE_STATUS.ECONFLICT;
+      if (!isLater || this.status !== 'active') throw error;
+      this.#internals.emit('error', error);
+    }
   }
 
   // The uplink carries this replica's edit registrations, one hop. What it
@@ -29048,6 +29224,7 @@ class SyncSession {
       state.pull = null;
       state.push = null;
       await this.#resetProgress();
+      this.#offerAll();
       this.#internals.emit('reset', { replica: boundary.replica });
     }
     const changed = state.replica !== boundary.replica;
@@ -29104,6 +29281,8 @@ class SyncSession {
     // the drain goes on, up to DRAIN_FAILURES failures in a row
     const drain = async () => {
       let failures = 0;
+      let isConflict = false;
+      clearTimeout(this.#resend);
       try {
         do {
           this.#isDirty = false;
@@ -29112,19 +29291,45 @@ class SyncSession {
             failures = 0;
           } catch (error) {
             const isActive = this.status === 'active';
+            const isLater = error?.code === REMOTE_STATUS.ECONFLICT;
+            const isAgain = this.#isDirty || isLater;
             failures++;
-            if (!this.#isDirty || !isActive || failures === DRAIN_FAILURES) {
+            if (!isAgain || !isActive || failures === DRAIN_FAILURES) {
+              isConflict = isLater;
               throw error;
             }
-            this.#internals.emit('error', error);
+            if (isLater) {
+              this.#isDirty = true;
+              const pause = CONFLICT_DELAY * 2 ** (failures - 1);
+              await delay(pause, this.signal);
+            } else {
+              this.#internals.emit('error', error);
+            }
           }
         } while (this.#isDirty && this.status === 'active');
       } finally {
         this.#cycleTask = null;
+        this.#sendLater(isConflict);
       }
     };
     this.#cycleTask = this.#track(drain());
     return this.#cycleTask;
+  }
+
+  // A session that synchronizes by itself goes on after a conflict, and at the
+  // time of its first waiting history
+  #sendLater(isConflict) {
+    const isLive = this.#options.mode !== 'manual' && this.status === 'active';
+    const isNeeded = isConflict || this.#waiting.size > 0;
+    if (!isLive || !isNeeded) return;
+    let next = Infinity;
+    for (const { dueAt } of this.#waiting.values()) {
+      next = Math.min(next, dueAt);
+    }
+    const wait = isConflict ? 0 : next - Date.now();
+    const pause = Math.max(wait, RESEND_DELAY);
+    this.#resend = setTimeout(() => this.schedule(), pause);
+    this.#resend.unref?.();
   }
 
   // A page that needs locked keys is not acknowledged: its cursor stays,
@@ -29241,8 +29446,7 @@ class SyncSession {
   async #refuse(record, error, direction) {
     const origin = { ...this.#origin, direction };
     const entry = await this.#refused.save(record, error, origin);
-    this.#internals.emit('refused', entry);
-    return entry;
+    if (entry) this.#internals.emit('refused', entry);
   }
 
   // The list has no limit for records this replica holds. For others the
@@ -29266,13 +29470,14 @@ class SyncSession {
   // replica's conflicts are marked as such (D11.4, D11.9)
   async #applyPage(records, selection, refused = new Set()) {
     const ids = records.map((record) => record?.id).filter(isRecordId);
-    const listed = await this.#refused.listed(ids, 'pull');
+    const source = this.#uplinkKey;
+    const listed = await this.#refused.listed(ids, 'pull', source);
     const isPartial = (record) =>
       record?.kind === 'delta' && listed.has(record.id);
     const refuse = async (record, error) => {
       if (!listed.has(record?.id)) await this.#admitRefusal(record);
-      const entry = await this.#refuse(record, error, 'pull');
-      refused.add(entry.id);
+      await this.#refuse(record, error, 'pull');
+      refused.add(record.id);
     };
     await importPage(
       this.#storage,
@@ -29292,7 +29497,7 @@ class SyncSession {
       if (isPartial(record)) {
         whole.push(record.id);
       } else if (!refused.has(record.id)) {
-        await this.#refused.remove(record.id, 'pull');
+        await this.#refused.remove(record.id, 'pull', source);
       }
     }
     if (whole.length > 0) await this.#pullAgain(whole);
@@ -29347,8 +29552,10 @@ class SyncSession {
       await this.#applyPage(page.records, selection, refused);
       cursor = page.more && isScanCursor(page.cursor) ? page.cursor : null;
     } while (cursor !== null);
-    const gone = ids.filter((id) => !refused.has(id));
-    await this.#refused.removeMany(gone, 'pull');
+    for (const id of ids) {
+      if (refused.has(id)) continue;
+      await this.#refused.remove(id, 'pull', this.#uplinkKey);
+    }
   }
 
   // The local state of each id, offered again with a scan cursor, so the
@@ -29366,8 +29573,15 @@ class SyncSession {
       await this.#pushPage(page);
       cursor = page.more && isScanCursor(page.cursor) ? page.cursor : null;
     } while (cursor !== null);
-    const gone = ids.filter((id) => !offered.has(id));
-    await this.#refused.removeMany(gone, 'push');
+    // One that is here but not offered, as to a grant that may not read it,
+    // still waits: the uplink does not have it
+    const { observe, records } = this.#internals;
+    for (const id of ids) {
+      if (offered.has(id)) continue;
+      const meta = await observe(() => records.meta(id));
+      const isGone = meta === null || meta.sync === 'local';
+      if (isGone) await this.#refused.forget(id, 'push');
+    }
   }
 
   // Asks again for what this session refused, offers again what the
@@ -29375,6 +29589,7 @@ class SyncSession {
   retry() {
     this.#retries.add('pull');
     this.#retries.add('push');
+    this.#offerAll();
     return this.run();
   }
 
@@ -29412,8 +29627,16 @@ class SyncSession {
     }
     for (const id of sent.keys()) {
       const isPassed = listed.has(id) && !rejected.has(id);
-      if (isPassed) await this.#refused.remove(id, 'push');
+      if (isPassed) await this.#refused.remove(id, 'push', this.#uplinkKey);
     }
+  }
+
+  // Whether the uplink refused this very history for its size: to send it
+  // again would upload all of it for the same answer
+  async #isOverLimit(offer) {
+    if (this.#offersAll) return false;
+    const entry = await this.#refused.find(offer.id, 'push', this.#uplinkKey);
+    return entry?.code === 'ELIMIT' && entry.revision === offer.revision;
   }
 
   // False when the record changed after its offer: the push leaves it to
@@ -29450,9 +29673,79 @@ class SyncSession {
     if (progress.refused !== undefined) {
       await this.#refuse(offer, refusalOf(progress.refused), 'push');
     } else if (listed.has(offer.id)) {
-      await this.#refused.remove(offer.id, 'push');
+      await this.#refused.remove(offer.id, 'push', this.#uplinkKey);
     }
     return true;
+  }
+
+  // Whether a history goes now. One that met a conflict waits for its time,
+  // also when its page starts again, until the record changes
+  #isDue({ id, revision }) {
+    const waiting = this.#waiting.get(id);
+    if (waiting?.revision !== revision) return true;
+    return waiting.dueAt <= Date.now();
+  }
+
+  // A conflict stops this history alone. It is listed before the acknowledged
+  // position passes it: the uplink does not have it. The next try comes after
+  // the others, and then after a time that doubles, so that a history that
+  // never passes is not uploaded each time
+  async #pushHistory(offer, access, listed) {
+    const push = () => this.#pushRevisions(offer, access, listed);
+    const { id, revision } = offer;
+    try {
+      const connection = this.#connection;
+      const isPushed = await historyPushes.run(connection, push, this.signal);
+      if (!isPushed) this.#isDirty = true;
+      this.#waiting.delete(id);
+    } catch (error) {
+      if (error?.code !== REMOTE_STATUS.ECONFLICT) throw error;
+      const origin = { ...this.#origin, direction: 'push' };
+      const busy = codedError('ECONFLICT', 'The uplink is busy');
+      const entry = await this.#refused.save(offer, busy, origin);
+      const last = this.#waiting.get(id);
+      const isSame = last?.revision === revision;
+      const pause = nextPause(isSame ? last.pause : 0);
+      this.#waiting.set(id, { revision, pause, dueAt: Date.now() + pause });
+      const isLasting = entry !== null && pause === RESEND_DELAY;
+      if (isLasting) this.#internals.emit('refused', entry);
+    }
+  }
+
+  // Offers the histories again whose time has come, those that have just met
+  // their first conflict among them. One whose record has gone from here waits
+  // no longer, and neither does one whose refusal was dismissed
+  async #pushWaiting() {
+    const now = Date.now();
+    const due = new Map();
+    let isFirst = false;
+    for (const [id, waiting] of this.#waiting) {
+      const isNew = waiting.pause === CONFLICT_DELAY;
+      if (isNew) isFirst = true;
+      if (isNew || waiting.dueAt <= now) due.set(id, waiting);
+    }
+    if (isFirst) await delay(CONFLICT_DELAY, this.signal);
+    for (const batch of chunksOf([...due.keys()], RETRY_IDS)) {
+      const ids = [];
+      for (const id of batch) {
+        const source = this.#uplinkKey;
+        const isOver = await this.#refused.isDismissed(id, 'push', source);
+        if (isOver) continue;
+        due.get(id).dueAt = 0;
+        ids.push(id);
+      }
+      if (ids.length > 0) await this.#pushAgain(ids);
+      for (const id of batch) {
+        const isLeft = this.#waiting.get(id) === due.get(id);
+        if (isLeft) this.#waiting.delete(id);
+      }
+    }
+  }
+
+  // Asked for by the person or after a reset, each history goes at once
+  #offerAll() {
+    this.#offersAll = true;
+    this.#waiting.clear();
   }
 
   // A delta joins only onto the state it follows: a record the uplink
@@ -29461,7 +29754,7 @@ class SyncSession {
     const { access } = this.#options;
     const check = () => checkPage(page);
     const ids = page.records.map((record) => record.id);
-    const listed = await this.#refused.listed(ids, 'push');
+    const listed = await this.#refused.listed(ids, 'push', this.#uplinkKey);
     const whole = [];
     let records = [];
     const send = async () => {
@@ -29475,8 +29768,13 @@ class SyncSession {
         whole.push(record.id);
       } else if (record.kind === 'revisions') {
         await send();
-        const isPushed = await this.#pushRevisions(record, access, listed);
-        if (!isPushed) this.#isDirty = true;
+        const isListed = listed.has(record.id);
+        if (isListed) {
+          const isOver = await this.#isOverLimit(record);
+          if (isOver) continue;
+        }
+        if (!this.#isDue(record)) continue;
+        await this.#pushHistory(record, access, listed);
       } else {
         records.push(record);
       }
@@ -29500,7 +29798,11 @@ class SyncSession {
       await this.#pushPage(page);
       this.#state.push = page.cursor;
       await this.#ackPush(page.cursor);
-      if (!page.more) return;
+      if (!page.more) {
+        await this.#pushWaiting();
+        this.#offersAll = false;
+        return;
+      }
       await this.#saveState(this.signal);
     } while (!this.signal.aborted);
     this.signal.throwIfAborted();
@@ -29688,6 +29990,7 @@ class SyncSession {
   async #close() {
     if (this.#timer) clearInterval(this.#timer);
     this.#timer = null;
+    clearTimeout(this.#resend);
     if (this.#onLocal) this.#storage.off('change', this.#onLocal);
     this.#releaseStale();
     if (this.#onRemote) this.#remote?.off?.('change', this.#onRemote);
@@ -29783,7 +30086,7 @@ class Synchronization {
     if (direction !== 'pull' && direction !== 'push') {
       return Promise.reject(new TypeError('Invalid refusal direction'));
     }
-    return new RefusedRecords(internal.files).remove(id, direction);
+    return new RefusedRecords(internal.files).dismiss(id, direction);
   }
 
   // Asks the uplink again for what this replica refused, and offers again
@@ -31925,13 +32228,15 @@ class Storage {
   // Settled: every live replica holds the record, and one uplink does when
   // any is known (D11.3). Records that never leave are always settled. The
   // uplink's acknowledged position passes a record it refused, which it
-  // does not hold: its history stays until the record passes
+  // does not hold: its history stays until the record passes, or as long as a
+  // replica may be away
   async #isSettled(meta, entity) {
     if (meta.sync === 'local' || entity.sync === 'local') return true;
     if (!this.#progress.settled(meta.seq)) return false;
     const refused = new RefusedRecords(this.#files);
-    const isRefused = await refused.has(meta.id, 'push');
-    return !isRefused;
+    const since = Date.now() - this.#progress.absence;
+    const isAwaited = await refused.isAwaited(meta.id, since);
+    return !isAwaited;
   }
 
   // Compacts one record's history under its collection policy (D11.1),

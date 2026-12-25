@@ -78,8 +78,8 @@ export type RefusalDirection = 'pull' | 'push';
 
 /**
  * A record a pull did not apply, or a pushed one the uplink did not, because
- * of what it carries; its content is not kept. One entry per record id and
- * direction: a later refusal replaces it.
+ * of what it carries; its content is not kept. One entry per record id,
+ * direction and session: a later refusal in the same session replaces it.
  */
 export interface RefusedRecord {
   id: string;
@@ -89,7 +89,8 @@ export interface RefusedRecord {
   revision: string | null;
   /**
    * `EACCESS`, `EPROTOCOL`, `ESCHEMA`, `EIMMUTABLE`, `EUNIQUE`, `ESCOPE`,
-   * `EENTITY`, `ELIMIT` or `ECLOCK`.
+   * `EENTITY`, `ELIMIT` or `ECLOCK`; `ECONFLICT` for a pushed history that
+   * the uplink had no room for, which the session sends again by itself.
    */
   code: string;
   message: string;

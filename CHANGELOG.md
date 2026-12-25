@@ -841,6 +841,20 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   clocks claimed to have seen, so a client could replace an edit of another
   without a conflict. `permissions.grant(rules, { trustClocks: true })` takes
   them without the check, for a relay or a recovery
+- Hold up to 64 pending pushed imports in a storage service, option
+  `maxImports` of `registerStorage`; there were 8, so a few clients could keep
+  replacing the import of another
+- Limit the bodies that the unfinished pushed imports of one client have
+  staged, option `stagedBytes` of `registerStorage`, 256 MiB by default, in
+  whole blocks of 4 KiB: up to 65,536 short revisions. A history above it is
+  refused with `ELIMIT` and its staging removed; it could fill the disk. A
+  session does not upload that history again until its record changes or
+  `sync.retry()` is called. One that only finds no room beside other imports
+  gets `ECONFLICT`: the session goes on with the other records, sends it again
+  by itself, later each time, and lists it meanwhile, until the refusal is
+  dismissed. Sessions of one connection push their histories one after another.
+  A conflict in the first run of a
+  `live` session no longer rejects `sync.attach`
 - Mix a random value into the digest of a contract output, so that a reader of
   the `invocations` list cannot find a short output of an encrypted record by
   guessing; the `revision` in an entry still confirms a guess for a target that
@@ -878,6 +892,12 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Name the reason when a lookup in a list copy finds a damaged entry, ignore a
   service file whose whole name is `.json`, and drop the repeats of a grow-only
   set in an invalid state when it is merged
+- List a refused record once for each session: one that a peer of
+  `sync.exchange()` took left the list although the uplink had refused it. A
+  dismissed push refusal stays in its file, out of the list, so that the
+  record is not taken for one the uplink holds. A session that may not read a
+  refused record leaves it in the list. Retention waits for a refused record no
+  longer than `absence`, and not at all when the file of refusals is damaged
 
 ## Local-first implementation
 

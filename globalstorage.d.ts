@@ -926,7 +926,9 @@ export interface PeerSession extends SyncState {
   /**
    * Asks again for what this session refused, offers again what the
    * uplink refused, then synchronizes: up to 1,024 kept refusals of each
-   * direction, from where the last retry or session stopped.
+   * direction, from where the last retry or session stopped. A history
+   * refused for its size goes again only here or once the record changed,
+   * and one that met conflicts goes at once.
    */
   retry(): Promise<void>;
   close(): Promise<void>;
@@ -1020,8 +1022,11 @@ export interface Synchronization {
     query?: import('./lib/conflicts').RefusedQuery,
   ): Promise<import('./lib/conflicts').RefusedPage>;
   /**
-   * Removes an entry: the record stays as this replica has it, or absent.
-   * A dismissed push refusal lets retention compact the record's history.
+   * Removes the entries of all sessions: the record stays as this replica
+   * has it, or absent. A dismissed push refusal lets retention compact the
+   * record's history; the next version of the uplink still conflicts with it.
+   * The same refusal of the same version is not listed again. Without this,
+   * retention waits for the record until the refusal is `absence` old.
    */
   dismiss(
     id: string,
@@ -1030,7 +1035,8 @@ export interface Synchronization {
   /**
    * Asks the uplink again for the records this replica refused, offers it
    * again those it refused, then synchronizes. A new session does that by
-   * itself. `EDETACHED` without an uplink.
+   * itself, except for a history the uplink refused for its size.
+   * `EDETACHED` without an uplink.
    */
   retry(): Promise<void>;
   invokeContract(
@@ -1160,8 +1166,22 @@ export function registerStorage(
      * before it fails with status 413, 30000 by default.
      */
     transferIdle?: number;
+    /**
+     * Pushed revision imports the service has open, 64 by default. One more
+     * takes the place of the one that waited longest for its pusher.
+     */
+    maxImports?: number;
     /** Pushed revision imports one client has open, 2 by default. */
     clientImports?: number;
+    /**
+     * Bytes of disk that the revision bodies the open imports of one client
+     * have staged take together, 256 MiB by default. Each body counts as whole
+     * blocks of 4 KiB, so it also bounds their number: 65,536 by default. A
+     * record above it is refused with `ELIMIT` and its staging removed. One
+     * that finds no room beside other imports gets a conflict, and a session
+     * sends it again by itself.
+     */
+    stagedBytes?: number;
     /**
      * Milliseconds a pushed revision import waits until its next page has
      * arrived whole, 300000 by default. Then it is dropped.

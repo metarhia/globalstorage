@@ -1476,39 +1476,68 @@ and the replica that joined them takes them back at its next exchange. For
 such heads `merge()` answers `missing`. A write with all heads as `parents`
 joins them on every replica.
 
-Received bodies are staged in `staging/` for the import alone: no other
-reader, export or retention plan sees them. A history of any length imports;
-only the storage quota bounds a whole history, while each batch (64 nodes,
-1 MiB) and the set of requested parents stay bounded. Every rebuilt state is
-validated outside the storage's exclusive lock. One commit then moves the
+Received bodies are staged in `staging/` for the import alone: no other reader,
+export or retention plan sees them. Only the storage quota bounds a history that
+is pulled, and `stagedBytes` below one that is pushed, while each batch (64
+nodes, 1 MiB) and the set of requested parents stay bounded. Every rebuilt state
+is validated outside the storage's exclusive lock. One commit then moves the
 validated bodies into `revisions/`, 256 per file system call, and the
-collection's retention runs afterwards in a write of its own; a crash before
-it leaves the full history to the next write of the record or the next
-`retain()`. A write of the same record during the transfer does not restart
-it: within one `importPage` call, or one pushed import, the import goes on
-where it was, or asks again from the top after a compaction or a new cut, and
-validates from scratch. After 8 such changes the record fails with
-`ECONFLICT`, and its page with it. The staging goes when the call ends,
-whatever the outcome, and the next open removes staging that a crash left. A
-failed transfer, a quota error while staging included, thus leaves nothing
-behind and starts over in a later call.
-An offer whose record changed after its export is stale: `revisionNodes`
-answers `ECONFLICT` 'Revision offer is stale', not `EACCESS`, and an uplink
-pushing it leaves the record to its next cycle, which runs in the same
-`sync()`. A cycle that fails while further changes wait is reported as an
-`'error'` event and the next cycle runs, up to 8 failures in a row: `sync()`
-resolves once a cycle succeeds and rejects after the eighth failure.
-Limits that remain: a storage service holds at most 8 pending pushed imports,
-one per grant and `clientImports` (2 by default) per client, each until it
-publishes, fails, is replaced by a new offer of its grant, waits longer than
-`importIdle` milliseconds (300,000 by default) until its next page has arrived
-whole, or the grant ends. The timeout of the pusher's calls bounds a page as
-well, so clients on slow links need a longer one there too. An offer over a
-limit takes the place of the import that waited longest, whose pusher starts
-that record again in its next cycle; and staging has no budget of its own
-beyond the storage quota.
-A network session performs this exchange automatically. When copying a page
-directly between stores, use the exporting grant for the revision resolver.
+collection's retention runs afterwards in a write of its own; a crash before it
+leaves the full history to the next write of the record or the next `retain()`.
+A write of the same record during the transfer does not restart it: within one
+`importPage` call, or one pushed import, the import goes on where it was, or
+asks again from the top after a compaction or a new cut, and validates from
+scratch. After 8 such changes the record fails with `ECONFLICT`, and its page
+with it. The staging goes when the call ends, whatever the outcome, and the next
+open removes staging that a crash left. A failed transfer, a quota error while
+staging included, thus leaves nothing behind and starts over in a later call. An
+offer whose record changed after its export is stale: `revisionNodes` answers
+`ECONFLICT` 'Revision offer is stale', not `EACCESS`, and an uplink pushing it
+leaves the record to its next cycle, which runs in the same `sync()`. A cycle
+that fails while further changes wait is reported as an `'error'` event and the
+next cycle runs, up to 8 failures in a row: `sync()` resolves once a cycle
+succeeds and rejects after the eighth failure. When the uplink answers a call
+with a conflict, the cycle runs again without a change too, after 0.1 seconds
+and then after twice as long each time. After the eighth failure a `live`
+session emits `'error'` and tries again in a minute, also when that was its
+first run: `attach` does not reject then.
+
+A conflict over one pushed history, such as one that finds no room beside other
+imports, holds up nothing else: the other records go on, and the history goes
+once more after them. When that fails too, it is in `sync.refused()` with the
+code `ECONFLICT`, and the uplink does not count as having it. The session sends
+it again after a minute, then after twice as long each time, up to an hour; a
+session that is not `live` does so in the first `sync()` after that time. A
+change of the record, `sync.retry()` or a new session sends it at once, and the
+times start anew. A push that fails for another reason and starts again passes
+over a history that waits. A dismissed one waits for a change of the record.
+
+Limits that remain: a storage service holds at most `maxImports` (64 by default)
+pending pushed imports, one per grant and `clientImports` (2 by default) per
+client, each until it publishes, fails, is replaced by a new offer of its grant,
+waits longer than `importIdle` milliseconds (300,000 by default) until its next
+page has arrived whole, or the grant ends. The timeout of the pusher's calls
+bounds a page as well, so clients on slow links need a longer one there too. An
+offer over a limit takes the place of the import that waited longest, whose
+pusher starts that record again in its next cycle. The bodies that all open
+imports of one client have staged take at most `stagedBytes` (256 MiB by
+default) of the disk. Each body is a file of its own and counts as whole blocks
+of 4 KiB, however short it is. So the default admits a history of up to 65,536
+revisions when each takes up to 4 KiB, and 256 MiB of longer ones; the same
+number bounds the hashes an import holds in memory. A history above it is
+refused with `ELIMIT`, its staging is removed at once, and the pusher lists the
+record as refused. One that would fit alone and only finds the room taken by
+other imports is answered with a conflict and sent again as above; the sessions
+of one connection push their histories one after another, so they do not meet
+there. The pusher of a refused history does not upload the same history again in
+later sessions: the record goes again once it has changed there, after
+`sync.retry()`, or when the uplink was reset. After raising the limit of a node,
+call `sync.retry()` on its clients. A client is one connection, so a user with
+many connections has that much on each, and a service can hold up to
+`maxImports` times `stagedBytes` of unfinished histories. A pull has no such
+limit: the client trusts its uplink. A network session performs this exchange
+automatically. When copying a page directly between stores, use the exporting
+grant for the revision resolver.
 
 ```js
 const page = await source.sync.exportPage(cursor, { access: sourceAccess });
@@ -1786,39 +1815,51 @@ one record can both stay below the limit while the joined state is above it.
 Each then refuses the change of the other with `ELIMIT`, and they differ until
 one of them clears its value or deletes the record.
 
-The uplink session lists a refused record without its content, one entry
-per record id and direction, `{ id, entity, scope, revision, code,
-message, peer, source, direction, time }`, and emits `refused` with it on
-the storage. `direction` is `pull` for a record this replica refused and
-`push` for one the uplink refused; `peer` names the uplink and `source` is
-the session key, as `sync.replicas()` lists it.
-`sync.refused({ entity, scope, source, direction, cursor, limit })` pages
-through the entries. An entry goes when its record passes later: a pull
+A session lists a refused record without its content, one entry per record id,
+direction and session, `{ id, entity, scope, revision, code, message, peer,
+source, direction, time }`, and emits `refused` with it on the storage.
+`direction` is `pull` for a record this replica refused and `push` for one the
+other side refused; `peer` names the other side and `source` is the session key,
+as `sync.replicas()` lists it. What one session gets through says nothing of
+another: a record that a peer of `sync.exchange()` takes is still refused by the
+uplink. `sync.refused({ entity, scope, source, direction, cursor, limit })`
+pages through the entries. An entry goes when its record passes later: a pull
 applies it, or a push of its next change is accepted. A change of a listed
-record is pulled or pushed with its whole state, since the other side
-does not hold the state a delta would follow. Every new session,
-and `sync.retry()` on the active one, first asks the uplink again for the
-records it refused and offers it again the records it refused, by id, from
-their current state: an entry stays while its record is refused again, and
-goes when the record passes or is no longer offered. One session reads up
-to 1,024 entries of each direction from one listing of the folder and
-saves where it stopped; the next goes on there and starts again after the
-last, so every entry is asked for again in turn. Fixing the cause,
-such as a grant, the schema or a device clock, therefore needs no other
-step. `sync.dismiss(id, direction)` drops an entry, keeping the record as
-this replica has it. A store keeps every entry until it goes. There is no
-limit on their number for records this replica holds; of others a session
-adds 10,000 at most and then its pull stops with `ELIMIT`, since the uplink
-alone decides how many it sends. An entry keeps 1,024 characters of `entity`,
-`scope` and `message` each. A record outside the selection of the session is
-not listed: it stops the pull with `EPROTOCOL`. Entries of an earlier session with another
-selection or `policyId` stay until dismissed.
+record is pulled or pushed with its whole state, since the other side does not
+hold the state a delta would follow. Every new session, and `sync.retry()` on
+the active one, first asks the uplink again for the records it refused and
+offers it again the records it refused, by id, from their current state: an
+entry stays while its record is refused again, and goes when the record passes.
+It also goes when the uplink no longer offers the record, or this replica no
+longer has it to push; one that the grant of the session may not read stays
+listed. One session reads up to 1,024 entries of each direction from one listing
+of the folder and saves where it stopped; the next goes on there and starts
+again after the last, so every entry is asked for again in turn. Fixing the
+cause, such as a grant, the schema or a device clock, therefore needs no other
+step, except for a history that the uplink refused for its size (`ELIMIT`): only
+`sync.retry()` or a change of the record sends it again. `sync.dismiss(id,
+direction)` drops the entries of all sessions, keeping the record as this
+replica has it; that the uplink lacks this state stays known, so its next
+version conflicts with it. When the uplink refuses the same version again with
+the same code, it stays dismissed. A store keeps every entry until it goes.
+There is no limit on their number for records this replica holds; of others a
+session adds 10,000 at most and then its pull stops with `ELIMIT`, since the
+uplink alone decides how many it sends. An entry keeps 1,024 characters of
+`entity`, `scope` and `message` each. A record outside the selection of the
+session is not listed: it stops the pull with `EPROTOCOL`. Entries of an earlier
+session with another selection or `policyId`, or of a peer that does not come
+back, stay until dismissed, also when the record has passed since in another
+session. A damaged file of entries is not listed; it goes when the record passes
+in any session, and `dismiss` replaces a damaged one of a push.
 
-The uplink's acknowledged position passes a record it refused, so
-retention also asks the list: a record with a `push` entry is not settled,
-and keeps its history until the record passes or the entry is dismissed.
-Eviction asks the application's `remoteAvailable`; `sync.confirmed(meta)`
-answers false for a revision the uplink refused, since it does not hold it.
+The uplink's acknowledged position passes a record it refused, so retention also
+asks the list: a record with a `push` entry is not settled, and keeps its
+history until the record passes, the entry is dismissed or no session has met
+the refusal again for `absence` (30 days by default), as for a replica that
+stays away. The entry itself stays in the list. An entry whose file is damaged
+holds no history. Eviction asks the application's `remoteAvailable`;
+`sync.confirmed(meta)` answers false for a revision the uplink refused, since it
+does not hold it.
 
 ### Retention
 
