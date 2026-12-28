@@ -41,9 +41,9 @@ because no migration or reader for earlier roots is provided.
   head with `ECONFLICT`, a broken or unlinked entry with `EUNTRUSTED`,
   content over 512 KiB with `ELIMIT`. A copy keeps proof links, reports
   their positions as missing and fills them when matching entries arrive.
-  Erased entries erase stored content
-  unless a page is stored with `{ erasures: false }`, meant for pages from
-  anyone but the owner. A signed restart never changes the copy's history.
+  By default, erasures in a page leave stored content intact. Pass
+  `{ erasures: true }` only for pages from the list's own node.
+  A signed restart never changes the copy's history.
   A list is either own or a copy. `entryCopy` is now a reserved
   entity name
 - Period hashes: `open({ periods: { node, signer } })` signs a record
@@ -281,8 +281,7 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   from strings (JSON array text, at most 1,024 bytes)
 - Record and revision files use the SHA-256 slot of the id. A file whose
   id does not match its slot raises `ECORRUPT`. A slot collision never
-  merges records. Audit routing follows the 256 bits of the slot
-  (`BLOCK_DOMAIN` `gs:block:2`)
+  merges records
 - Queries: the default order is unspecified; the `after` option is replaced
   by an opaque `cursor` and `QueryResult.cursor`; a default-order query
   stops once its page is full and then reports no `total`; any unknown
@@ -327,8 +326,8 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   close; `isCurrent()` reads the lease
 - Storage writes run in ownership boundaries: each commit, recovery step,
   index transaction, binary draft step, seal stage, pin, drop and reclaim,
-  key change, chain append, checkpoint write, encryption metadata write and
-  sync state write completes before a takeover or never reaches disk. When
+  key change, encryption metadata write and sync state write completes
+  before a takeover or never reaches disk. When
   the owner closes or yields, a write in flight may be cut short: recovery
   stays consistent, but the outcome is unknown, so read before retrying an
   insert
@@ -400,17 +399,13 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   unlock. `open`, `openSealed`, `openPreview` and `has` take
   `{ signal, wait }`; `wait: false` fails at once with `ELOCKED`, and
   `openPreview` is async
-- Chain blocks and checkpoints can sign with a key store key given by
-  `keyId` and `keyStore`; such a signer pins the key version it first
-  resolves, and an invalid `keyId` is a `TypeError`
 - Breaking: a constructor unlock key on an unprotected store that already
   has keys is `EINVALID`; key records use the seal domain `gs:key:2`
-- Storage opens without private keys: key store recovery runs first,
-  encrypted frontier records are read as meta only, and chain and
-  checkpoint keys come from `loadPublic`. New option `validateUnlock`
-- Reads, queries, views and writes of encrypted entities, writes signed by
-  a key store signer and checkpoint seals wait for unlock outside every
-  lock. They follow `signal`, are rejected by close, and repeat only when
+- Storage opens without private keys. Key store recovery runs first and
+  encrypted frontier records are read as meta only. New option `validateUnlock`
+- Reads, queries, views and writes of encrypted entities and writes signed
+  by a key store signer wait for unlock outside every lock.
+  They follow `signal`, are rejected by close, and repeat only when
   the key session changed. `has`, `metadata`, `heads`, `record`, `compact`,
   `describeHistory`, `audit` and a view's `refresh` accept `{ signal }`
 - Storage routes, contract calls included, answer `ELOCKED` at once as 423
@@ -419,12 +414,6 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   before a lock is never served or sent, also when the lock lands during
   transport encryption. Encrypted binary transfers stop at a lock and
   restart after it, and a download waits for unlock outside its lock
-- `signer` and `checkpointSigner` may be key store signers `{ keyId }`,
-  with the version resolved once per storage; such a signer opens before
-  its key exists, and audited writes fail with `EKEY` until it does. The
-  default checkpoint key `audit-checkpoint` is created at the first seal,
-  and `seal(now, { signal, wait })` takes options. A rotated chain or
-  checkpoint key signs only after the chain announces it (see below)
 - Commits seal revision nodes before publication. A lock resets private
   indexes and sends later changes of encrypted entities as meta only
   (`delta: null`). Record views of encrypted entities drop their data and
@@ -550,29 +539,6 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Breaking: the `sync` right is removed. A network operation needs its own
   `read`, `write` or `delete` right, and a rule that names `sync` fails with
   `TypeError` at grant and at `Permissions.local`
-- Audit key rotations are announced in the chain: a rotation block,
-  endorsed by the retired version and signed by the new one, comes before
-  the first block or checkpoint the new version signs. Only the root
-  version is read from the key store, so a version added to the key store
-  files signs nothing
-- A `signer` or `checkpointSigner` with another key id is announced the same
-  way, endorsed by the retired key from the key store; without it the
-  storage fails with `EUNTRUSTED` and needs a new audit root. Raw signers
-  rotate with `previousSigner`, and a raw signer without `version` names
-  version 1
-- Block headers name their `rotation` anchor, checkpoints name
-  `signerTrust`, and their `sealed` range names its `rotation`. The genesis
-  and rotation blocks are never pruned, and checkpoint pruning keeps the
-  sealed floor
-- A checkpoint key rotation names `until`, the end of the newest verified
-  checkpoint after adopting the periods a seal stopped by a crash signed;
-  a retired checkpoint key signs no period that ends after it. The
-  announcing seal fails with `EINVALID` when the checkpoint state's cursor
-  contradicts the signed checkpoints
-- A tail check refuses a sealed floor that names another anchor, and a
-  running chain refuses a tail that drops a known anchor. A chain opened
-  alone after pruning appends once `Checkpoints#requireTail` has verified
-  its tail
 - Key store: each later version of a `sign` key carries an `endorsement` by
   the version before it and a `proof` by itself, both over the link between
   the two public keys (`gs:key-endorsement:1`), made by `rotate` and
@@ -695,7 +661,7 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
   remaining calls when it ends, waits for every call to settle, then
   removes the registered routes. The storage can register again at once.
 - `storage.usage()` reports storage consumption on request by area (records,
-  revisions, binaries, drafts, audit, checkpoints, indexes, keys, journals,
+  revisions, entries, binaries, drafts, periods, indexes, keys, journals,
   metadata, temporary, unrecognized), with logical, observable and allocated
   sizes; unavailable figures are `null` and estimates are marked. A
   `FileSystem` must implement `measure(folder)`.
@@ -771,8 +737,6 @@ trusted }` checks it, and its `publicKey(record)` takes a version only
 - Answer an entry of a page that differs from the stored one with
   `EUNTRUSTED` unless the trusted head or a linked entry names it; only then
   it is a rewrite (`EREWRITTEN`)
-- Store a page into a copy without its erasures by default: pass
-  `{ erasures: true }` for a page of the list's own node
 - Read a draft once in a seal with `reuse`, also when the published body has
   another chunk size, so its time does not tell that the binary was there
 - Keep an edit registration with the replica that made it also after its
