@@ -55,7 +55,7 @@
     "metarhia-build": "git+https://github.com/metarhia/metarhia-build.git#export-names",
     "metaskills": "^1.0.6",
     "prettier": "^3.10.3",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "metautil": "$metautil",
