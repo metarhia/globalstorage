@@ -45,7 +45,7 @@
   },
   "dependencies": {
     "metacom": "git+https://github.com/metarhia/metacom.git#alternative",
-    "metaschema": "^2.2.2",
+    "metaschema": "git+https://github.com/metarhia/metaschema.git#alternative",
     "metautil": "git+https://github.com/metarhia/metautil.git#alternative"
   },
   "devDependencies": {
@@ -59,7 +59,6 @@
     "xxii-schema": "^0.0.1"
   },
   "overrides": {
-    "metautil": "$metautil",
     "minimatch": "^11.0.1"
   }
 }
