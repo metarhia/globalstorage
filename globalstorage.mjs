@@ -682,8 +682,6 @@ const loadKeys = (basePath = 'keys') =>
 
 // replica.js
 
-const { merge, materialize, latestTime, assign, increment, isDelta } = crdt;
-
 const SEGMENT_SIZE = 256;
 const META_FILE = 'meta.json';
 const LINK_SAVE_DELAY_MS = 1000;
@@ -1443,8 +1441,6 @@ class Blockchain {
 }
 
 // storage.js
-
-const { calculateHash, encrypt, decrypt, loadKeys } = cryptoNode;
 
 const fieldType = (def) => {
   if (typeof def === 'string') return def.startsWith('?') ? def.slice(1) : def;
